@@ -102,4 +102,23 @@ void attn_gate_mul_bf16_gpu(uint16_t* out, const uint16_t* gate, size_t T, size_
 // Elementwise bf16 multiply (torch a*b: f32 compute, one rounding): out = bf16(f32(a)*f32(b)).
 void elem_mul_bf16_gpu(const uint16_t* a, const uint16_t* b, uint16_t* out, size_t n);
 
+// ---- Step 5c scheduler kernels ----
+// Sinusoidal timestep projection (diffusers get_timestep_embedding, flip_sin_to_cos=True,
+// downscale_freq_shift=0, scale=1, dim 256): out [N,256] bf16 = [cos | sin] of t*exp(-ln(10000)*j/128).
+// f32-through with DEVICE cosf/sinf/expf (torch CUDA parity), single bf16 rounding at store.
+void sinusoidal_bf16_gpu(const float* t, uint16_t* out, size_t N);
+// SiLU (torch nn.SiLU bf16): out = bf16(f32(x) * f32(1/(1+expf(-f32(x))))), f32-through one rounding.
+void silu_bf16_gpu(const uint16_t* x, uint16_t* out, size_t n);
+// Per-frame adaLN expansion (get_ada_values + CompressedTimestep.expand_for_computation):
+//   out[t, d] = bf16( f32(table[d*tbl_rows + C]) + f32(emb[(t/ppf)*(emb_rows*dim) + E*dim + d]) )
+// table: bf16 bits of the STORED [dim, tbl_rows] GGUF table; C = logical row (stored column);
+// E = emb feature row (table[4:] gates with coeff-1 emb: C=4, E=0); ppf = patches per frame.
+void ada_expand_bf16_gpu(const uint16_t* emb, const uint16_t* table, uint16_t* out,
+                         size_t C, size_t E, size_t dim, size_t tbl_rows, size_t emb_rows,
+                         size_t ppf, size_t T);
+// PE finalize (freqs_cis_matrix): freqs f32 [N, F_real] -> rotation matrices bf16 [N*H, p, 2, 2],
+// p = (F_real+pad)/H; positions k < pad are identity (cos=1, sin=0); else cos/sin of freqs[k-pad]
+// via DEVICE cosf/sinf (torch CUDA parity) -> bf16. Matrix = [[c, -s], [s, c]] row-major.
+void pe_build_bf16_gpu(const float* freqs, uint16_t* out, size_t N, size_t F_real, size_t H, size_t pad);
+
 } // namespace ltx_strata

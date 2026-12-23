@@ -63,6 +63,35 @@
   (video/audio self + a2v/v2a cross) all OK.** All block-forward kernels now gated.
   Next: full-block forward assembly → 5c slot-streaming scheduler → 5d activation validation.
 
+## Step 5b assembly status — COMPLETE (2026-12-25): synthetic gate PASS
+- src/dit_block.cpp (~380 L): dit_block_forward (locked contract: 6 attn + 2 FF + AV-CA, per-op rounding
+  map; video fused-rms_adaln paths vs audio plain-rms paths) + resolve_block_weights (86 tensors/block).
+- New kernels: gelu_tanh (LTX FF = Linear+gelu_tanh+Linear, model.py:316 — NOT GEGLU), gemm_bf16_bias_bf16out
+  (cuBLASLt BIAS epilogue, torch addmm one-rounding), ctx_modulate (3 single roundings), gated_residual_add
+  (addcmul_), residual_add (add_), attn_gate_mul, elem_mul (q_gate), F32/BF16 plain-dequant casts.
+- Gate: --ditblock-test — resolver 86/86 block-0 tensors from the real GGUF; synthetic forward (Tv=128,
+  Ta=64, random bf16) 0/655,360 non-finite, range [-1.41, 1.33]. Commit 77db3e3.
+- Next: ~~5c scheduler~~ DONE (below) → 5d activation validation vs comfy dumps.
+
+## Step 5c scheduler — COMPLETE (2026-12-25): GATE PASSED 34/34
+- include/scheduler.hpp + src/dit_scheduler.cu: 8 AdaLayerNormSingle embedders (resolve_single +
+  adaln_single_run: sinusoidal→lin1→silu→lin2→emb KEPT RAW; out=linear(silu(emb)) via h1),
+  ada_expand (table[d*tbl_rows+C] + emb[(t/ppf)*feat+E*dim+d], one bf16 add), PE build
+  (freq_indices numpy-f64 path; pe_freqs_{video,audio,cross_video}_host; pe_build_* → [[c,-s],[s,c]]).
+- New kernels: sinusoidal_bf16 (host-computed -ln(10000) f64→f32; device cosf/sinf/expf), silu_bf16,
+  ada_expand_bf16, pe_build_bf16 (identity pad pairs prepended).
+- Gate (--sched-test, real GGUF weights, 4 timesteps {300,500,700,1000}):
+  idx682/idx1024 + freqs_video/audio/cross BIT-EXACT vs comfy generate_freq_grid_np chain;
+  ada rows 10/10 bit-exact (0/32768); emb/out relL2 1.4–5e-3, bitexact 32–65%;
+  PE ≤1 bf16 ulp on 4.4–4.7% (libdevice cosf/sinf CUDA 12.9 vs torch cu130; full-chain==isolated
+  ndiff → formula exact). Gate-found fixes: emb silu'd in-place (dump wrong, out right);
+  /=fps vs torch *(1/fps) reciprocal (1-ulp on 6% of video/cross freqs); ada test fed emb
+  instead of output-1 (feat stride 36864 vs 4096).
+- Scripts: scratch/sched_ref.py (Layer A formulas + Layer B kernel isolation), sched_crosscheck.py,
+  pe_probe.py. Engine dumps: build/sched/, refs: build/sched_ref/.
+- Next: 5d activation validation (patched comfy run dumps block-0 vx/ax/vctx/actx/ada/pe →
+  dit_block_forward real-weights comparison) → Step 6 VAEs.
+
 ## Step 5a status — COMPLETE (2026-12-24): NVFP4 text-encoder format reversed, bit-exact
 - `include/nvfp4.hpp` + `src/nvfp4.cpp` — NVFP4 dequantizer for comfy_kitchen TensorCoreNVFP4Layout (gemma_3_12B_it_fp4_mixed.safetensors).
 - Format: weight U8 [out, in/2] E2M1 hi_first (even elems = HIGH nibble); weight_scale F8_E4M3 [out, in/16] in cuBLAS to_blocked layout; weight_scale_2 F32 global; comfy_quant U8[19] = `{"format": "nvfp4"}`.

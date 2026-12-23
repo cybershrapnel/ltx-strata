@@ -11,6 +11,7 @@
 #include <cuda_bf16.h>
 
 #include <cstring>
+#include <cmath>
 
 namespace ltx_strata {
 
@@ -802,6 +803,88 @@ __global__ void k_elem_mul(const uint16_t* __restrict__ a, const uint16_t* __res
 }
 void elem_mul_bf16_gpu(const uint16_t* a, const uint16_t* b, uint16_t* out, size_t n) {
     k_elem_mul<<<(unsigned)((n + 255) / 256), 256>>>(a, b, out, n);
+}
+
+// ---- Step 5c scheduler kernels ----
+__global__ void k_sinusoidal(const float* __restrict__ t, uint16_t* __restrict__ out, size_t N,
+                             float neg_ln) {
+    const size_t n = N * 128;
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const size_t nn = i / 128, j = i % 128;
+        float ex = neg_ln * (float)j;
+        ex = ex / 128.0f;
+        const float v = t[nn] * expf(ex);
+        out[nn * 256 + j] = d_f2bf(cosf(v));
+        out[nn * 256 + 128 + j] = d_f2bf(sinf(v));
+    }
+}
+void sinusoidal_bf16_gpu(const float* t, uint16_t* out, size_t N) {
+    // neg_ln computed on HOST (same libm as python's -math.log(10000)); device log could differ.
+    const float neg_ln = (float)(-std::log(10000.0));
+    const size_t n = N * 128;
+    k_sinusoidal<<<(unsigned)((n + 255) / 256), 256>>>(t, out, N, neg_ln);
+}
+
+__global__ void k_silu(const uint16_t* __restrict__ x, uint16_t* __restrict__ out, size_t n) {
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const float v = d_bf2f(x[i]);
+        const float s = 1.0f / (1.0f + expf(-v));
+        out[i] = d_f2bf(v * s);
+    }
+}
+void silu_bf16_gpu(const uint16_t* x, uint16_t* out, size_t n) {
+    k_silu<<<(unsigned)((n + 255) / 256), 256>>>(x, out, n);
+}
+
+__global__ void k_ada_expand(const uint16_t* __restrict__ emb, const uint16_t* __restrict__ table,
+                             uint16_t* __restrict__ out, size_t C, size_t E, size_t dim,
+                             size_t tbl_rows, size_t emb_rows, size_t ppf, size_t T) {
+    const size_t n = T * dim;
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    const size_t feat = emb_rows * dim;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const size_t t = i / dim, d = i % dim;
+        const float tv = d_bf2f(table[d * tbl_rows + C]);
+        const float ev = d_bf2f(emb[(t / ppf) * feat + E * dim + d]);
+        out[i] = d_f2bf(tv + ev);
+    }
+}
+void ada_expand_bf16_gpu(const uint16_t* emb, const uint16_t* table, uint16_t* out,
+                         size_t C, size_t E, size_t dim, size_t tbl_rows, size_t emb_rows,
+                         size_t ppf, size_t T) {
+    const size_t n = T * dim;
+    k_ada_expand<<<(unsigned)((n + 255) / 256), 256>>>(emb, table, out, C, E, dim, tbl_rows, emb_rows, ppf, T);
+}
+
+__global__ void k_pe_build(const float* __restrict__ freqs, uint16_t* __restrict__ out,
+                           size_t N, size_t F_real, size_t H, size_t pad) {
+    const size_t p = (F_real + pad) / H;
+    const size_t n = N * H * p;
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const size_t j = i % p;
+        const size_t rh = i / p;            // row = s*H + h
+        const size_t s = rh / H;
+        const size_t k = (rh % H) * p + j;  // position in padded freq axis
+        float c, sn;
+        if (k < pad) {
+            c = 1.0f; sn = 0.0f;            // identity pad pairs (front of the freq axis)
+        } else {
+            const float fr = freqs[s * F_real + (k - pad)];
+            c = cosf(fr); sn = sinf(fr);
+        }
+        uint16_t* o = out + i * 4;
+        o[0] = d_f2bf(c);
+        o[1] = d_f2bf(-sn);
+        o[2] = d_f2bf(sn);
+        o[3] = d_f2bf(c);
+    }
+}
+void pe_build_bf16_gpu(const float* freqs, uint16_t* out, size_t N, size_t F_real, size_t H, size_t pad) {
+    const size_t n = N * H * ((F_real + pad) / H);
+    k_pe_build<<<(unsigned)((n + 255) / 256), 256>>>(freqs, out, N, F_real, H, pad);
 }
 
 } // namespace ltx_strata

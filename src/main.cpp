@@ -8,6 +8,7 @@
 #include "kernels.hpp"
 #include "nvfp4.hpp"
 #include "dit_block.hpp"
+#include "scheduler.hpp"
 #include <array>
 #include <random>
 #include "safetensors.hpp"
@@ -41,6 +42,7 @@ int usage() {
         "  --attn-test <dir>             attention gate: per-head GEMM+softmax vs torch flash/math refs\n"
         "  --bf16gemm-test <dir>         bf16-out GEMM gate vs torch CPU ref (shapes.txt + a_/b_/ref_ files)\n"
         "  --ditblock-test <dir> [gguf]  synthetic one-block forward (finite check) + optional resolver check\n"
+        "  --sched-test <dir> <gguf>     scheduler gate: 8 embedders + ada expand + PE builds (real weights)\n"
         "  --dump-tensor <file.st> <tensor> <out.bin> raw safetensors tensor bytes\n");
     return 0;
 }
@@ -977,6 +979,169 @@ int ditblock_test_cmd(const std::string& dir, const std::string& gguf) {
     return pass ? 0 : 1;
 }
 
+// Scheduler gate (Step 5c): run the 8 AdaLayerNormSingle embedders + ada expansion + PE builds
+// on REAL GGUF weights; dump everything for the torch cross-check (sched_ref.py).
+int sched_test_cmd(const std::string& dir, const std::string& gguf) {
+    GGUFFile g;
+    if (g.open(gguf) != GgufStatus::OK) { std::printf("gguf open FAIL\n"); return 1; }
+    auto dump = [&](const char* name, const void* data, size_t bytes) {
+        FILE* f = std::fopen((dir + "/" + name).c_str(), "wb");
+        if (!f) { std::printf("dump open FAIL %s\n", name); return false; }
+        std::fwrite(data, 1, bytes, f);
+        std::fclose(f);
+        return true;
+    };
+    // ---- resolve the 8 embedders ----
+    const char* names[8] = {"adaln_single", "audio_adaln_single", "prompt_adaln_single",
+                            "audio_prompt_adaln_single", "av_ca_video_scale_shift_adaln_single",
+                            "av_ca_audio_scale_shift_adaln_single", "av_ca_a2v_gate_adaln_single",
+                            "av_ca_v2a_gate_adaln_single"};
+    const size_t exp_dim[8] = {4096, 2048, 4096, 2048, 4096, 2048, 4096, 2048};
+    const size_t exp_coeff[8] = {9, 9, 2, 2, 4, 4, 1, 1};
+    SingleW singles[8];
+    size_t rdim[8], rcoeff[8];
+    for (int i = 0; i < 8; ++i) {
+        size_t d = 0, c = 0;
+        if (resolve_single(g, names[i], singles[i], d, c) != ErrorCode::OK) return 1;
+        rdim[i] = d; rcoeff[i] = c;
+        std::printf("single %-38s dim=%zu coeff=%zu\n", names[i], d, c);
+        if (d != exp_dim[i] || c != exp_coeff[i])
+            std::printf("  NOTE: expected dim=%zu coeff=%zu\n", exp_dim[i], exp_coeff[i]);
+    }
+    // ---- scratch ----
+    SchedScratch sc{};
+    const size_t wtile_n = 152u * 1024u * 1024u;  // >= 4096*36864 (video out_w)
+    const size_t btile_n = 40960, raw_n = 700u * 1024u * 1024u;
+    if (cudaMalloc(&sc.wtile, wtile_n * 2) != cudaSuccess ||
+        cudaMalloc(&sc.btile, btile_n * 2) != cudaSuccess ||
+        cudaMalloc(&sc.raw, raw_n) != cudaSuccess ||
+        cudaMalloc(&sc.proj, 64 * 256 * 2) != cudaSuccess ||
+        cudaMalloc(&sc.h1, 64 * 4096 * 2) != cudaSuccess) { std::printf("scratch FAIL\n"); return 1; }
+    sc.wtile_elems = wtile_n; sc.btile_elems = btile_n; sc.raw_bytes = raw_n;
+    sc.proj_elems = 64 * 256; sc.h1_elems = 64 * 4096;
+    if (lt_init_workspace(64ull * 1024 * 1024) != KernelStatus::OK) { std::printf("lt ws FAIL\n"); return 1; }
+    // ---- run all 8 embedders on 4 distinct timesteps; dump emb + out ----
+    const size_t N = 4;
+    const float t_scaled[4] = {300.0f, 500.0f, 700.0f, 1000.0f};
+    dump("t_scaled.f32", t_scaled, sizeof(t_scaled));
+    uint16_t* d_out0 = nullptr;  // video single OUTPUT-1 [N, 9*4096] — kept for the ada test
+    uint16_t* d_out6 = nullptr;  // a2v gate single OUTPUT-1 [N, 4096] (coeff 1)
+    for (int i = 0; i < 8; ++i) {
+        const size_t d = rdim[i], c = rcoeff[i];
+        uint16_t *emb = nullptr, *out = nullptr;
+        if (cudaMalloc(&emb, N * d * 2) != cudaSuccess || cudaMalloc(&out, N * c * d * 2) != cudaSuccess) {
+            std::printf("alloc FAIL single %d\n", i); return 1;
+        }
+        if (adaln_single_run(singles[i], d, c, t_scaled, N, emb, out, sc) != ErrorCode::OK) {
+            std::printf("single %d run FAIL\n", i); return 1;
+        }
+        std::vector<uint16_t> h_emb(N * d), h_out(N * c * d);
+        cudaMemcpy(h_emb.data(), emb, N * d * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_out.data(), out, N * c * d * 2, cudaMemcpyDeviceToHost);
+        char nm[128];
+        std::snprintf(nm, sizeof(nm), "emb_%d.bf16", i);  dump(nm, h_emb.data(), N * d * 2);
+        std::snprintf(nm, sizeof(nm), "out_%d.bf16", i);  dump(nm, h_out.data(), N * c * d * 2);
+        if (i == 0) { d_out0 = out; cudaFree(emb); }
+        else if (i == 6) { d_out6 = out; cudaFree(emb); }
+        else { cudaFree(emb); cudaFree(out); }
+        std::printf("single %d: emb+out dumped (%zu x %zu)\n", i, N, c * d);
+    }
+    // ---- tile helper (real GGUF tables) ----
+    auto tile_to = [&](const char* name, uint16_t* dst, size_t cap) -> bool {
+        const GGUFTensorInfo* t = g.find_tensor(name);
+        if (!t) { std::printf("tensor missing: %s\n", name); return false; }
+        size_t ne = (size_t)t->dims[0];
+        for (size_t k = 1; k < t->dims.size(); ++k) ne *= (size_t)t->dims[k];
+        if (ne > cap) { std::printf("tile cap: %s\n", name); return false; }
+        size_t nb = gguf_quant_total_bytes(t->type, ne);
+        if (nb == 0) nb = gguf_item_size(t->type) * ne;
+        void* d_raw = nullptr;
+        if (cudaMalloc(&d_raw, nb) != cudaSuccess ||
+            cudaMemcpy(d_raw, g.tensor_data(*t), nb, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+        dequant_gguf_gpu(d_raw, t->type, ne, dst, true);
+        cudaFree(d_raw);
+        return true;
+    };
+    // ---- ada expansion (block 0 tables; T=8 tokens, ppf=4 -> 2 frames) ----
+    {
+        uint16_t* tbl = sc.wtile;  // reuse (embedders done)
+        const size_t T = 8, ppf = 4;
+        if (!tile_to("transformer_blocks.0.scale_shift_table", tbl, wtile_n)) return 1;
+        for (size_t r = 0; r < 9; ++r) {
+            uint16_t* out = nullptr;
+            cudaMalloc(&out, T * 4096 * 2);
+            // production ada input = the single's OUTPUT-1 [N, 9*4096] (emb_rows=9, feat=36864)
+            ada_expand_bf16_gpu(d_out0, tbl, out, r, r, 4096, 9, 9, ppf, T);
+            std::vector<uint16_t> h(T * 4096);
+            cudaMemcpy(h.data(), out, T * 4096 * 2, cudaMemcpyDeviceToHost);
+            char nm[128];
+            std::snprintf(nm, sizeof(nm), "ada_v_row%zu.bf16", r);
+            dump(nm, h.data(), T * 4096 * 2);
+            cudaFree(out);
+        }
+        // gate-style: a2v video table row 4 with coeff-1 OUTPUT-1 (out_6 = [N, 4096], E=0).
+        // Table -> btile (wtile is free; no embedder runs below anymore).
+        if (!tile_to("transformer_blocks.0.scale_shift_table_a2v_ca_video", sc.btile, btile_n)) return 1;
+        uint16_t* out = nullptr;
+        cudaMalloc(&out, T * 4096 * 2);
+        ada_expand_bf16_gpu(d_out6, sc.btile, out, 4, 0, 4096, 5, 1, ppf, T);
+        std::vector<uint16_t> h(T * 4096);
+        cudaMemcpy(h.data(), out, T * 4096 * 2, cudaMemcpyDeviceToHost);
+        dump("ada_a2v_gate.bf16", h.data(), T * 4096 * 2);
+        cudaFree(out);
+        std::printf("ada expansion dumped (9 video rows + a2v gate)\n");
+    }
+    // ---- PE builds (ref geometry) ----
+    SchedGeometry geo;
+    geo.F = 16; geo.H = 24; geo.W = 16; geo.Ta = 126; geo.frame_rate = 24.0f;
+    {
+        std::vector<float> idx;
+        freq_indices(682, idx);  dump("idx682.f32", idx.data(), idx.size() * 4);
+        freq_indices(1024, idx); dump("idx1024.f32", idx.data(), idx.size() * 4);
+        std::vector<float> f; size_t Fr = 0;
+        pe_freqs_video_host(geo, f, Fr);
+        dump("freqs_video.f32", f.data(), f.size() * 4);
+        std::printf("video freqs: %zu x %zu\n", geo.Tv(), Fr);
+        pe_freqs_audio_host(geo, f, Fr);
+        dump("freqs_audio.f32", f.data(), f.size() * 4);
+        pe_freqs_cross_video_host(geo, f, Fr);
+        dump("freqs_cross.f32", f.data(), f.size() * 4);
+        uint16_t* dev = nullptr;
+        if (pe_build_video(geo, &dev) != ErrorCode::OK) { std::printf("pe video FAIL\n"); return 1; }
+        std::vector<uint16_t> h(geo.Tv() * 32 * 64 * 4);
+        cudaMemcpy(h.data(), dev, h.size() * 2, cudaMemcpyDeviceToHost);
+        dump("pe_video.bf16", h.data(), h.size() * 2);
+        cudaFree(dev);
+        std::printf("pe_video dumped: %zu elems\n", h.size());
+        if (pe_build_audio(geo, &dev) != ErrorCode::OK) { std::printf("pe audio FAIL\n"); return 1; }
+        h.assign(geo.Ta * 32 * 32 * 4, 0);
+        cudaMemcpy(h.data(), dev, h.size() * 2, cudaMemcpyDeviceToHost);
+        dump("pe_audio.bf16", h.data(), h.size() * 2);
+        cudaFree(dev);
+        if (pe_build_cross_video(geo, &dev) != ErrorCode::OK) { std::printf("pe cross FAIL\n"); return 1; }
+        h.assign(geo.Tv() * 32 * 32 * 4, 0);
+        cudaMemcpy(h.data(), dev, h.size() * 2, cudaMemcpyDeviceToHost);
+        dump("pe_cross.bf16", h.data(), h.size() * 2);
+        cudaFree(dev);
+        std::printf("pe_audio + pe_cross dumped\n");
+        // dims.txt
+        FILE* fp = std::fopen((dir + "/dims.txt").c_str(), "w");
+        if (fp) {
+            std::fprintf(fp, "F=%zu H=%zu W=%zu Ta=%zu fps=%g Tv=%zu ppf=%zu N=%zu\n",
+                         geo.F, geo.H, geo.W, geo.Ta, (double)geo.frame_rate, geo.Tv(), geo.ppf(), N);
+            std::fprintf(fp, "emb shapes: ");
+            for (int i = 0; i < 8; ++i) std::fprintf(fp, "%zu:%zu ", exp_dim[i], exp_coeff[i]);
+            std::fprintf(fp, "\n");
+            std::fclose(fp);
+        }
+    }
+    cudaFree(sc.wtile); cudaFree(sc.btile); cudaFree(sc.raw); cudaFree(sc.proj); cudaFree(sc.h1);
+    cudaFree(d_out0); cudaFree(d_out6);
+    lt_destroy_workspace();
+    std::printf("SCHED TEST: dumps complete\n");
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -994,6 +1159,8 @@ int main(int argc, char** argv) {
         return bf16gemm_test_cmd(argv[2]);
     if (mode == "--ditblock-test" && argc > 2)
         return ditblock_test_cmd(argv[2], argc > 3 ? argv[3] : "");
+    if (mode == "--sched-test" && argc > 3)
+        return sched_test_cmd(argv[2], argv[3]);
     if (mode == "--rope-test" && argc > 2)
         return rope_test_cmd(argv[2]);
     if (mode == "--kops-test" && argc > 2)

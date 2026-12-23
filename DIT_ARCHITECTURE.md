@@ -208,4 +208,15 @@ AdaLayerNormSingle (model.py 144-237), optimized_attention backend selection on 
       relL2(flash,exact-math) ≈ 2.5e-3 → numerically equivalent (1-2 bf16 ulp). Cases: video self 4096²(32×128),
       audio self 512²(32×64), a2v 4096×512, v2a 512×4096. NOTE: head-sequential full-S design (S buffer reused
       per head: 4096² f32 = 67MB; 12k tokens → 642MB — fits act tier; flash-style tiling = future opt).
-- [ ] full-block forward assembly (glue: weights+transpose, adaLN slices, 6 attn + FF orchestration) → comfy dump validation (5d)
+- [x] **Full-block forward assembly — SYNTHETIC GATE PASSED (2026-12-25):** dit_block.cpp implements the
+      locked contract; resolver 86/86 block-0 tensors from the real GGUF; synthetic forward (random bf16
+      weights/activations, Tv=128/Ta=64) 0 non-finite outputs (commit 77db3e3). FF = Linear+gelu_tanh+Linear
+      (model.py:316 — NOT GEGLU); new gemm_bf16_bias_bf16out (BIAS epilogue = addmm one-rounding).
+- [x] **Scheduler (Step 5c) — GATE PASSED 34/34 (2026-12-25):** dit_scheduler.cu — 8 AdaLayerNormSingle
+      embedders (real GGUF weights, 4 distinct timesteps), ada expansion (block-0 tables, ppf spatial
+      replication, gate-style coeff-1 path), RoPE PE build (video/audio/cross). Freq indices + all 3
+      freq grids BIT-EXACT vs comfy (generate_freq_grid_np f64 path; multiply-by-f32-reciprocal fps fix);
+      ada rows 10/10 bit-exact (0/32768); emb/out relL2 1.4–5e-3 (GEMM order + 1-ulp proj); PE matrices
+      ≤1 bf16 ulp on 4.4–4.7% of elements (libdevice cosf/sinf CUDA 12.9 vs torch cu130 — accepted,
+      numerically inert: full-chain ndiff == isolated ndiff proves formula correctness).
+- [ ] 5d activation validation: comfy dumps (vx/ax + substeps) vs dit_block_forward with real weights
