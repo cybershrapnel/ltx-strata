@@ -139,8 +139,11 @@ out = net.2(h)                         # Linear(4*dim -> dim) + bias
 ```
 - Inference path is FUSED: `comfy.ops.linear_input_act(net[2], net[0].proj(x), "gelu_tanh")`
   — activation applied inside the fused op; semantics = net.2(gelu_tanh(proj(x))).
-- Shapes (verified from GGUF, stored (in,out)): video proj (4096,16384)+bias[16384],
-  net.2 (16384,4096)+bias[4096]; audio proj (2048,8192), net.2 (8192,2048).
+- Shapes (verified from GGUF; **flat buffer = ORIGINAL (out,in) row-major — the declared (in,out)
+  shape is a converter mislabel**, verified vs production ca_* dumps 2026-12-23): video proj
+  flat (16384,4096)+bias[16384], net.2 flat (4096,16384)+bias[4096]; audio proj flat (8192,2048),
+  net.2 flat (2048,8192). Production Linear = `F.linear(x, flat_as_(out,in))` = `x @ flat.T` →
+  engine uses **gemm_bf16_bias_bf16out_bt** (B = flat (N=out, K=in)).
 - gelu_tanh kernel: torch bf16 F.gelu semantics = f32-through, single bf16 rounding at store
   (same structure as the gated gelu_erf kernel). GATE vs torch required (new kernel).
 
@@ -219,4 +222,25 @@ AdaLayerNormSingle (model.py 144-237), optimized_attention backend selection on 
       ada rows 10/10 bit-exact (0/32768); emb/out relL2 1.4–5e-3 (GEMM order + 1-ulp proj); PE matrices
       ≤1 bf16 ulp on 4.4–4.7% of elements (libdevice cosf/sinf CUDA 12.9 vs torch cu130 — accepted,
       numerically inert: full-chain ndiff == isolated ndiff proves formula correctness).
-- [ ] 5d activation validation: comfy dumps (vx/ax + substeps) vs dit_block_forward with real weights
+      **RE-GATED 2026-12-23 after the orientation fixes: 34/34 PASS, now NON-CIRCULAR** — embedder
+      GEMMs switched to _bt (x @ flat.T) and the ada table read to raw (rows,dim) on BOTH sides
+      (sched_ref.py fixed; the original 34/34 had been circular: engine+ref shared the same
+      wrong table layout and the same scrambled embedder convention).
+- [x] **5d activation validation — GATE PASSED (2026-12-23):** dit_block_forward on the real
+      production block-0 dumps (Tv=1536/Ta=126/Tp=1024, real GGUF weights, comfy-diagnostic dumps
+      of vx/ax + all 12 intermediate stages + CrossAttention internals): **vx relL2=2.50e-3,
+      ax relL2=2.90e-3 (gate ≤5e-2), ~70% bit-exact, maxabs ≤4 bf16 ulp, 0 non-finite**
+      (commit 48ca3c6). A faithful torch replay (replay5d.py) independently matches production to
+      3.45e-3/2.77e-3, which localized every engine bug. Four production-semantics bugs found+fixed:
+      (1) adaLN tables: GGUF declares [dim,rows] but the raw buffer is ORIGINAL [rows,dim]
+      (prod loader reshapes raw, no transpose) — engine k_ada_expand + replay; (2) RoPE matrix
+      orientation: prod applies out0=rm00·x0+rm01·x1, out1=rm10·x0+rm11·x1 (row elements,
+      per-product bf16 rounding) — kernel + replay, bit-exact vs ck.apply_rope_split_half1;
+      (3) 2D weight orientation: flat buffer = ORIGINAL (out,in), declared (in,out) is a mislabel
+      — prod = x @ flat.T — new gemm_bf16_bias_bf16out_bt for block+embedder GEMMs;
+      (4) **ctx_modulate kernel: `out[i] = d_rne(...)` assigned a float to uint16_t (implicit
+      truncation, NOT bf16 bits) — every modulated stage was denormal garbage; fixed to d_f2bf;
+      this kernel had never been gated — new --ctxmod-test (0/1M bad, bit-exact vs CPU ref).**
+      Also: self-attn rope applies pe to BOTH q and k (apply_rotary_emb_qk) — replay fixed.
+      Lesson: synthetic/self-consistent gates cannot catch convention errors (table layout, weight
+      orientation, truncation) — only production-intermediate dumps can.
