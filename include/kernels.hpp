@@ -110,8 +110,10 @@ void sinusoidal_bf16_gpu(const float* t, uint16_t* out, size_t N);
 // SiLU (torch nn.SiLU bf16): out = bf16(f32(x) * f32(1/(1+expf(-f32(x))))), f32-through one rounding.
 void silu_bf16_gpu(const uint16_t* x, uint16_t* out, size_t n);
 // Per-frame adaLN expansion (get_ada_values + CompressedTimestep.expand_for_computation):
-//   out[t, d] = bf16( f32(table[d*tbl_rows + C]) + f32(emb[(t/ppf)*(emb_rows*dim) + E*dim + d]) )
-// table: bf16 bits of the STORED [dim, tbl_rows] GGUF table; C = logical row (stored column);
+//   out[t, d] = bf16( f32(table[C*dim + d]) + f32(emb[(t/ppf)*(emb_rows*dim) + E*dim + d]) )
+// table: bf16 bits of the GGUF table in (rows, dim) ROW-MAJOR raw order — the GGUF declares
+// (dim, rows) but the data buffer is the original (rows, dim) layout (production loader
+// reshapes raw -> param WITHOUT transposing; verified 2026-12-23 vs dumped prod param).
 // E = emb feature row (table[4:] gates with coeff-1 emb: C=4, E=0); ppf = patches per frame.
 void ada_expand_bf16_gpu(const uint16_t* emb, const uint16_t* table, uint16_t* out,
                          size_t C, size_t E, size_t dim, size_t tbl_rows, size_t emb_rows,

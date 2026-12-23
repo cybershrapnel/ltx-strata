@@ -636,14 +636,19 @@ __global__ void k_rope_split_half(const uint16_t* __restrict__ x, const uint16_t
     for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
         const size_t r = idx / p;
         const size_t j = idx % p;
-        const uint16_t* rp = rot + (r * p + j) * 4;   // [[cos, -sin], [sin, cos]] row-major
-        const float cosf = d_bf2f(rp[0]);
-        const float sinf = d_bf2f(rp[2]);
+        const uint16_t* rp = rot + (r * p + j) * 4;   // [[rm00, rm01], [rm10, rm11]] row-major
+        const float rm00 = d_bf2f(rp[0]);
+        const float rm01 = d_bf2f(rp[1]);
+        const float rm10 = d_bf2f(rp[2]);
+        const float rm11 = d_bf2f(rp[3]);
         const float f = d_bf2f(x[r * D + j]);
         const float s = d_bf2f(x[r * D + p + j]);
-        // DISPATCH chain: round each product to bf16, sum in f32, single final rounding
-        const float o0 = d_rne(d_rne(cosf * f) - d_rne(sinf * s));
-        const float o1 = d_rne(d_rne(sinf * f) + d_rne(cosf * s));
+        // PRODUCTION semantics (model.py apply_rotary_emb in_training ref, derived via
+        // reshape(2,-1)/movedim(-2,-1)/unsqueeze(-2) + rm[...,0]*t[...,0] + rm[...,1]*t[...,1]
+        // + movedim(-1,-2)): out0 = rm00*x0 + rm01*x1 ; out1 = rm10*x0 + rm11*x1
+        // each product rounded to bf16, then one bf16 add (torch bf16 elementwise semantics)
+        const float o0 = d_rne(d_rne(rm00 * f) + d_rne(rm01 * s));
+        const float o1 = d_rne(d_rne(rm10 * f) + d_rne(rm11 * s));
         out[r * D + j] = d_f2bf(o0);
         out[r * D + p + j] = d_f2bf(o1);
     }
@@ -846,7 +851,7 @@ __global__ void k_ada_expand(const uint16_t* __restrict__ emb, const uint16_t* _
     const size_t feat = emb_rows * dim;
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
         const size_t t = i / dim, d = i % dim;
-        const float tv = d_bf2f(table[d * tbl_rows + C]);
+        const float tv = d_bf2f(table[C * dim + d]);   // (rows, dim) row-major raw layout
         const float ev = d_bf2f(emb[(t / ppf) * feat + E * dim + d]);
         out[i] = d_f2bf(tv + ev);
     }

@@ -17,7 +17,9 @@
 //     block N+1 (slot_prefetch) while block N computes (slot_compute).
 //  4. GGUF 2D weights stored (in, out) TRANSPOSED vs torch Linear (out, in):
 //     row-major x[T, in] @ W_stored[in, out] = y[T, out] — use gemm_bf16_bf16out directly
-//     with A=x, B=W_stored (no transpose needed); tables stored [dim, rows] -> logical
+//     with A=x, B=W_stored (no transpose needed); tables: GGUF declares [dim, rows] but the
+//     raw data buffer is the ORIGINAL [rows, dim] layout (prod loader reshapes raw, no transpose)
+//     -> logical row r = contiguous dim slice at data[r*dim .. r*dim+dim)
 //     [rows, dim]: read with stride (row r of logical = column r of stored).
 //  5. Sub-op order per block (av_model.py forward, inference path):
 //     video: rms_adaln(msa) -> self-attn(rope q/k, gate) -> gated residual
@@ -65,7 +67,8 @@ struct DitBlockW {
     AttnW a_self, a_text;     // audio self (32x64), audio text cross (ctx 2048)
     AttnW a2v, v2a;           // AV cross: q video 4096->2048 / q audio 2048, kv mirrored
     FFW v_ff, a_ff;
-    // adaLN tables — stored [dim, rows]; logical rows:
+    // adaLN tables — raw buffer in [rows, dim] order (GGUF declares [dim, rows]; data is NOT
+    // transposed — see kernels.hpp); logical rows:
     //  v_tbl/a_tbl  [4096|2048, 9]: 0 shift_msa 1 scale_msa 2 gate_msa 3 shift_mlp
     //                               4 scale_mlp 5 gate_mlp 6 shift_q 7 scale_q 8 gate_x
     //  v_ptbl/a_ptbl [dim, 2]:      0 shift_kv 1 scale_kv (text-ctx modulation)

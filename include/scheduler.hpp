@@ -70,8 +70,9 @@ ErrorCode adaln_single_run(const SingleW& w, size_t dim, size_t coeff,
                            uint16_t* emb, uint16_t* out, SchedScratch& sc);
 
 // Per-token ada expansion (get_ada_values + CompressedTimestep):
-//   out[t, d] = bf16( f32(table[d*tbl_rows + C]) + f32(emb[(t/ppf)*(emb_rows*dim) + E*dim + d]) )
-// table: bf16 tile of the STORED [dim, tbl_rows] GGUF table (logical row r = stored column r);
+//   out[t, d] = bf16( f32(table[C*dim + d]) + f32(emb[(t/ppf)*(emb_rows*dim) + E*dim + d]) )
+// table: bf16 tile of the GGUF table in (rows, dim) ROW-MAJOR raw order (GGUF declares
+// (dim, rows) but data is the original (rows, dim) layout — prod loader reshapes raw, no transpose);
 // C = logical row index; E = emb feature row (aligned with C except table[4:] gates with a
 // coeff-1 emb: C=4, E=0); emb [F, emb_rows*dim] per-frame (ppf>1) or per-token (ppf=1).
 void ada_expand_bf16_gpu(const uint16_t* emb, const uint16_t* table, uint16_t* out,

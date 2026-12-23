@@ -43,6 +43,7 @@ int usage() {
         "  --bf16gemm-test <dir>         bf16-out GEMM gate vs torch CPU ref (shapes.txt + a_/b_/ref_ files)\n"
         "  --ditblock-test <dir> [gguf]  synthetic one-block forward (finite check) + optional resolver check\n"
         "  --sched-test <dir> <gguf>     scheduler gate: 8 embedders + ada expand + PE builds (real weights)\n"
+        "  --act5d-test <dir> <gguf>     5d: block-0 forward on real comfy dumps (dir = build/dump5d)\n"
         "  --dump-tensor <file.st> <tensor> <out.bin> raw safetensors tensor bytes\n");
     return 0;
 }
@@ -1142,6 +1143,257 @@ int sched_test_cmd(const std::string& dir, const std::string& gguf) {
     return 0;
 }
 
+// 5d activation validation: run block-0 forward on REAL dumped ComfyUI activations
+// (build/dump5d from the patched av_model.py run) and compare vs the dumped block output.
+int act5d_test_cmd(const std::string& dir, const std::string& gguf) {
+    // ---- meta.json mini-parse ----
+    std::string mt;
+    {
+        FILE* f = std::fopen((dir + "/meta.json").c_str(), "rb");
+        if (!f) { std::printf("meta.json missing — run the dump first\n"); return 1; }
+        char buf[8192]; size_t n;
+        while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) mt.append(buf, n);
+        std::fclose(f);
+    }
+    struct ME { std::vector<long> shape; long ppf = 1; bool compressed = false; bool present = false; };
+    auto meta = [&](const char* name) -> ME {
+        ME m;
+        std::string key = std::string("\"") + name + "\"";
+        size_t p = mt.find(key);
+        if (p == std::string::npos) return m;
+        size_t c = mt.find(":", p + key.size());
+        if (c == std::string::npos) return m;
+        size_t z = c + 1;
+        while (z < mt.size() && (mt[z] == ' ' || mt[z] == '\n' || mt[z] == '\r' || mt[z] == '\t')) ++z;
+        if (z >= mt.size() || mt[z] != '{') return m;  // null entry
+        m.present = true;
+        std::string win = mt.substr(z, std::min((size_t)600, mt.size() - z));
+        size_t s = win.find("\"shape\"");
+        if (s != std::string::npos) {
+            size_t lb = win.find("[", s), rb = win.find("]", s);
+            if (lb != std::string::npos && rb != std::string::npos && lb < rb) {
+                const char* cur = win.c_str() + lb + 1;
+                const char* lim = win.c_str() + rb;
+                while (cur < lim) {
+                    char* e2 = nullptr;
+                    long v = strtol(cur, &e2, 10);
+                    if (e2 == cur) break;
+                    m.shape.push_back(v);
+                    cur = e2;
+                    while (cur < lim && (*cur == ',' || *cur == ' ' || *cur == '\n')) ++cur;
+                }
+            }
+        }
+        size_t pc = win.find("\"compressed\"");
+        if (pc != std::string::npos) m.compressed = win.find("true", pc) != std::string::npos;
+        size_t pp = win.find("\"ppf\"");
+        if (pp != std::string::npos) {
+            size_t col = win.find(":", pp);
+            if (col != std::string::npos) m.ppf = strtol(win.c_str() + col + 1, nullptr, 10);
+        }
+        return m;
+    };
+    auto load = [&](const char* name, std::vector<uint16_t>& out) -> bool {
+        ME m = meta(name);
+        if (!m.present || m.shape.empty()) { std::printf("  %-26s absent\n", name); return false; }
+        size_t ne = 1;
+        for (long d : m.shape) ne *= (size_t)d;
+        FILE* f = std::fopen((dir + "/" + name + ".u16").c_str(), "rb");
+        if (!f) { std::printf("  %-26s FILE MISSING (%zu elems)\n", name, ne); return false; }
+        out.resize(ne);
+        size_t rd = std::fread(out.data(), 2, ne, f);
+        std::fclose(f);
+        if (rd != ne) { std::printf("  %-26s short read %zu/%zu\n", name, rd, ne); return false; }
+        return true;
+    };
+    // out_vx/out_ax: written by the output hook WITHOUT meta entries — shapes = vx/ax.
+    auto load_raw = [&](const char* name, size_t ne, std::vector<uint16_t>& out) -> bool {
+        FILE* f = std::fopen((dir + "/" + name + ".u16").c_str(), "rb");
+        if (!f) { std::printf("  %-26s FILE MISSING\n", name); return false; }
+        out.resize(ne);
+        size_t rd = std::fread(out.data(), 2, ne, f);
+        std::fclose(f);
+        if (rd != ne) { std::printf("  %-26s short read %zu/%zu\n", name, rd, ne); return false; }
+        return true;
+    };
+    // ---- geometry ----
+    ME m_vx = meta("vx"), m_ax = meta("ax"), m_vctx = meta("v_context"), m_actx = meta("a_context");
+    if (!m_vx.present || !m_ax.present || !m_vctx.present || !m_actx.present) {
+        std::printf("core tensors missing in meta\n"); return 1;
+    }
+    const size_t Tv = (size_t)m_vx.shape[1], Ta = (size_t)m_ax.shape[1];
+    const size_t Tp_v = (size_t)m_vctx.shape[1], Tp_a = (size_t)m_actx.shape[1];
+    std::printf("geometry: Tv=%zu Ta=%zu Tp_v=%zu Tp_a=%zu (VD=%ld AD=%ld)\n",
+                Tv, Ta, Tp_v, Tp_a, m_vx.shape[2], m_ax.shape[2]);
+    size_t op = mt.find("\"opts\"");
+    if (op != std::string::npos)
+        std::printf("opts: %s\n", mt.substr(op, std::min((size_t)160, mt.size() - op)).c_str());
+    if (meta("attention_mask").present) std::printf("WARN: attention_mask present (engine assumes none)\n");
+    if (meta("self_attention_mask").present) std::printf("WARN: self_attention_mask present\n");
+    // ---- loads ----
+    std::vector<uint16_t> h_vx, h_ax, h_vctx, h_actx, h_vt, h_at, h_avss, h_avsv, h_a2vg, h_v2ag,
+        h_vpt, h_aptp, h_vpe, h_ape, h_xvp, h_xap, h_ovx, h_oax;
+    const char* need[18] = {"vx", "ax", "v_context", "a_context", "v_timestep", "a_timestep",
+                            "av_ca_audio_ss", "av_ca_video_ss", "av_ca_a2v_gate", "av_ca_v2a_gate",
+                            "v_prompt_timestep", "a_prompt_timestep", "v_pe", "a_pe",
+                            "av_cross_video_freq_cis", "av_cross_audio_freq_cis", "out_vx", "out_ax"};
+    std::vector<uint16_t>* ptrs[18] = {&h_vx, &h_ax, &h_vctx, &h_actx, &h_vt, &h_at, &h_avss, &h_avsv,
+                                       &h_a2vg, &h_v2ag, &h_vpt, &h_aptp, &h_vpe, &h_ape, &h_xvp, &h_xap,
+                                       &h_ovx, &h_oax};
+    for (int i = 0; i < 18; ++i) {
+        const bool ok = (i >= 16)
+            ? load_raw(need[i], (i == 16) ? Tv * 4096 : Ta * 2048, *ptrs[i])
+            : load(need[i], *ptrs[i]);
+        if (!ok) { std::printf("load FAIL: %s\n", need[i]); return 1; }
+    }
+    std::printf("all 18 dumps loaded\n");
+    // ---- device ----
+    auto dup = [&](const std::vector<uint16_t>& h) -> uint16_t* {
+        void* d = nullptr;
+        if (cudaMalloc(&d, h.size() * 2) != cudaSuccess ||
+            cudaMemcpy(d, h.data(), h.size() * 2, cudaMemcpyHostToDevice) != cudaSuccess) return nullptr;
+        return (uint16_t*)d;
+    };
+    uint16_t *d_vx = dup(h_vx), *d_ax = dup(h_ax), *d_vctx = dup(h_vctx), *d_actx = dup(h_actx);
+    uint16_t *d_vt = dup(h_vt), *d_at = dup(h_at), *d_avss = dup(h_avss), *d_avsv = dup(h_avsv);
+    uint16_t *d_a2vg = dup(h_a2vg), *d_v2ag = dup(h_v2ag), *d_vpt = dup(h_vpt), *d_aptp = dup(h_aptp);
+    uint16_t *d_vpe = dup(h_vpe), *d_ape = dup(h_ape), *d_xvp = dup(h_xvp), *d_xap = dup(h_xap);
+    if (!d_vx || !d_ax || !d_vctx || !d_actx || !d_vt || !d_at || !d_avss || !d_avsv || !d_a2vg ||
+        !d_v2ag || !d_vpt || !d_aptp || !d_vpe || !d_ape || !d_xvp || !d_xap) {
+        std::printf("H2D FAIL\n"); return 1;
+    }
+    // ---- weights + tables ----
+    GGUFFile g;
+    if (g.open(gguf) != GgufStatus::OK) { std::printf("gguf open FAIL\n"); return 1; }
+    DitBlockW w;
+    if (resolve_block_weights(g, 0, w) != ErrorCode::OK) return 1;
+    auto tile1 = [&](const char* name, uint16_t* dst) -> bool {
+        const GGUFTensorInfo* t = g.find_tensor(name);
+        if (!t) { std::printf("table missing: %s\n", name); return false; }
+        size_t ne = (size_t)t->dims[0];
+        for (size_t k = 1; k < t->dims.size(); ++k) ne *= (size_t)t->dims[k];
+        size_t nb = gguf_quant_total_bytes(t->type, ne);
+        if (nb == 0) nb = gguf_item_size(t->type) * ne;
+        void* d_raw = nullptr;
+        if (cudaMalloc(&d_raw, nb) != cudaSuccess ||
+            cudaMemcpy(d_raw, g.tensor_data(*t), nb, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+        dequant_gguf_gpu(d_raw, t->type, ne, dst, true);
+        cudaFree(d_raw);
+        return true;
+    };
+    const size_t VD = 4096, AD = 2048;
+    uint16_t *t_v = nullptr, *t_a = nullptr, *t_vpt = nullptr, *t_aptp = nullptr, *t_vav = nullptr, *t_aav = nullptr;
+    if (cudaMalloc(&t_v, VD * 9 * 2) || cudaMalloc(&t_a, AD * 9 * 2) ||
+        cudaMalloc(&t_vpt, VD * 2 * 2) || cudaMalloc(&t_aptp, AD * 2 * 2) ||
+        cudaMalloc(&t_vav, VD * 5 * 2) || cudaMalloc(&t_aav, AD * 5 * 2)) { std::printf("tbl alloc FAIL\n"); return 1; }
+    if (!tile1("transformer_blocks.0.scale_shift_table", t_v) ||
+        !tile1("transformer_blocks.0.audio_scale_shift_table", t_a) ||
+        !tile1("transformer_blocks.0.prompt_scale_shift_table", t_vpt) ||
+        !tile1("transformer_blocks.0.audio_prompt_scale_shift_table", t_aptp) ||
+        !tile1("transformer_blocks.0.scale_shift_table_a2v_ca_video", t_vav) ||
+        !tile1("transformer_blocks.0.scale_shift_table_a2v_ca_audio", t_aav)) return 1;
+    // ---- ada expansion (ppf = T / emb_shape[1]: compressed video 384, audio/prompt broadcast) ----
+    const size_t sv = Tv * VD, sa = Ta * AD, scv = Tp_v * VD, sca = Tp_a * AD;
+    uint16_t *d_vada = nullptr, *d_aada = nullptr;
+    if (cudaMalloc(&d_vada, (14 * sv + 2 * scv) * 2) != cudaSuccess ||
+        cudaMalloc(&d_aada, (14 * sa + 2 * sca) * 2) != cudaSuccess) { std::printf("ada alloc FAIL\n"); return 1; }
+    auto emb_rows_of = [&](const ME& m, size_t dim) -> size_t { return (size_t)(m.shape[2] / (long)dim); };
+    ME m_vt = meta("v_timestep"), m_at = meta("a_timestep"), m_avsv = meta("av_ca_video_ss"),
+       m_avss = meta("av_ca_audio_ss"), m_a2vg = meta("av_ca_a2v_gate"), m_v2ag = meta("av_ca_v2a_gate"),
+       m_vpt = meta("v_prompt_timestep"), m_aptp = meta("a_prompt_timestep");
+    size_t ppf_vt = Tv / (size_t)m_vt.shape[1], ppf_at = Ta / (size_t)m_at.shape[1];
+    size_t ppf_avsv = Tv / (size_t)m_avsv.shape[1], ppf_a2vg = Tv / (size_t)m_a2vg.shape[1];
+    size_t ppf_avss = Ta / (size_t)m_avss.shape[1], ppf_v2ag = Ta / (size_t)m_v2ag.shape[1];
+    size_t ppf_vpt = Tp_v / (size_t)m_vpt.shape[1], ppf_atp = Tp_a / (size_t)m_aptp.shape[1];
+    std::printf("ppf: vt=%zu at=%zu avsv=%zu a2vg=%zu avss=%zu v2ag=%zu vpt=%zu atp=%zu\n",
+                ppf_vt, ppf_at, ppf_avsv, ppf_a2vg, ppf_avss, ppf_v2ag, ppf_vpt, ppf_atp);
+    uint16_t* vs = d_vada; uint16_t* vc = vs + 9 * sv; uint16_t* va = vc + 2 * scv;
+    uint16_t* as_ = d_aada; uint16_t* ac = as_ + 9 * sa; uint16_t* aa = ac + 2 * sca;
+    for (size_t C = 0; C < 9; ++C)
+        ada_expand_bf16_gpu(d_vt, t_v, vs + C * sv, C, C, VD, 9, emb_rows_of(m_vt, VD), ppf_vt, Tv);
+    ada_expand_bf16_gpu(d_vpt, t_vpt, vc + 0 * scv, 0, 0, VD, 2, emb_rows_of(m_vpt, VD), ppf_vpt, Tp_v);
+    ada_expand_bf16_gpu(d_vpt, t_vpt, vc + 1 * scv, 1, 1, VD, 2, emb_rows_of(m_vpt, VD), ppf_vpt, Tp_v);
+    for (size_t C = 0; C < 4; ++C)
+        ada_expand_bf16_gpu(d_avsv, t_vav, va + C * sv, C, C, VD, 5, emb_rows_of(m_avsv, VD), ppf_avsv, Tv);
+    ada_expand_bf16_gpu(d_a2vg, t_vav, va + 4 * sv, 4, 0, VD, 5, emb_rows_of(m_a2vg, VD), ppf_a2vg, Tv);
+    for (size_t C = 0; C < 9; ++C)
+        ada_expand_bf16_gpu(d_at, t_a, as_ + C * sa, C, C, AD, 9, emb_rows_of(m_at, AD), ppf_at, Ta);
+    ada_expand_bf16_gpu(d_aptp, t_aptp, ac + 0 * sca, 0, 0, AD, 2, emb_rows_of(m_aptp, AD), ppf_atp, Tp_a);
+    ada_expand_bf16_gpu(d_aptp, t_aptp, ac + 1 * sca, 1, 1, AD, 2, emb_rows_of(m_aptp, AD), ppf_atp, Tp_a);
+    for (size_t C = 0; C < 4; ++C)
+        ada_expand_bf16_gpu(d_avss, t_aav, aa + C * sa, C, C, AD, 5, emb_rows_of(m_avss, AD), ppf_avss, Ta);
+    ada_expand_bf16_gpu(d_v2ag, t_aav, aa + 4 * sa, 4, 0, AD, 5, emb_rows_of(m_v2ag, AD), ppf_v2ag, Ta);
+    DitAda ada{};
+    ada.v.shift_msa = vs + 0 * sv; ada.v.scale_msa = vs + 1 * sv; ada.v.gate_msa = vs + 2 * sv;
+    ada.v.shift_mlp = vs + 3 * sv; ada.v.scale_mlp = vs + 4 * sv; ada.v.gate_mlp = vs + 5 * sv;
+    ada.v.shift_q = vs + 6 * sv; ada.v.scale_q = vs + 7 * sv; ada.v.gate_x = vs + 8 * sv;
+    ada.v.ctx_shift = vc + 0 * scv; ada.v.ctx_scale = vc + 1 * scv;
+    ada.v_a2v_scale = va + 0 * sv; ada.v_a2v_shift = va + 1 * sv;
+    ada.v_v2a_scale = va + 2 * sv; ada.v_v2a_shift = va + 3 * sv;
+    ada.v_a2v_gate = va + 4 * sv;
+    ada.a.shift_msa = as_ + 0 * sa; ada.a.scale_msa = as_ + 1 * sa; ada.a.gate_msa = as_ + 2 * sa;
+    ada.a.shift_mlp = as_ + 3 * sa; ada.a.scale_mlp = as_ + 4 * sa; ada.a.gate_mlp = as_ + 5 * sa;
+    ada.a.shift_q = as_ + 6 * sa; ada.a.scale_q = as_ + 7 * sa; ada.a.gate_x = as_ + 8 * sa;
+    ada.a.ctx_shift = ac + 0 * sca; ada.a.ctx_scale = ac + 1 * sca;
+    ada.a_a2v_scale = aa + 0 * sa; ada.a_a2v_shift = aa + 1 * sa;
+    ada.a_v2a_scale = aa + 2 * sa; ada.a_v2a_shift = aa + 3 * sa;
+    ada.a_a2v_gate = aa + 4 * sa;
+    DitPos pos{};
+    pos.v_self = d_vpe; pos.a_self = d_ape; pos.v_cross = d_xvp; pos.a_cross = d_xap;
+    // ---- activations + scratch ----
+    DitBlockAct act{};
+    act.vx = d_vx; act.ax = d_ax; act.vctx = d_vctx; act.actx = d_actx;
+    const size_t work_n = Tv * 32768 + Tp_v * VD + (1u << 20);
+    const size_t scores_n = Tv * Tv;
+    const size_t raw_n = 64u * 1024 * 1024, wtile_n = 16384 * VD, btile_n = 32768;
+    if (cudaMalloc(&act.work, work_n * 2) != cudaSuccess ||
+        cudaMalloc(&act.scores, scores_n * 4) != cudaSuccess ||
+        cudaMalloc(&act.probs, scores_n * 2) != cudaSuccess ||
+        cudaMalloc(&act.raw, raw_n) != cudaSuccess ||
+        cudaMalloc(&act.wtile, wtile_n * 2) != cudaSuccess ||
+        cudaMalloc(&act.btile, btile_n * 2) != cudaSuccess) { std::printf("scratch alloc FAIL\n"); return 1; }
+    act.work_elems = work_n; act.scores_elems = scores_n; act.probs_elems = scores_n;
+    act.raw_bytes = raw_n; act.wtile_elems = wtile_n; act.btile_elems = btile_n;
+    if (lt_init_workspace(64ull * 1024 * 1024) != KernelStatus::OK) { std::printf("lt ws FAIL\n"); return 1; }
+    // ---- forward ----
+    ErrorCode rc = dit_block_forward(w, act, ada, pos, Tv, Ta, Tp_v, Tp_a);
+    std::printf("dit_block_forward: %d (%s)\n", (int)rc, rc == ErrorCode::OK ? "OK" : "FAIL");
+    if (rc != ErrorCode::OK) return 1;
+    // ---- compare ----
+    std::vector<uint16_t> mvx(Tv * VD), max_(Ta * AD);
+    cudaMemcpy(mvx.data(), act.vx, Tv * VD * 2, cudaMemcpyDeviceToHost);
+    cudaMemcpy(max_.data(), act.ax, Ta * AD * 2, cudaMemcpyDeviceToHost);
+    auto f32of = [](uint16_t b) -> float { uint32_t u = (uint32_t)b << 16; float v; std::memcpy(&v, &u, 4); return v; };
+    auto norm = [&](const std::vector<uint16_t>& h) -> double {
+        double s = 0;
+        for (uint16_t b : h) { double v = f32of(b); s += v * v; }
+        return std::sqrt(s);
+    };
+    std::printf("norms: in vx=%.4g ax=%.4g | mine vx=%.4g ax=%.4g | ref vx=%.4g ax=%.4g\n",
+                norm(h_vx), norm(h_ax), norm(mvx), norm(max_), norm(h_ovx), norm(h_oax));
+    auto cmp = [&](const char* tag, const std::vector<uint16_t>& mine, const std::vector<uint16_t>& ref) -> double {
+        size_t n = std::min(mine.size(), ref.size());
+        double se = 0, sr = 0, mx = 0; size_t be = 0, nf = 0;
+        for (size_t i = 0; i < n; ++i) {
+            float a = f32of(mine[i]), b = f32of(ref[i]);
+            if (!std::isfinite(a) || !std::isfinite(b)) { ++nf; continue; }
+            double d = std::fabs((double)a - b);
+            se += d * d; sr += (double)b * b;
+            if (d > mx) mx = d;
+            be += (mine[i] == ref[i]);
+        }
+        double rel = std::sqrt(se / std::max(sr, 1e-30));
+        std::printf("%s: relL2=%.4e maxabs=%.4g bitexact=%.2f%% nonfinite=%zu\n",
+                    tag, rel, mx, 100.0 * (double)be / (double)n, nf);
+        return rel;
+    };
+    double rv = cmp("vx", mvx, h_ovx), ra = cmp("ax", max_, h_oax);
+    const bool pass = rv <= 5e-2 && ra <= 5e-2;
+    std::printf("ACT5D TEST: %s\n", pass ? "PASS" : "FAIL");
+    lt_destroy_workspace();
+    return pass ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1161,6 +1413,8 @@ int main(int argc, char** argv) {
         return ditblock_test_cmd(argv[2], argc > 3 ? argv[3] : "");
     if (mode == "--sched-test" && argc > 3)
         return sched_test_cmd(argv[2], argv[3]);
+    if (mode == "--act5d-test" && argc > 3)
+        return act5d_test_cmd(argv[2], argv[3]);
     if (mode == "--rope-test" && argc > 2)
         return rope_test_cmd(argv[2]);
     if (mode == "--kops-test" && argc > 2)
