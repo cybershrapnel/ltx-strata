@@ -37,6 +37,7 @@ int usage() {
         "  --kops-test <dir>             run Step5b stateless ops on dir inputs (x/scale/shift/w/g.bf16 + dims.txt)\n"
         "  --rope-test <dir>             split-half rope gate on dir inputs (x_sv/x_sa/rot_sv/rot_sa + dims.txt)\n"
         "  --attn-test <dir>             attention gate: per-head GEMM+softmax vs torch flash/math refs\n"
+        "  --bf16gemm-test <dir>         bf16-out GEMM gate vs torch CPU ref (shapes.txt + a_/b_/ref_ files)\n"
         "  --dump-tensor <file.st> <tensor> <out.bin> raw safetensors tensor bytes\n");
     return 0;
 }
@@ -747,6 +748,44 @@ int attn_test_cmd(const std::string& dir) {
     return rc;
 }
 
+int bf16gemm_test_cmd(const std::string& dir) {
+    std::vector<std::array<int, 3>> shapes;
+    {
+        FILE* f = std::fopen((dir + "/shapes.txt").c_str(), "r");
+        if (!f) { std::printf("shapes.txt missing\n"); return 1; }
+        int m, k, n;
+        while (std::fscanf(f, "%d %d %d", &m, &k, &n) == 3) shapes.push_back({m, k, n});
+        std::fclose(f);
+    }
+    if (shapes.empty()) { std::printf("no shapes\n"); return 1; }
+    if (lt_init_workspace(64ull * 1024 * 1024) != KernelStatus::OK) { std::printf("lt ws init fail\n"); return 1; }
+    int rc = 0;
+    for (size_t i = 0; i < shapes.size(); ++i) {
+        const int M = shapes[i][0], K = shapes[i][1], N = shapes[i][2];
+        std::printf("bf16gemm %zu: M=%d K=%d N=%d\n", i, M, K, N);
+        std::vector<uint16_t> A((size_t)M * K), B((size_t)K * N), C((size_t)M * N);
+        if (!read_bin_u16(dir + "/a_" + std::to_string(i) + ".bf16", A) || A.size() != (size_t)M * K) { std::printf("read a fail\n"); rc = 1; break; }
+        if (!read_bin_u16(dir + "/b_" + std::to_string(i) + ".bf16", B) || B.size() != (size_t)K * N) { std::printf("read b fail\n"); rc = 1; break; }
+        void *dA = nullptr, *dB = nullptr, *dC = nullptr;
+        const bool ok = cudaMalloc(&dA, A.size() * 2) == cudaSuccess && cudaMalloc(&dB, B.size() * 2) == cudaSuccess &&
+                        cudaMalloc(&dC, C.size() * 2) == cudaSuccess &&
+                        cudaMemcpy(dA, A.data(), A.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess &&
+                        cudaMemcpy(dB, B.data(), B.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess;
+        if (!ok) { std::printf("alloc fail\n"); rc = 1; break; }
+        if (gemm_bf16_bf16out((const __nv_bfloat16*)dA, (const __nv_bfloat16*)dB, (uint16_t*)dC, M, K, N) != KernelStatus::OK) {
+            std::printf("gemm fail\n"); rc = 1;
+        } else if (cudaMemcpy(C.data(), dC, C.size() * 2, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            std::printf("dl fail\n"); rc = 1;
+        } else {
+            write_bin_u16(dir + "/out_" + std::to_string(i) + ".bf16", C.data(), C.size());
+        }
+        cudaFree(dA); cudaFree(dB); cudaFree(dC);
+    }
+    lt_destroy_workspace();
+    std::printf("bf16gemm done rc=%d\n", rc);
+    return rc;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -760,6 +799,8 @@ int main(int argc, char** argv) {
                               : "J:/ComfyUI-Dekstop/ComfyUI/ComfyUI/models/diffusion_models/ltx-2-3-22b-dev-Q4_K_M.gguf");
     if (mode == "--attn-test" && argc > 2)
         return attn_test_cmd(argv[2]);
+    if (mode == "--bf16gemm-test" && argc > 2)
+        return bf16gemm_test_cmd(argv[2]);
     if (mode == "--rope-test" && argc > 2)
         return rope_test_cmd(argv[2]);
     if (mode == "--kops-test" && argc > 2)
