@@ -1,0 +1,4 @@
+build/
+build_vs_garbage/
+*.obj
+*.pdb

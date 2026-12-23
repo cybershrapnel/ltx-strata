@@ -1,0 +1,80 @@
+#pragma once
+// ltx-strata :: kernels.hpp — Step 4 compute kernels (GPU) + CPU references.
+// Dequant kernels are bit-exact vs the CPU references (which are bit-exact vs
+// ComfyUI-GGUF/dequant.py): explicit __fmul_rn/__fsub_rn intrinsics prevent
+// FMA contraction under --use_fast_math.
+
+#include "gguf.hpp"  // GGUF type codes
+
+#include <cuda_runtime.h>
+#include <cuda_bf16.h>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace ltx_strata {
+
+enum class KernelStatus : int { OK = 0, ERR_CUDA = -1, ERR_CUBLASLT = -2, ERR_ARG = -3 };
+
+// ---- dequantization (GPU) ----
+// One thread per element. raw = on-disk quantized bytes (device memory).
+// out: float* or __nv_bfloat16* (to_bf16 selects; RNE rounding).
+void dequant_gguf_gpu(const void* raw, uint32_t type, size_t n_elements,
+                      void* out, bool to_bf16, cudaStream_t stream = 0);
+
+// ---- layernorm (f32, one block per row) ----
+void layernorm_f32_gpu(const float* x, float* out, int rows, int cols, float eps,
+                       const float* gamma, const float* beta, cudaStream_t stream = 0);
+void layernorm_f32_cpu(const float* x, float* out, int rows, int cols, float eps,
+                       const float* gamma, const float* beta);
+
+// ---- adaLN modulation: out[i] = x[i] * (1 + scale[i % c]) + shift[i % c] ----
+void adaln_modulate_gpu(const float* x, float* out, const float* scale, const float* shift,
+                        int n, int c, cudaStream_t stream = 0);
+void adaln_modulate_cpu(const float* x, float* out, const float* scale, const float* shift,
+                        int n, int c);
+
+// ---- bf16 conversions (host, RNE) ----
+uint16_t f32_to_bf16_rne(float f) noexcept;
+float bf16_to_f32_host(uint16_t h) noexcept;
+
+// --- Step 5b stateless ops (bf16 bits as uint16; exact torch rounding chains) ---
+// Row-wise RMS norm (no weight): out = bf16(x * bf16(rsqrt(bf16(mean(x^2)+eps))))
+void rms_norm_bf16_gpu(const uint16_t* x, uint16_t* out, size_t rows, size_t D, float eps);
+// Row-wise RMS norm with affine weight w [D] (q/k norm, eps 1e-5): out = bf16(bf16(x*r) * w)
+void rms_norm_weighted_bf16_gpu(const uint16_t* x, const uint16_t* w, uint16_t* out, size_t rows, size_t D, float eps);
+// Fused rms_adaln (comfy_kitchen eager ref): n = rms(x); out = bf16(bf16(n * bf16(1+scale)) + shift)
+void rms_adaln_bf16_gpu(const uint16_t* x, const uint16_t* scale, const uint16_t* shift,
+                        uint16_t* out, size_t rows, size_t D, float eps);
+// GELU erf-exact (torch F.gelu default): 0.5*x*(1+erf(x/sqrt2))
+void gelu_erf_bf16_gpu(const uint16_t* x, uint16_t* out, size_t n);
+// Per-head attention gate: out = 2*sigmoid(x)
+void gate2_sigmoid_bf16_gpu(const uint16_t* x, uint16_t* out, size_t n);
+
+// Split-half RoPE (LTX-2.3 rope_type="split"; comfy_kitchen DISPATCH chain,
+// identified via rope_chain_probe2: products rounded to bf16, sum f32, one final rounding).
+// x: [rows, D] bf16 bits; rot: [rows, D/2, 2, 2] bf16 bits (rotation matrices, row-major);
+// out[r, j] = bf16(bf16(cos*f) - bf16(sin*s)); out[r, p+j] = bf16(bf16(sin*f) + bf16(cos*s))
+void rope_split_half_bf16_gpu(const uint16_t* x, const uint16_t* rot, uint16_t* out,
+                              size_t rows, size_t D);
+
+// ---- cuBLASLt GEMM ----
+// Row-major C(M,N) = A(M,K) . B(K,N); A/B bf16, C f32, f32 accumulate.
+// Call lt_init_workspace() once before first use (Step 5 moves the workspace
+// into the arena's slot_io partition).
+KernelStatus lt_init_workspace(size_t bytes);
+void lt_destroy_workspace();
+KernelStatus gemm_bf16_f32out(const __nv_bfloat16* A, const __nv_bfloat16* B, float* C,
+                              int M, int K, int N, cudaStream_t stream = 0);
+// C(M,N) = A(M,K) . B(N,K)^T — all row-major contiguous bf16 (A/B), f32 C. (QK^T case)
+KernelStatus gemm_bf16_f32out_bt(const __nv_bfloat16* A, const __nv_bfloat16* B, float* C,
+                                 int M, int K, int N, cudaStream_t stream = 0);
+
+// ---- attention helpers (Step 5b) ----
+// Row-wise softmax with score scaling, bf16 output: P = softmax(S * scale), S f32 [rows, cols].
+void softmax_scale_bf16out_gpu(const float* S, uint16_t* P, size_t rows, size_t cols, float scale);
+// Head gather: x [T, H*D] bf16 -> out [T, D] bf16 (head h). Head scatter f32->bf16: src [T, D] -> dst [T, H*D] (head h).
+void gather_head_bf16_gpu(const uint16_t* x, uint16_t* out, size_t T, size_t H, size_t D, size_t h);
+void scatter_head_f32_gpu(const float* src, uint16_t* dst, size_t T, size_t H, size_t D, size_t h);
+
+} // namespace ltx_strata

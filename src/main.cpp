@@ -1,0 +1,779 @@
+// ltx-strata :: main.cpp
+// CLI entry point. Step 3 scope: arena self-test + model file inspection /
+// dequantization validation. Inference flags (--vram-tier, --chunk-*, prompt,
+// etc.) land with Step 7.
+
+#include "arena.hpp"
+#include "gguf.hpp"
+#include "kernels.hpp"
+#include "nvfp4.hpp"
+#include <array>
+#include "safetensors.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <utility>
+#include <vector>
+
+using namespace ltx_strata;
+
+namespace {
+
+int usage() {
+    std::printf(
+        "ltx-strata (Step 4 build)\n"
+        "  --selftest-arena [auto|12|16|24]   arena contract self-test on real GPU\n"
+        "  --ktest [file.gguf]                kernel validation battery (dequant/LN/modulate/GEMM)\n"
+        "  --inspect <file>                   dump safetensors/GGUF summary\n"
+        "  --dump-names <file> <out.txt>      one tensor name per line (sorted)\n"
+        "  --dequant <file.gguf> <tensor> <out.f32>   dequantize tensor to fp32 + stats\n"
+        "  --nvfp4-dequant <file.st> <prefix> <out> [--bf16]  NVFP4 text-encoder weight dequant\n"
+        "  --kops-test <dir>             run Step5b stateless ops on dir inputs (x/scale/shift/w/g.bf16 + dims.txt)\n"
+        "  --rope-test <dir>             split-half rope gate on dir inputs (x_sv/x_sa/rot_sv/rot_sa + dims.txt)\n"
+        "  --attn-test <dir>             attention gate: per-head GEMM+softmax vs torch flash/math refs\n"
+        "  --dump-tensor <file.st> <tensor> <out.bin> raw safetensors tensor bytes\n");
+    return 0;
+}
+
+bool is_gguf(const std::string& path) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    char magic[4] = {0};
+    size_t n = std::fread(magic, 1, 4, f);
+    std::fclose(f);
+    return n == 4 && std::memcmp(magic, "GGUF", 4) == 0;
+}
+
+// ------------------------------------------------------------ self-test ----
+
+int selftest_arena(const char* tier_arg) {
+    int fails = 0;
+    auto check = [&](bool cond, const char* what) {
+        std::printf("  [%s] %s\n", cond ? "PASS" : "FAIL", what);
+        if (!cond) ++fails;
+    };
+
+    std::printf("== HostPinnedArena ==\n");
+    {
+        HostPinnedArena h;
+        check(h.init(256ull * 1024 * 1024) == ErrorCode::OK, "init 256MB page-locked");
+        void* p1 = nullptr;
+        check(h.alloc(1000, &p1) == ErrorCode::OK, "alloc(1000)");
+        check(((uintptr_t)p1 & 255) == 0, "256B alignment");
+        size_t mark = h.mark();
+        void* p2 = nullptr;
+        check(h.alloc(500, &p2) == ErrorCode::OK, "alloc(500)");
+        check(p2 != p1 && ((uintptr_t)p2 & 255) == 0, "second alloc distinct+aligned");
+        check(h.used() >= 1500, "used() tracks allocations");
+        h.reset_to(mark);
+        void* p3 = nullptr;
+        h.alloc(1000, &p3);
+        check(p3 == p2, "reset_to reuses post-mark region");
+        h.reset_all();
+        void* p4 = nullptr;
+        h.alloc(1000, &p4);
+        check(p4 == p1, "reset_all rewinds to base");
+        h.destroy();
+
+        HostPinnedArena small;
+        small.init(4096);
+        void* dummy = nullptr;
+        check(small.alloc(8192, &dummy) == ErrorCode::ERR_ARENA_EXHAUSTED,
+              "oversized alloc -> ERR_ARENA_EXHAUSTED");
+        small.destroy();
+    }
+
+    std::printf("== VramArena ==\n");
+    {
+        VramTier tier = VramTier::AUTO;
+        if (tier_arg) {
+            int t = std::atoi(tier_arg);
+            if (t == 12) tier = VramTier::TIER_12GB;
+            else if (t == 16) tier = VramTier::TIER_16GB;
+            else if (t == 24) tier = VramTier::TIER_24GB;
+            else { std::printf("  bad tier arg\n"); return 1; }
+        }
+        VramArena v;
+        ErrorCode rc = v.init(tier, 0);
+        if (rc != ErrorCode::OK) {
+            std::printf("  [FAIL] init -> %d (cudaGetErrorString: %s)\n",
+                        (int)rc, cudaGetErrorString(cudaGetLastError()));
+            std::printf("  (free VRAM may be below the tier pool — close other GPU apps)\n");
+            return 1;
+        }
+        const VramTierConfig& cfg = v.config();
+        std::printf("  tier=%d pool=%zuMB compute=%zu prefetch=%zu act=%zu io=%zu\n",
+                    (int)cfg.tier, cfg.total_pool_bytes / (1024 * 1024),
+                    cfg.slot_compute_bytes / (1024 * 1024),
+                    cfg.slot_prefetch_bytes / (1024 * 1024),
+                    cfg.slot_activations_bytes / (1024 * 1024),
+                    cfg.slot_io_bytes / (1024 * 1024));
+        check(v.slot_compute() && v.slot_prefetch() && v.slot_activations() && v.slot_io(),
+              "all four slot pointers non-null");
+        check(v.slot_compute() != v.slot_prefetch() &&
+              v.slot_prefetch() != v.slot_activations() &&
+              v.slot_activations() != v.slot_io(), "slots distinct");
+        check((size_t)(v.slot_io() - v.slot_compute()) + cfg.slot_io_bytes ==
+              cfg.total_pool_bytes, "partitions tile the pool exactly");
+
+        void* c0 = v.slot_compute();
+        void* p0 = v.slot_prefetch();
+        v.swap_block_slots();
+        check(v.slot_compute() == p0 && v.slot_prefetch() == c0, "swap_block_slots swaps");
+        v.swap_block_slots();
+
+        // Prove the memory is usable: write + read back via device sync.
+        const size_t probe = 64ull * 1024 * 1024;
+        cudaError_t rc2 = cudaMemset(v.slot_compute(), 0xAB, probe);
+        rc2 = cudaMemset(v.slot_prefetch(), 0xCD, probe);
+        rc2 = cudaMemset(v.slot_activations(), 0xEF, probe);
+        rc2 = cudaDeviceSynchronize();
+        check(rc2 == cudaSuccess, "64MB memset x3 + sync (cudaMemsetAsync path later)");
+        v.destroy();
+    }
+
+    std::printf("SELFTEST: %s (%d failures)\n", fails == 0 ? "PASS" : "FAIL", fails);
+    return fails == 0 ? 0 : 1;
+}
+
+// --------------------------------------------------------------- inspect ----
+
+int inspect(const std::string& path) {
+    if (is_gguf(path)) {
+        GGUFFile g;
+        GgufStatus st = g.open(path);
+        if (st != GgufStatus::OK) {
+            std::printf("GGUF open failed: %d\n", (int)st);
+            return 1;
+        }
+        std::printf("GGUF v%u  alignment=%u  data_offset=%zu  file=%zu bytes  tensors=%zu\n",
+                    g.version(), g.alignment(), g.data_offset(), g.file_size(),
+                    g.tensor_count());
+        // type histogram
+        std::vector<std::pair<std::string, size_t>> hist;
+        for (size_t i = 0; i < g.tensor_count(); ++i) {
+            const char* nm = gguf_type_name(g.tensor_info(i).type);
+            bool found = false;
+            for (auto& h : hist) if (h.first == nm) { h.second++; found = true; break; }
+            if (!found) hist.push_back({nm, 1});
+        }
+        std::printf("types:");
+        for (auto& h : hist) std::printf(" %s=%zu", h.first.c_str(), h.second);
+        std::printf("\n");
+        std::string config;
+        if (g.get_meta_string("config", &config) == GgufStatus::OK)
+            std::printf("metadata: %zu entries, config string %zu bytes\n",
+                        g.metadata().size(), config.size());
+        for (size_t i = 0; i < g.tensor_count() && i < 3; ++i) {
+            const auto& t = g.tensor_info(i);
+            std::printf("  [%zu] %s  %s  dims=[", i, t.name.c_str(),
+                        gguf_type_name(t.type));
+            for (size_t d = 0; d < t.dims.size(); ++d)
+                std::printf("%s%llu", d ? "," : "", (unsigned long long)t.dims[d]);
+            std::printf("]  off=%llu  bytes=%zu\n", (unsigned long long)t.offset, t.n_bytes);
+        }
+        return 0;
+    }
+
+    SafetensorsFile s;
+    ErrorCode rc = s.open(path);
+    if (rc != ErrorCode::OK) {
+        std::printf("safetensors open failed: %d\n", (int)rc);
+        return 1;
+    }
+    std::printf("safetensors  file=%zu bytes  data_start=%zu  tensors=%zu\n",
+                s.file_size(), s.data_start(), s.tensor_count());
+    std::vector<std::pair<std::string, size_t>> hist;
+    for (size_t i = 0; i < s.tensor_count(); ++i) {
+        const char* nm = st_dtype_name(s.tensor_info(i).dtype);
+        bool found = false;
+        for (auto& h : hist) if (h.first == nm) { h.second++; found = true; break; }
+        if (!found) hist.push_back({nm, 1});
+    }
+    std::printf("dtypes:");
+    for (auto& h : hist) std::printf(" %s=%zu", h.first.c_str(), h.second);
+    std::printf("\n");
+    for (size_t i = 0; i < s.tensor_count() && i < 3; ++i) {
+        const auto& t = s.tensor_info(i);
+        std::printf("  [%zu] %s  %s  shape=[", i, t.name.c_str(),
+                    st_dtype_name(t.dtype));
+        for (size_t d = 0; d < t.shape.size(); ++d)
+            std::printf("%s%lld", d ? "," : "", (long long)t.shape[d]);
+        std::printf("]  bytes=%zu\n", t.byte_size);
+    }
+    return 0;
+}
+
+// ----------------------------------------------------------- dump-names ----
+
+int dump_names(const std::string& path, const std::string& out_path) {
+    std::vector<std::string> names;
+    if (is_gguf(path)) {
+        GGUFFile g;
+        if (g.open(path) != GgufStatus::OK) { std::printf("gguf open failed\n"); return 1; }
+        for (size_t i = 0; i < g.tensor_count(); ++i) names.push_back(g.tensor_info(i).name);
+    } else {
+        SafetensorsFile s;
+        if (s.open(path) != ErrorCode::OK) { std::printf("st open failed\n"); return 1; }
+        for (size_t i = 0; i < s.tensor_count(); ++i) names.push_back(s.tensor_info(i).name);
+    }
+    std::sort(names.begin(), names.end());
+    FILE* f = std::fopen(out_path.c_str(), "wb");
+    if (!f) { std::printf("cannot write %s\n", out_path.c_str()); return 1; }
+    for (auto& n : names) std::fprintf(f, "%s\n", n.c_str());
+    std::fclose(f);
+    std::printf("wrote %zu names -> %s\n", names.size(), out_path.c_str());
+    return 0;
+}
+
+// --------------------------------------------------------------- dequant ----
+
+int dequant(const std::string& path, const std::string& tensor, const std::string& out_path) {
+    GGUFFile g;
+    if (g.open(path) != GgufStatus::OK) { std::printf("gguf open failed\n"); return 1; }
+    const GGUFTensorInfo* t = g.find_tensor(tensor);
+    if (!t) { std::printf("tensor not found: %s\n", tensor.c_str()); return 1; }
+    std::printf("tensor '%s' type=%s elements=%llu on-disk=%zu bytes\n",
+                t->name.c_str(), gguf_type_name(t->type),
+                (unsigned long long)t->n_elements, t->n_bytes);
+
+    std::vector<float> buf(t->n_elements);
+    size_t written = 0;
+    GgufStatus st = g.dequantize_to_f32(*t, buf.data(), buf.size(), &written);
+    if (st != GgufStatus::OK) {
+        std::printf("dequant failed: %d (Q5_K/Q6_K land with Step 4)\n", (int)st);
+        return 2;
+    }
+    // stats
+    double sum = 0, sum2 = 0, mn = 1e30, mx = -1e30;
+    for (size_t i = 0; i < written; ++i) {
+        double v = buf[i];
+        sum += v; sum2 += v * v;
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+    }
+    double mean = sum / written;
+    double var = sum2 / written - mean * mean;
+    std::printf("dequantized %zu f32: mean=%.6g std=%.6g min=%.6g max=%.6g\n",
+                written, mean, std::sqrt(var > 0 ? var : 0), mn, mx);
+    FILE* f = std::fopen(out_path.c_str(), "wb");
+    if (!f) { std::printf("cannot write %s\n", out_path.c_str()); return 1; }
+    std::fwrite(buf.data(), 4, written, f);
+    std::fclose(f);
+    std::printf("wrote %s\n", out_path.c_str());
+    return 0;
+}
+
+int dump_tensor(const std::string& path, const std::string& tensor, const std::string& out_path) {
+    SafetensorsFile s;
+    if (s.open(path) != ErrorCode::OK) { std::printf("st open failed\n"); return 1; }
+    const STTensorInfo* t = s.find_tensor(tensor);
+    if (!t) { std::printf("tensor not found: %s\n", tensor.c_str()); return 1; }
+    const void* data = s.tensor_data(*t);
+    FILE* f = std::fopen(out_path.c_str(), "wb");
+    if (!f) { std::printf("cannot write %s\n", out_path.c_str()); return 1; }
+    std::fwrite(data, 1, t->byte_size, f);
+    std::fclose(f);
+    std::printf("dumped %s (%s, %zu bytes) -> %s\n", t->name.c_str(),
+                st_dtype_name(t->dtype), t->byte_size, out_path.c_str());
+    return 0;
+}
+
+// ---------------------------------------------------------------- ktest ----
+
+int ktest(const std::string& gguf_path) {
+    int fails = 0;
+    auto check = [&](bool cond, const char* what) {
+        std::printf("  [%s] %s\n", cond ? "PASS" : "FAIL", what);
+        if (!cond) ++fails;
+    };
+    char buf[160];
+
+    GGUFFile g;
+    if (g.open(gguf_path) != GgufStatus::OK) {
+        std::printf("cannot open %s\n", gguf_path.c_str());
+        return 1;
+    }
+
+    const GGUFTensorInfo *t4 = nullptr, *t5 = nullptr, *t6 = nullptr;
+    for (size_t i = 0; i < g.tensor_count(); ++i) {
+        const auto& t = g.tensor_info(i);
+        if (!t4 && t.type == GGUF_Q4_K) t4 = &t;
+        if (!t5 && t.type == GGUF_Q5_K) t5 = &t;
+        if (!t6 && t.type == GGUF_Q6_K) t6 = &t;
+    }
+
+    std::printf("== GPU dequant vs CPU reference (bit-exact gates) ==\n");
+    {
+        const GGUFTensorInfo* cases[3] = {t4, t5, t6};
+        const char* names[3] = {"Q4_K", "Q5_K", "Q6_K"};
+        for (int ci = 0; ci < 3; ++ci) {
+            const GGUFTensorInfo* t = cases[ci];
+            if (!t) { std::snprintf(buf, sizeof(buf), "%s tensor found", names[ci]); check(false, buf); continue; }
+            size_t n = t->n_elements;
+            std::vector<float> cpu(n);
+            size_t w = 0;
+            if (g.dequantize_to_f32(*t, cpu.data(), n, &w) != GgufStatus::OK || w != n) {
+                std::snprintf(buf, sizeof(buf), "%s CPU dequant", names[ci]);
+                check(false, buf);
+                continue;
+            }
+            void *raw_d = nullptr, *outf_d = nullptr, *outbf_d = nullptr;
+            cudaMalloc(&raw_d, t->n_bytes);
+            cudaMalloc(&outf_d, n * 4);
+            cudaMalloc(&outbf_d, n * 2);
+            std::vector<float> gpu_f(n);
+            std::vector<uint16_t> gpu_bf(n);
+            cudaError_t rc = cudaMemcpy(raw_d, g.tensor_data(*t), t->n_bytes, cudaMemcpyHostToDevice);
+            dequant_gguf_gpu(raw_d, t->type, n, outf_d, false);
+            dequant_gguf_gpu(raw_d, t->type, n, outbf_d, true);
+            rc = cudaMemcpy(gpu_f.data(), outf_d, n * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(gpu_bf.data(), outbf_d, n * 2, cudaMemcpyDeviceToHost);
+            cudaDeviceSynchronize();
+            check(rc == cudaSuccess, "cuda memcpys");
+
+            bool f32_exact = true;
+            size_t first_bad = 0;
+            for (size_t i = 0; i < n; ++i) {
+                uint32_t a, b;
+                std::memcpy(&a, &cpu[i], 4);
+                std::memcpy(&b, &gpu_f[i], 4);
+                if (a != b) { f32_exact = false; first_bad = i; break; }
+            }
+            bool bf_exact = true;
+            for (size_t i = 0; i < n; ++i) {
+                if (gpu_bf[i] != f32_to_bf16_rne(cpu[i])) { bf_exact = false; break; }
+            }
+            std::printf("  %s '%s' n=%zu on-disk=%zu\n", names[ci], t->name.c_str(), n, t->n_bytes);
+            std::snprintf(buf, sizeof(buf), "%s f32 bit-exact (first mismatch @%zu)", names[ci], first_bad);
+            check(f32_exact, buf);
+            std::snprintf(buf, sizeof(buf), "%s bf16 RNE bit-exact", names[ci]);
+            check(bf_exact, buf);
+            cudaFree(raw_d); cudaFree(outf_d); cudaFree(outbf_d);
+        }
+    }
+
+    std::printf("== LayerNorm GPU vs CPU ==\n");
+    {
+        const int rows = 32, cols = 512;
+        uint32_t s = 12345;
+        auto rnd = [&]() { s = s * 1664525u + 1013904223u; return (float)(int32_t)(s >> 8) / 8388608.0f - 1.0f; };
+        std::vector<float> x((size_t)rows * cols), gamma(cols), beta(cols);
+        std::vector<float> out_cpu((size_t)rows * cols), out_gpu((size_t)rows * cols);
+        for (auto& v : x) v = rnd();
+        for (auto& v : gamma) v = 0.5f + 0.5f * rnd();
+        for (auto& v : beta) v = 0.5f * rnd();
+        layernorm_f32_cpu(x.data(), out_cpu.data(), rows, cols, 1e-5f, gamma.data(), beta.data());
+
+        float *x_d, *out_d, *g_d, *b_d;
+        cudaMalloc(&x_d, x.size() * 4);
+        cudaMalloc(&out_d, out_cpu.size() * 4);
+        cudaMalloc(&g_d, gamma.size() * 4);
+        cudaMalloc(&b_d, beta.size() * 4);
+        cudaMemcpy(x_d, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(g_d, gamma.data(), gamma.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(b_d, beta.data(), beta.size() * 4, cudaMemcpyHostToDevice);
+        layernorm_f32_gpu(x_d, out_d, rows, cols, 1e-5f, g_d, b_d);
+        cudaMemcpy(out_gpu.data(), out_d, out_gpu.size() * 4, cudaMemcpyDeviceToHost);
+        cudaDeviceSynchronize();
+
+        double maxerr = 0;
+        for (size_t i = 0; i < out_cpu.size(); ++i)
+            maxerr = std::max(maxerr, (double)std::fabs(out_cpu[i] - out_gpu[i]));
+        std::printf("  max_abs_err = %.3g\n", maxerr);
+        check(maxerr < 1e-4, "layernorm within 1e-4");
+        cudaFree(x_d); cudaFree(out_d); cudaFree(g_d); cudaFree(b_d);
+    }
+
+    std::printf("== adaLN modulation GPU vs CPU (bit-exact) ==\n");
+    {
+        const int n = 8192, c = 256;
+        uint32_t s = 777;
+        auto rnd = [&]() { s = s * 1664525u + 1013904223u; return (float)(int32_t)(s >> 8) / 8388608.0f - 1.0f; };
+        std::vector<float> x(n), scale(c), shift(c), out_cpu(n), out_gpu(n);
+        for (auto& v : x) v = rnd();
+        for (auto& v : scale) v = 0.1f * rnd();
+        for (auto& v : shift) v = 0.1f * rnd();
+        adaln_modulate_cpu(x.data(), out_cpu.data(), scale.data(), shift.data(), n, c);
+
+        float *x_d, *out_d, *sc_d, *sh_d;
+        cudaMalloc(&x_d, n * 4); cudaMalloc(&out_d, n * 4);
+        cudaMalloc(&sc_d, c * 4); cudaMalloc(&sh_d, c * 4);
+        cudaMemcpy(x_d, x.data(), n * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(sc_d, scale.data(), c * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(sh_d, shift.data(), c * 4, cudaMemcpyHostToDevice);
+        adaln_modulate_gpu(x_d, out_d, sc_d, sh_d, n, c);
+        cudaMemcpy(out_gpu.data(), out_d, n * 4, cudaMemcpyDeviceToHost);
+        cudaDeviceSynchronize();
+
+        bool exact = true;
+        for (int i = 0; i < n; ++i) {
+            uint32_t a, b;
+            std::memcpy(&a, &out_cpu[i], 4);
+            std::memcpy(&b, &out_gpu[i], 4);
+            if (a != b) { exact = false; break; }
+        }
+        check(exact, "modulation bit-exact");
+        cudaFree(x_d); cudaFree(out_d); cudaFree(sc_d); cudaFree(sh_d);
+    }
+
+    std::printf("== cuBLASLt GEMM (bf16 x bf16 -> f32) vs CPU reference ==\n");
+    {
+        const int M = 64, K = 512, N = 128;
+        if (!t4 || t4->n_elements < (size_t)K * N) {
+            check(false, "GEMM test tensor available");
+        } else {
+            std::vector<float> wdeq((size_t)K * N);
+            size_t w = 0;
+            g.dequantize_to_f32(*t4, wdeq.data(), (size_t)K * N, &w);
+
+            uint32_t s = 424242;
+            auto rnd = [&]() { s = s * 1664525u + 1013904223u; return (float)(int32_t)(s >> 8) / 8388608.0f - 1.0f; };
+            std::vector<uint16_t> Abf((size_t)M * K), Bbf((size_t)K * N);
+            for (auto& v : Abf) v = f32_to_bf16_rne(rnd());
+            for (size_t i = 0; i < Bbf.size(); ++i) Bbf[i] = f32_to_bf16_rne(wdeq[i]);
+
+            // CPU reference: f32 sequential accumulation over the same bf16 values
+            std::vector<float> Ccpu((size_t)M * N, 0.f);
+            for (int i = 0; i < M; ++i)
+                for (int j = 0; j < N; ++j) {
+                    float acc = 0.f;
+                    for (int k = 0; k < K; ++k)
+                        acc += bf16_to_f32_host(Abf[(size_t)i * K + k]) *
+                               bf16_to_f32_host(Bbf[(size_t)k * N + j]);
+                    Ccpu[(size_t)i * N + j] = acc;
+                }
+
+            check(lt_init_workspace(32ull * 1024 * 1024) == KernelStatus::OK, "lt workspace init");
+            __nv_bfloat16 *a_d, *b_d;
+            float *c_d;
+            cudaMalloc(&a_d, Abf.size() * 2);
+            cudaMalloc(&b_d, Bbf.size() * 2);
+            cudaMalloc(&c_d, (size_t)M * N * 4);
+            cudaMemcpy(a_d, Abf.data(), Abf.size() * 2, cudaMemcpyHostToDevice);
+            cudaMemcpy(b_d, Bbf.data(), Bbf.size() * 2, cudaMemcpyHostToDevice);
+            KernelStatus st = gemm_bf16_f32out(a_d, b_d, c_d, M, K, N);
+            check(st == KernelStatus::OK, "cublasLt matmul status OK");
+            std::vector<float> Cgpu((size_t)M * N);
+            cudaMemcpy(Cgpu.data(), c_d, Cgpu.size() * 4, cudaMemcpyDeviceToHost);
+            cudaDeviceSynchronize();
+
+            double num = 0, den = 0;
+            for (size_t i = 0; i < Ccpu.size(); ++i) {
+                double d = Ccpu[i] - Cgpu[i];
+                num += d * d;
+                den += (double)Ccpu[i] * Ccpu[i];
+            }
+            double rel = den > 0 ? std::sqrt(num / den) : num;
+            std::printf("  rel Frobenius err = %.3g\n", rel);
+            check(rel < 1e-3, "gemm rel err < 1e-3");
+            cudaFree(a_d); cudaFree(b_d); cudaFree(c_d);
+            lt_destroy_workspace();
+        }
+    }
+
+    std::printf("KTEST: %s (%d failures)\n", fails == 0 ? "PASS" : "FAIL", fails);
+    return fails == 0 ? 0 : 1;
+}
+
+// ---------------------------------------------------------- nvfp4 dequant ----
+
+int nvfp4_dequant_cmd(const std::string& st_path, const std::string& prefix,
+                      const std::string& out_path, bool to_bf16) {
+    SafetensorsFile s;
+    if (s.open(st_path) != ErrorCode::OK) { std::printf("st open failed\n"); return 1; }
+
+    const STTensorInfo* qw = s.find_tensor(prefix + ".weight");
+    const STTensorInfo* qbs = s.find_tensor(prefix + ".weight_scale");
+    const STTensorInfo* qts = s.find_tensor(prefix + ".weight_scale_2");
+    const STTensorInfo* conf = s.find_tensor(prefix + ".comfy_quant");
+    if (!qw || !qbs || !qts) {
+        std::printf("missing tensors for prefix '%s' (weight=%d scale=%d scale2=%d)\n",
+                    prefix.c_str(), qw != nullptr, qbs != nullptr, qts != nullptr);
+        return 1;
+    }
+    if (conf && conf->byte_size > 0 && conf->byte_size < 200) {
+        std::printf("comfy_quant: %.*s\n", (int)conf->byte_size, (const char*)s.tensor_data(*conf));
+    }
+    if (qw->shape.size() != 2) { std::printf("weight not 2D\n"); return 1; }
+    const size_t out_rows = (size_t)qw->shape[0];
+    const size_t in_cols = (size_t)qw->shape[1] * 2; // packed U8 -> fp4 elements
+    if (qbs->shape.size() != 2 || (size_t)qbs->shape[0] != out_rows ||
+        (size_t)qbs->shape[1] != in_cols / 16) {
+        std::printf("scale shape mismatch: %lldx%lld vs %zux%zu\n",
+                    (long long)qbs->shape[0], (long long)qbs->shape[1], out_rows, in_cols / 16);
+        return 1;
+    }
+    float gs = 0.f;
+    std::memcpy(&gs, s.tensor_data(*qts), 4);
+    std::printf("dequant NVFP4 '%s': [%zu, %zu] global=%g -> %s\n",
+                prefix.c_str(), out_rows, in_cols, gs, to_bf16 ? "bf16" : "f32");
+
+    std::vector<float> out_f(out_rows * in_cols);
+    std::vector<uint16_t> out_bf(out_rows * in_cols);
+    Nvfp4Status st = nvfp4_dequantize((const uint8_t*)s.tensor_data(*qw),
+                                      (const uint8_t*)s.tensor_data(*qbs),
+                                      gs, out_rows, in_cols,
+                                      to_bf16 ? (void*)out_bf.data() : (void*)out_f.data(),
+                                      to_bf16);
+    if (st != Nvfp4Status::OK) { std::printf("dequant failed: %d\n", (int)st); return 1; }
+
+    double sum = 0, sum2 = 0, mn = 1e30, mx = -1e30;
+    auto acc = [&](float v) {
+        double d = v;
+        sum += d; sum2 += d * d;
+        if (d < mn) mn = d;
+        if (d > mx) mx = d;
+    };
+    if (to_bf16) { for (uint16_t b : out_bf) acc(bf16_to_f32_host(b)); }
+    else { for (float v : out_f) acc(v); }
+    double mean = sum / (double)out_f.size();
+    double var = sum2 / out_f.size() - mean * mean;
+    std::printf("stats: mean=%.6g std=%.6g min=%.6g max=%.6g\n",
+                mean, std::sqrt(var > 0 ? var : 0), mn, mx);
+
+    FILE* f = std::fopen(out_path.c_str(), "wb");
+    if (!f) { std::printf("cannot write %s\n", out_path.c_str()); return 1; }
+    if (to_bf16) std::fwrite(out_bf.data(), 2, out_bf.size(), f);
+    else std::fwrite(out_f.data(), 4, out_f.size(), f);
+    std::fclose(f);
+    std::printf("wrote %s (%zu elements)\n", out_path.c_str(), out_f.size());
+    return 0;
+}
+
+// ---------------------------------------------------------- kops test -------
+
+static bool read_bin_u16(const std::string& path, std::vector<uint16_t>& out) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    std::fseek(f, 0, SEEK_END);
+    const long n = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    out.resize((size_t)n / 2);
+    const size_t rd = out.empty() ? 0 : std::fread(out.data(), 2, out.size(), f);
+    std::fclose(f);
+    return rd == out.size();
+}
+static bool write_bin_u16(const std::string& path, const uint16_t* data, size_t n) {
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    std::fwrite(data, 2, n, f);
+    std::fclose(f);
+    return true;
+}
+
+int kops_test_cmd(const std::string& dir) {
+    size_t rows = 0, D = 0, N = 0;
+    {
+        FILE* f = std::fopen((dir + "/dims.txt").c_str(), "r");
+        if (!f || std::fscanf(f, "%zu %zu %zu", &rows, &D, &N) != 3) {
+            if (f) std::fclose(f);
+            std::printf("dims.txt missing/bad\n");
+            return 1;
+        }
+        std::fclose(f);
+    }
+    std::vector<uint16_t> x, scale, shift, w, g;
+    if (!read_bin_u16(dir + "/x.bf16", x) || x.size() != rows * D) { std::printf("x.bf16 bad\n"); return 1; }
+    if (!read_bin_u16(dir + "/scale.bf16", scale) || scale.size() != rows * D) { std::printf("scale.bf16 bad\n"); return 1; }
+    if (!read_bin_u16(dir + "/shift.bf16", shift) || shift.size() != rows * D) { std::printf("shift.bf16 bad\n"); return 1; }
+    if (!read_bin_u16(dir + "/w.bf16", w) || w.size() != D) { std::printf("w.bf16 bad\n"); return 1; }
+    if (!read_bin_u16(dir + "/g.bf16", g) || g.size() != N) { std::printf("g.bf16 bad\n"); return 1; }
+    std::printf("kops: rows=%zu D=%zu N=%zu\n", rows, D, N);
+
+    uint16_t *dx = nullptr, *ds = nullptr, *dh = nullptr, *dw = nullptr, *dg = nullptr;
+    uint16_t *o1 = nullptr, *o2 = nullptr, *o3 = nullptr, *o4 = nullptr, *o5 = nullptr;
+    auto up = [&](uint16_t*& p, const uint16_t* h, size_t n) {
+        if (cudaMalloc(&p, n * 2) != cudaSuccess) { std::printf("cudaMalloc fail\n"); return false; }
+        if (cudaMemcpy(p, h, n * 2, cudaMemcpyHostToDevice) != cudaSuccess) { std::printf("cudaMemcpy fail\n"); return false; }
+        return true;
+    };
+    int rc = 0;
+    do {
+        if (!up(dx, x.data(), rows * D) || !up(ds, scale.data(), rows * D) || !up(dh, shift.data(), rows * D) ||
+            !up(dw, w.data(), D) || !up(dg, g.data(), N)) { rc = 1; break; }
+        if (cudaMalloc(&o1, rows * D * 2) || cudaMalloc(&o2, rows * D * 2) || cudaMalloc(&o3, rows * D * 2) ||
+            cudaMalloc(&o4, N * 2) || cudaMalloc(&o5, N * 2)) {
+            // cudaMalloc returns error code directly; any nonzero = fail
+        }
+        if (o1 && o2 && o3 && o4 && o5) {
+            rms_norm_bf16_gpu(dx, o1, rows, D, 1e-6f);
+            rms_norm_weighted_bf16_gpu(dx, dw, o2, rows, D, 1e-5f);
+            rms_adaln_bf16_gpu(dx, ds, dh, o3, rows, D, 1e-6f);
+            gelu_erf_bf16_gpu(dg, o4, N);
+            gate2_sigmoid_bf16_gpu(dg, o5, N);
+            if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("kernel sync fail\n"); rc = 1; break; }
+            std::vector<uint16_t> h(rows * D);
+            auto down = [&](uint16_t* d, const char* name) {
+                if (cudaMemcpy(h.data(), d, rows * D * 2, cudaMemcpyDeviceToHost) != cudaSuccess) rc = 1;
+                if (!write_bin_u16(dir + "/" + name, h.data(), rows * D)) rc = 1;
+            };
+            down(o1, "out_rmsnorm.bf16");
+            down(o2, "out_rmsnormw.bf16");
+            down(o3, "out_rmsadaln.bf16");
+            std::vector<uint16_t> hn(N);
+            auto downn = [&](uint16_t* d, const char* name) {
+                if (cudaMemcpy(hn.data(), d, N * 2, cudaMemcpyDeviceToHost) != cudaSuccess) rc = 1;
+                if (!write_bin_u16(dir + "/" + name, hn.data(), N)) rc = 1;
+            };
+            downn(o4, "out_gelu.bf16");
+            downn(o5, "out_gate.bf16");
+        } else {
+            std::printf("cudaMalloc outputs fail\n");
+            rc = 1;
+        }
+    } while (0);
+    for (uint16_t* p : {dx, ds, dh, dw, dg, o1, o2, o3, o4, o5}) if (p) cudaFree(p);
+    std::printf("kops done rc=%d\n", rc);
+    return rc;
+}
+
+// ---------------------------------------------------------- rope test -------
+
+int rope_test_cmd(const std::string& dir) {
+    size_t B = 0, S = 0, H = 0, D = 0, p = 0, Ba = 0, Ta = 0, Da = 0, pa = 0;
+    {
+        FILE* f = std::fopen((dir + "/dims.txt").c_str(), "r");
+        if (!f || std::fscanf(f, "%zu %zu %zu %zu %zu %zu %zu %zu %zu",
+                              &B, &S, &H, &D, &p, &Ba, &Ta, &Da, &pa) != 9) {
+            if (f) std::fclose(f);
+            std::printf("dims.txt bad\n");
+            return 1;
+        }
+        std::fclose(f);
+    }
+    std::printf("rope: video %zux%zu H=%zu D=%zu p=%zu | audio %zux%zu D=%zu p=%zu\n",
+                B, S, H, D, p, Ba, Ta, Da, pa);
+    int rc = 0;
+    struct Case { const char* x; const char* rot; const char* out; size_t rows, D; };
+    Case cases[2] = {
+        {"x_sv.bf16", "rot_sv.bf16", "out_sv.bf16", B * S * H, D},
+        {"x_sa.bf16", "rot_sa.bf16", "out_sa.bf16", Ba * Ta * 32, Da},
+    };
+    for (auto& c : cases) {
+        std::vector<uint16_t> x, rot, out;
+        if (!read_bin_u16(dir + "/" + c.x, x) || x.size() != c.rows * c.D) { std::printf("%s bad\n", c.x); rc = 1; break; }
+        if (!read_bin_u16(dir + "/" + c.rot, rot) || rot.size() != c.rows * (c.D / 2) * 4) { std::printf("%s bad\n", c.rot); rc = 1; break; }
+        uint16_t *dx = nullptr, *dr = nullptr, *do_ = nullptr;
+        if (cudaMalloc(&dx, x.size() * 2) || cudaMalloc(&dr, rot.size() * 2) || cudaMalloc(&do_, x.size() * 2)) {
+            std::printf("cudaMalloc fail\n"); rc = 1; break;
+        }
+        cudaMemcpy(dx, x.data(), x.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dr, rot.data(), rot.size() * 2, cudaMemcpyHostToDevice);
+        rope_split_half_bf16_gpu(dx, dr, do_, c.rows, c.D);
+        if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("sync fail\n"); rc = 1; }
+        out.resize(x.size());
+        cudaMemcpy(out.data(), do_, x.size() * 2, cudaMemcpyDeviceToHost);
+        write_bin_u16(dir + "/" + c.out, out.data(), out.size());
+        cudaFree(dx); cudaFree(dr); cudaFree(do_);
+        std::printf("  %s -> %s done (%zu rows)\n", c.x, c.out, c.rows);
+    }
+    std::printf("rope done rc=%d\n", rc);
+    return rc;
+}
+
+// ---------------------------------------------------------- attn test -------
+
+int attn_test_cmd(const std::string& dir) {
+    int nc = 0;
+    std::vector<std::array<size_t, 5>> cases;
+    {
+        FILE* f = std::fopen((dir + "/dims.txt").c_str(), "r");
+        if (!f || std::fscanf(f, "%d", &nc) != 1 || nc <= 0) {
+            if (f) std::fclose(f);
+            std::printf("dims.txt bad\n"); return 1;
+        }
+        cases.resize((size_t)nc);
+        for (int i = 0; i < nc; ++i) {
+            if (std::fscanf(f, "%zu %zu %zu %zu %zu", &cases[i][0], &cases[i][1], &cases[i][2],
+                            &cases[i][3], &cases[i][4]) != 5) {
+                std::fclose(f); std::printf("case %d bad\n", i); return 1;
+            }
+        }
+        std::fclose(f);
+    }
+    if (lt_init_workspace(64ull * 1024 * 1024) != KernelStatus::OK) { std::printf("lt ws init fail\n"); return 1; }
+    int rc = 0;
+    for (int ci = 0; ci < nc; ++ci) {
+        const size_t B = cases[ci][0], Tq = cases[ci][1], Tkv = cases[ci][2], H = cases[ci][3], D = cases[ci][4];
+        std::printf("attn case %d: B=%zu Tq=%zu Tkv=%zu H=%zu D=%zu\n", ci, B, Tq, Tkv, H, D);
+        std::vector<uint16_t> q, k, v, out(B * Tq * H * D);
+        if (!read_bin_u16(dir + "/q_" + std::to_string(ci) + ".bf16", q) || q.size() != B * Tq * H * D) { rc = 1; break; }
+        if (!read_bin_u16(dir + "/k_" + std::to_string(ci) + ".bf16", k) || k.size() != B * Tkv * H * D) { rc = 1; break; }
+        if (!read_bin_u16(dir + "/v_" + std::to_string(ci) + ".bf16", v) || v.size() != B * Tkv * H * D) { rc = 1; break; }
+
+        void *dq = nullptr, *dk = nullptr, *dv = nullptr, *dout = nullptr;
+        void *qh = nullptr, *kh = nullptr, *vh = nullptr, *dp = nullptr;
+        void *dS = nullptr, *dO = nullptr;
+        auto up = [&](void*& p, size_t bytes, const void* h = nullptr) {
+            if (cudaMalloc(&p, bytes) != cudaSuccess) return false;
+            if (h && cudaMemcpy(p, h, bytes, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+            return true;
+        };
+        bool alloc_ok = up(dq, q.size() * 2, q.data()) && up(dk, k.size() * 2, k.data()) &&
+                        up(dv, v.size() * 2, v.data()) && up(dout, out.size() * 2) &&
+                        up(qh, Tq * D * 2) && up(kh, Tkv * D * 2) && up(vh, Tkv * D * 2) &&
+                        up(dp, Tq * Tkv * 2) && up(dS, Tq * Tkv * 4) && up(dO, Tq * D * 4);
+        if (!alloc_ok) { std::printf("alloc fail\n"); rc = 1; break; }
+        const float scale = 1.0f / std::sqrt((float)D);
+        for (size_t b = 0; b < B && rc == 0; ++b) {
+            for (size_t h = 0; h < H; ++h) {
+                gather_head_bf16_gpu((const uint16_t*)dq + b * Tq * H * D, (uint16_t*)qh, Tq, H, D, h);
+                gather_head_bf16_gpu((const uint16_t*)dk + b * Tkv * H * D, (uint16_t*)kh, Tkv, H, D, h);
+                gather_head_bf16_gpu((const uint16_t*)dv + b * Tkv * H * D, (uint16_t*)vh, Tkv, H, D, h);
+                if (gemm_bf16_f32out_bt((const __nv_bfloat16*)qh, (const __nv_bfloat16*)kh, (float*)dS,
+                                        (int)Tq, (int)D, (int)Tkv) != KernelStatus::OK) { std::printf("QK gemm fail\n"); rc = 1; break; }
+                softmax_scale_bf16out_gpu((const float*)dS, (uint16_t*)dp, Tq, Tkv, scale);
+                if (gemm_bf16_f32out((const __nv_bfloat16*)dp, (const __nv_bfloat16*)vh, (float*)dO,
+                                     (int)Tq, (int)Tkv, (int)D) != KernelStatus::OK) { std::printf("PV gemm fail\n"); rc = 1; break; }
+                scatter_head_f32_gpu((const float*)dO, (uint16_t*)dout + b * Tq * H * D, Tq, H, D, h);
+            }
+        }
+        if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("sync fail\n"); rc = 1; }
+        cudaMemcpy(out.data(), dout, out.size() * 2, cudaMemcpyDeviceToHost);
+        write_bin_u16(dir + "/out_" + std::to_string(ci) + ".bf16", out.data(), out.size());
+        for (void* p : {(void*)dq, (void*)dk, (void*)dv, (void*)dout, (void*)qh, (void*)kh,
+                        (void*)vh, (void*)dp, (void*)dS, (void*)dO}) if (p) cudaFree(p);
+        std::printf("  case %d done rc=%d\n", ci, rc);
+    }
+    lt_destroy_workspace();
+    std::printf("attn done rc=%d\n", rc);
+    return rc;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 2) return usage();
+    std::string mode = argv[1];
+
+    if (mode == "--selftest-arena")
+        return selftest_arena(argc > 2 ? argv[2] : nullptr);
+    if (mode == "--ktest")
+        return ktest(argc > 2 ? argv[2]
+                              : "J:/ComfyUI-Dekstop/ComfyUI/ComfyUI/models/diffusion_models/ltx-2-3-22b-dev-Q4_K_M.gguf");
+    if (mode == "--attn-test" && argc > 2)
+        return attn_test_cmd(argv[2]);
+    if (mode == "--rope-test" && argc > 2)
+        return rope_test_cmd(argv[2]);
+    if (mode == "--kops-test" && argc > 2)
+        return kops_test_cmd(argv[2]);
+    if (mode == "--nvfp4-dequant" && argc > 4)
+        return nvfp4_dequant_cmd(argv[2], argv[3], argv[4],
+                                 argc > 5 && std::string(argv[5]) == "--bf16");
+    if (mode == "--inspect" && argc > 2)
+        return inspect(argv[2]);
+    if (mode == "--dump-names" && argc > 3)
+        return dump_names(argv[2], argv[3]);
+    if (mode == "--dequant" && argc > 4)
+        return dequant(argv[2], argv[3], argv[4]);
+    if (mode == "--dump-tensor" && argc > 4)
+        return dump_tensor(argv[2], argv[3], argv[4]);
+    return usage();
+}

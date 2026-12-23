@@ -1,0 +1,615 @@
+// ltx-strata :: kernels.cu — Step 4 compute kernels.
+//
+// Bit-exactness strategy: every quant-math path uses explicit round-to-nearest
+// intrinsics (__fmul_rn/__fsub_rn/__fadd_rn) so --use_fast_math cannot contract
+// operations into FMA and diverge from the SSE2 CPU reference. Integer unpacks
+// are exact; int->float conversions of small integers are exact.
+
+#include "kernels.hpp"
+
+#include <cublasLt.h>
+#include <cuda_bf16.h>
+
+#include <cstring>
+
+namespace ltx_strata {
+
+// ---------------------------------------------------------- conversions ----
+
+uint16_t f32_to_bf16_rne(float f) noexcept {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    uint32_t lsb = (u >> 16) & 1u;
+    uint32_t rounded = u + 0x7FFFu + lsb; // RNE
+    return (uint16_t)(rounded >> 16);
+}
+
+float bf16_to_f32_host(uint16_t h) noexcept {
+    uint32_t u = ((uint32_t)h) << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+// -------------------------------------------------------- device helpers ----
+
+__device__ __forceinline__ float d_f16_to_f32(uint16_t h) {
+    uint32_t sign = ((uint32_t)(h >> 15)) << 31;
+    int32_t exp = (int32_t)((h >> 10) & 0x1F);
+    uint32_t man = h & 0x3FF;
+    uint32_t bits;
+    if (exp == 0) {
+        if (man == 0) {
+            bits = sign;
+        } else {
+            exp = 127 - 15 + 1;
+            while ((man & 0x400) == 0) { man <<= 1; --exp; }
+            man &= 0x3FF;
+            bits = sign | ((uint32_t)exp << 23) | (man << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (man << 13);
+    } else {
+        bits = sign | ((uint32_t)(exp - 15 + 127) << 23) | (man << 13);
+    }
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+__device__ __forceinline__ void d_get_scale_min(const uint8_t* s, float* sc, float* mn) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        uint8_t dd = s[j];
+        uint8_t mm = s[4 + j];
+        uint8_t mdd = s[8 + j];
+        sc[j]     = (float)(dd & 0x3F);
+        sc[4 + j] = (float)((mdd & 0x0F) | ((dd >> 2) & 0x30));
+        mn[j]     = (float)(mm & 0x3F);
+        mn[4 + j] = (float)((mdd >> 4) | ((mm >> 2) & 0x30));
+    }
+}
+
+__device__ __forceinline__ uint16_t d_rd16(const uint8_t* p) {
+    return (uint16_t)(p[0] | (p[1] << 8));
+}
+
+template <bool TO_BF16>
+__device__ __forceinline__ void d_write(void* out, size_t idx, float val) {
+    if (TO_BF16) {
+        ((__nv_bfloat16*)out)[idx] = __float2bfloat16_rn(val);
+    } else {
+        ((float*)out)[idx] = val;
+    }
+}
+
+// ------------------------------------------------------- dequant kernels ----
+// One thread per element; block geometry mirrors gguf.cpp CPU references.
+
+template <bool TO_BF16>
+__global__ void k_dequant_q4_k(const uint8_t* __restrict__ raw, size_t n_elements, void* out) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_elements) return;
+    size_t blk = idx >> 8;
+    int e = (int)(idx & 255);
+    const uint8_t* b = raw + blk * 144;
+    float d = d_f16_to_f32(d_rd16(b));
+    float dmin = d_f16_to_f32(d_rd16(b + 2));
+    float sc[8], mn[8];
+    d_get_scale_min(b + 4, sc, mn);
+    const uint8_t* qs = b + 16;
+    int R = e >> 5, k = e & 31;
+    int g = R >> 1, h = R & 1;
+    float nib = (float)((qs[g * 32 + k] >> (4 * h)) & 0xF);
+    float val = __fsub_rn(__fmul_rn(__fmul_rn(d, sc[R]), nib), __fmul_rn(dmin, mn[R]));
+    d_write<TO_BF16>(out, idx, val);
+}
+
+template <bool TO_BF16>
+__global__ void k_dequant_q5_k(const uint8_t* __restrict__ raw, size_t n_elements, void* out) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_elements) return;
+    size_t blk = idx >> 8;
+    int e = (int)(idx & 255);
+    const uint8_t* b = raw + blk * 176;
+    float d = d_f16_to_f32(d_rd16(b));
+    float dmin = d_f16_to_f32(d_rd16(b + 2));
+    float sc[8], mn[8];
+    d_get_scale_min(b + 4, sc, mn);
+    const uint8_t* qh = b + 16;
+    const uint8_t* qs = b + 48;
+    int R = e >> 5, k = e & 31;
+    int g = R >> 1, h = R & 1;
+    int nib = (qs[g * 32 + k] >> (4 * h)) & 0xF;
+    int hb = (qh[k] >> R) & 1;
+    int val = nib | (hb << 4);
+    float valf = __fmul_rn(__fmul_rn(d, sc[R]), (float)val);
+    float res = __fsub_rn(valf, __fmul_rn(dmin, mn[R]));
+    d_write<TO_BF16>(out, idx, res);
+}
+
+template <bool TO_BF16>
+__global__ void k_dequant_q6_k(const uint8_t* __restrict__ raw, size_t n_elements, void* out) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_elements) return;
+    size_t blk = idx >> 8;
+    int e = (int)(idx & 255);
+    const uint8_t* b = raw + blk * 210;
+    const uint8_t* ql = b;
+    const uint8_t* qh = b + 128;
+    const int8_t* sc8 = reinterpret_cast<const int8_t*>(b + 192);
+    float d = d_f16_to_f32(d_rd16(b + 208));
+    int R = e >> 5, k = e & 31;
+    int g = R >> 2;
+    int h = (R >> 1) & 1;
+    int j = R & 3;
+    int low4 = (ql[g * 64 + (R & 1) * 32 + k] >> (4 * h)) & 0xF;
+    int high2 = (qh[g * 32 + k] >> (2 * j)) & 3;
+    int val6 = low4 | (high2 << 4);
+    int q = (int)(int8_t)(uint8_t)val6 - 32;
+    int grp = ((R * 32 + k) >> 4);
+    float ds = __fmul_rn(d, (float)sc8[grp]);
+    float res = __fmul_rn(ds, (float)q);
+    d_write<TO_BF16>(out, idx, res);
+}
+
+void dequant_gguf_gpu(const void* raw, uint32_t type, size_t n_elements,
+                      void* out, bool to_bf16, cudaStream_t stream) {
+    if (!raw || !out || n_elements == 0) return;
+    const int threads = 256;
+    const size_t blocks = (n_elements + threads - 1) / threads;
+    const uint8_t* r = (const uint8_t*)raw;
+    switch (type) {
+        case GGUF_Q4_K:
+            if (to_bf16) k_dequant_q4_k<true><<<blocks, threads, 0, stream>>>(r, n_elements, out);
+            else         k_dequant_q4_k<false><<<blocks, threads, 0, stream>>>(r, n_elements, out);
+            break;
+        case GGUF_Q5_K:
+            if (to_bf16) k_dequant_q5_k<true><<<blocks, threads, 0, stream>>>(r, n_elements, out);
+            else         k_dequant_q5_k<false><<<blocks, threads, 0, stream>>>(r, n_elements, out);
+            break;
+        case GGUF_Q6_K:
+            if (to_bf16) k_dequant_q6_k<true><<<blocks, threads, 0, stream>>>(r, n_elements, out);
+            else         k_dequant_q6_k<false><<<blocks, threads, 0, stream>>>(r, n_elements, out);
+            break;
+        default:
+            break; // plain types: caller converts directly
+    }
+}
+
+// ------------------------------------------------------------- layernorm ----
+
+__global__ void k_layernorm(const float* __restrict__ x, float* __restrict__ out,
+                            int rows, int cols, float eps,
+                            const float* __restrict__ gamma, const float* __restrict__ beta) {
+    int row = blockIdx.x;
+    if (row >= rows) return;
+    const float* xr = x + (size_t)row * cols;
+    float* orow = out + (size_t)row * cols;
+
+    float s = 0.f, s2 = 0.f;
+    for (int i = threadIdx.x; i < cols; i += blockDim.x) {
+        float v = xr[i];
+        s += v;
+        s2 += v * v;
+    }
+    // warp reduce
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        s += __shfl_down_sync(0xffffffffu, s, o);
+        s2 += __shfl_down_sync(0xffffffffu, s2, o);
+    }
+    __shared__ float sh_s[32], sh_s2[32];
+    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    if (lane == 0) { sh_s[wid] = s; sh_s2[wid] = s2; }
+    __syncthreads();
+    int nw = (blockDim.x + 31) >> 5;
+    if (wid == 0) {
+        s = (lane < nw) ? sh_s[lane] : 0.f;
+        s2 = (lane < nw) ? sh_s2[lane] : 0.f;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            s += __shfl_down_sync(0xffffffffu, s, o);
+            s2 += __shfl_down_sync(0xffffffffu, s2, o);
+        }
+        if (lane == 0) { sh_s[0] = s; sh_s2[0] = s2; }
+    }
+    __syncthreads();
+    float mean = sh_s[0] / (float)cols;
+    float var = sh_s2[0] / (float)cols - mean * mean;
+    float inv = rsqrtf(var + eps);
+    for (int i = threadIdx.x; i < cols; i += blockDim.x) {
+        float t = (xr[i] - mean) * inv;
+        orow[i] = t * gamma[i] + beta[i];
+    }
+}
+
+void layernorm_f32_gpu(const float* x, float* out, int rows, int cols, float eps,
+                       const float* gamma, const float* beta, cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0) return;
+    int threads = cols <= 256 ? 256 : ((cols + 255) / 256) * 256;
+    if (threads > 1024) threads = 1024;
+    k_layernorm<<<rows, threads, 0, stream>>>(x, out, rows, cols, eps, gamma, beta);
+}
+
+void layernorm_f32_cpu(const float* x, float* out, int rows, int cols, float eps,
+                       const float* gamma, const float* beta) {
+    for (int r = 0; r < rows; ++r) {
+        const float* xr = x + (size_t)r * cols;
+        float* orow = out + (size_t)r * cols;
+        double s = 0, s2 = 0; // CPU ref in double for a stable expectation
+        for (int i = 0; i < cols; ++i) { s += xr[i]; s2 += (double)xr[i] * xr[i]; }
+        float mean = (float)(s / cols);
+        float var = (float)(s2 / cols) - mean * mean;
+        float inv = 1.0f / sqrtf(var + eps);
+        for (int i = 0; i < cols; ++i) {
+            float t = (xr[i] - mean) * inv;
+            orow[i] = t * gamma[i] + beta[i];
+        }
+    }
+}
+
+// ------------------------------------------------------- adaLN modulation ----
+
+__global__ void k_adaln(const float* __restrict__ x, float* __restrict__ out,
+                        const float* __restrict__ scale, const float* __restrict__ shift,
+                        int n, int c) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int j = i % c;
+    float s1 = __fadd_rn(1.0f, scale[j]);
+    out[i] = __fadd_rn(__fmul_rn(x[i], s1), shift[j]);
+}
+
+void adaln_modulate_gpu(const float* x, float* out, const float* scale, const float* shift,
+                        int n, int c, cudaStream_t stream) {
+    if (n <= 0 || c <= 0) return;
+    int threads = 256;
+    size_t blocks = ((size_t)n + threads - 1) / threads;
+    k_adaln<<<(unsigned)blocks, threads, 0, stream>>>(x, out, scale, shift, n, c);
+}
+
+void adaln_modulate_cpu(const float* x, float* out, const float* scale, const float* shift,
+                        int n, int c) {
+    for (int i = 0; i < n; ++i) {
+        int j = i % c;
+        float s1 = 1.0f + scale[j];
+        out[i] = x[i] * s1 + shift[j];
+    }
+}
+
+// ------------------------------------------------------------- cuBLASLt ----
+
+namespace {
+cublasLtHandle_t g_lt = nullptr;
+void* g_ws = nullptr;
+size_t g_ws_size = 0;
+} // namespace
+
+KernelStatus lt_init_workspace(size_t bytes) {
+    if (!g_lt) {
+        cublasStatus_t st = cublasLtCreate(&g_lt);
+        if (st != CUBLAS_STATUS_SUCCESS) return KernelStatus::ERR_CUBLASLT;
+    }
+    if (bytes > g_ws_size) {
+        if (g_ws) cudaFree(g_ws);
+        cudaError_t rc = cudaMalloc(&g_ws, bytes);
+        if (rc != cudaSuccess) { g_ws = nullptr; g_ws_size = 0; return KernelStatus::ERR_CUDA; }
+        g_ws_size = bytes;
+    }
+    return KernelStatus::OK;
+}
+
+void lt_destroy_workspace() {
+    if (g_ws) { cudaFree(g_ws); g_ws = nullptr; }
+    g_ws_size = 0;
+    if (g_lt) { cublasLtDestroy(g_lt); g_lt = nullptr; }
+}
+
+KernelStatus gemm_bf16_f32out(const __nv_bfloat16* A, const __nv_bfloat16* B, float* C,
+                              int M, int K, int N, cudaStream_t stream) {
+    if (!g_lt || !A || !B || !C || M <= 0 || K <= 0 || N <= 0) return KernelStatus::ERR_ARG;
+
+    cublasLtMatmulDesc_t op = nullptr;
+    cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
+    cublasLtMatmulPreference_t pref = nullptr;
+    cublasLtMatmulHeuristicResult_t heur{};
+    int nres = 0;
+    KernelStatus result = KernelStatus::OK;
+
+    // Row-major trick: C_row(M,N) = A_row(M,K) . B_row(K,N)
+    //   == col-major D(N,M) = B'(N,K) . A'(K,M), all ld = row length.
+    do {
+        cublasStatus_t st = cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+        if (st != CUBLAS_STATUS_SUCCESS) { result = KernelStatus::ERR_CUBLASLT; break; }
+        cublasOperation_t tN = CUBLAS_OP_N;
+        cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &tN, sizeof(tN));
+        cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &tN, sizeof(tN));
+
+        st = cublasLtMatrixLayoutCreate(&la, CUDA_R_16BF, N, K, N); // A operand = B_row
+        if (st == CUBLAS_STATUS_SUCCESS)
+            st = cublasLtMatrixLayoutCreate(&lb, CUDA_R_16BF, K, M, K); // B operand = A_row
+        if (st == CUBLAS_STATUS_SUCCESS)
+            st = cublasLtMatrixLayoutCreate(&lc, CUDA_R_32F, N, M, N); // D = C_row
+        if (st != CUBLAS_STATUS_SUCCESS) { result = KernelStatus::ERR_CUBLASLT; break; }
+
+        cublasLtMatmulPreferenceCreate(&pref);
+        size_t ws = g_ws_size;
+        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                             &ws, sizeof(ws));
+        st = cublasLtMatmulAlgoGetHeuristic(g_lt, op, la, lb, lc, lc, pref, 1, &heur, &nres);
+        if (st != CUBLAS_STATUS_SUCCESS || nres < 1) { result = KernelStatus::ERR_CUBLASLT; break; }
+
+        float alpha = 1.0f, beta = 0.0f;
+        st = cublasLtMatmul(g_lt, op, &alpha,
+                            (const void*)B, la,
+                            (const void*)A, lb,
+                            &beta,
+                            (const void*)C, lc,
+                            (void*)C, lc,
+                            &heur.algo, g_ws, g_ws_size, stream);
+        if (st != CUBLAS_STATUS_SUCCESS) result = KernelStatus::ERR_CUBLASLT;
+    } while (0);
+
+    if (pref) cublasLtMatmulPreferenceDestroy(pref);
+    if (la) cublasLtMatrixLayoutDestroy(la);
+    if (lb) cublasLtMatrixLayoutDestroy(lb);
+    if (lc) cublasLtMatrixLayoutDestroy(lc);
+    if (op) cublasLtMatmulDescDestroy(op);
+    return result;
+}
+
+KernelStatus gemm_bf16_f32out_bt(const __nv_bfloat16* A, const __nv_bfloat16* B, float* C,
+                                 int M, int K, int N, cudaStream_t stream) {
+    if (!g_lt || !A || !B || !C || M <= 0 || K <= 0 || N <= 0) return KernelStatus::ERR_ARG;
+    cublasLtMatmulDesc_t op = nullptr;
+    cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
+    cublasLtMatmulPreference_t pref = nullptr;
+    cublasLtMatmulHeuristicResult_t heur{};
+    int nres = 0;
+    KernelStatus result = KernelStatus::OK;
+    // C_row(M,N) = A_row(M,K) . B_row(N,K)^T
+    //   col-major: D(N,M) = B'(K,N)^T . A'(K,M);  la = (K,N) ld=K with TRANSA=T
+    do {
+        cublasStatus_t st = cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+        if (st != CUBLAS_STATUS_SUCCESS) { result = KernelStatus::ERR_CUBLASLT; break; }
+        cublasOperation_t tT = CUBLAS_OP_T, tN = CUBLAS_OP_N;
+        cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &tT, sizeof(tT));
+        cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &tN, sizeof(tN));
+        st = cublasLtMatrixLayoutCreate(&la, CUDA_R_16BF, K, N, K); // B operand = B_row (N,K), transposed
+        if (st == CUBLAS_STATUS_SUCCESS)
+            st = cublasLtMatrixLayoutCreate(&lb, CUDA_R_16BF, K, M, K); // A operand = A_row (M,K)
+        if (st == CUBLAS_STATUS_SUCCESS)
+            st = cublasLtMatrixLayoutCreate(&lc, CUDA_R_32F, N, M, N);
+        if (st != CUBLAS_STATUS_SUCCESS) { result = KernelStatus::ERR_CUBLASLT; break; }
+        cublasLtMatmulPreferenceCreate(&pref);
+        size_t ws = g_ws_size;
+        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
+        st = cublasLtMatmulAlgoGetHeuristic(g_lt, op, la, lb, lc, lc, pref, 1, &heur, &nres);
+        if (st != CUBLAS_STATUS_SUCCESS || nres < 1) { result = KernelStatus::ERR_CUBLASLT; break; }
+        float alpha = 1.0f, beta = 0.0f;
+        st = cublasLtMatmul(g_lt, op, &alpha, (const void*)B, la, (const void*)A, lb,
+                            &beta, (const void*)C, lc, (void*)C, lc, &heur.algo, g_ws, g_ws_size, stream);
+        if (st != CUBLAS_STATUS_SUCCESS) result = KernelStatus::ERR_CUBLASLT;
+    } while (0);
+    if (pref) cublasLtMatmulPreferenceDestroy(pref);
+    if (la) cublasLtMatrixLayoutDestroy(la);
+    if (lb) cublasLtMatrixLayoutDestroy(lb);
+    if (lc) cublasLtMatrixLayoutDestroy(lc);
+    if (op) cublasLtMatmulDescDestroy(op);
+    return result;
+}
+
+// ------------------------------------------------- Step 5b stateless ops ----
+
+__device__ __forceinline__ float d_bf2f(uint16_t h) {
+    __nv_bfloat16 b;
+    std::memcpy(&b, &h, 2);
+    return __bfloat162float(b);
+}
+__device__ __forceinline__ uint16_t d_f2bf(float f) {
+    __nv_bfloat16 b = __float2bfloat16_rn(f);
+    uint16_t u;
+    std::memcpy(&u, &b, 2);
+    return u;
+}
+// round f32 -> bf16 -> f32 (exact value, bf16-representable)
+__device__ __forceinline__ float d_rne(float f) { return d_bf2f(d_f2bf(f)); }
+
+__device__ float d_block_sum(float acc) {
+    __shared__ float red[32];
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+    if (lane == 0) red[wid] = acc;
+    __syncthreads();
+    const int nw = ((int)blockDim.x + 31) >> 5;
+    if (wid == 0) {
+        acc = (lane < nw) ? red[lane] : 0.f;
+        for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+        if (lane == 0) red[0] = acc;
+    }
+    __syncthreads();
+    return red[0];
+}
+
+// r = rsqrt(mean(x^2) + eps) computed f32-through (torch fused rms_norm:
+// single bf16 rounding at the store, no intermediate rounding)
+__device__ __forceinline__ float d_rms_r(float acc, float Df, float eps) {
+    return rsqrtf(acc / Df + eps);
+}
+
+__global__ void k_rms_norm(const uint16_t* __restrict__ x, uint16_t* __restrict__ out,
+                           const uint16_t* __restrict__ w, size_t D, float eps, int weighted) {
+    const size_t row = blockIdx.x;
+    const uint16_t* xr = x + row * D;
+    float acc = 0.f;
+    for (size_t i = threadIdx.x; i < D; i += blockDim.x) {
+        const float v = d_bf2f(xr[i]);
+        acc = fmaf(v, v, acc);
+    }
+    const float r = d_rms_r(d_block_sum(acc), (float)D, eps);
+    for (size_t i = threadIdx.x; i < D; i += blockDim.x) {
+        float v = d_bf2f(xr[i]) * r;
+        if (weighted) v = v * d_bf2f(w[i]);
+        out[row * D + i] = d_f2bf(v); // single rounding at store
+    }
+}
+
+__global__ void k_rms_adaln(const uint16_t* __restrict__ x, const uint16_t* __restrict__ scale,
+                            const uint16_t* __restrict__ shift, uint16_t* __restrict__ out,
+                            size_t D, float eps) {
+    const size_t row = blockIdx.x;
+    const uint16_t* xr = x + row * D;
+    float acc = 0.f;
+    for (size_t i = threadIdx.x; i < D; i += blockDim.x) {
+        const float v = d_bf2f(xr[i]);
+        acc = fmaf(v, v, acc);
+    }
+    const float r = d_rms_r(d_block_sum(acc), (float)D, eps);
+    for (size_t i = threadIdx.x; i < D; i += blockDim.x) {
+        const size_t o = row * D + i;
+        // Production dispatch chain (comfy_kitchen CUDA fused kernel, identified
+        // empirically): all-f32-through, SINGLE bf16 rounding at store.
+        // Explicit intrinsics prevent FMA contraction from skipping f32 roundings.
+        const float t1 = d_bf2f(xr[i]) * r;
+        const float t2 = __fmul_rn(t1, __fadd_rn(1.0f, d_bf2f(scale[o])));
+        const float t3 = __fadd_rn(t2, d_bf2f(shift[o]));
+        out[o] = d_f2bf(t3);
+    }
+}
+
+__global__ void k_gelu(const uint16_t* __restrict__ x, uint16_t* __restrict__ out, size_t n) {
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const float v = d_bf2f(x[i]);
+        out[i] = d_f2bf(0.5f * v * (1.0f + erff(v * 0.70710678118654752440f)));
+    }
+}
+
+__global__ void k_gate2(const uint16_t* __restrict__ x, uint16_t* __restrict__ out, size_t n) {
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const float v = d_bf2f(x[i]);
+        const float s = d_rne(1.0f / (1.0f + expf(-v)));
+        out[i] = d_f2bf(2.0f * s); // ×2 exact in bf16
+    }
+}
+
+void rms_norm_bf16_gpu(const uint16_t* x, uint16_t* out, size_t rows, size_t D, float eps) {
+    k_rms_norm<<<(unsigned)rows, 256>>>(x, out, nullptr, D, eps, 0);
+}
+void rms_norm_weighted_bf16_gpu(const uint16_t* x, const uint16_t* w, uint16_t* out, size_t rows, size_t D, float eps) {
+    k_rms_norm<<<(unsigned)rows, 256>>>(x, out, w, D, eps, 1);
+}
+void rms_adaln_bf16_gpu(const uint16_t* x, const uint16_t* scale, const uint16_t* shift,
+                        uint16_t* out, size_t rows, size_t D, float eps) {
+    k_rms_adaln<<<(unsigned)rows, 256>>>(x, scale, shift, out, D, eps);
+}
+void gelu_erf_bf16_gpu(const uint16_t* x, uint16_t* out, size_t n) {
+    k_gelu<<<(unsigned)((n + 255) / 256), 256>>>(x, out, n);
+}
+void gate2_sigmoid_bf16_gpu(const uint16_t* x, uint16_t* out, size_t n) {
+    k_gate2<<<(unsigned)((n + 255) / 256), 256>>>(x, out, n);
+}
+
+__global__ void k_rope_split_half(const uint16_t* __restrict__ x, const uint16_t* __restrict__ rot,
+                                  uint16_t* __restrict__ out, size_t R, size_t D, size_t p) {
+    const size_t total = R * p;
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        const size_t r = idx / p;
+        const size_t j = idx % p;
+        const uint16_t* rp = rot + (r * p + j) * 4;   // [[cos, -sin], [sin, cos]] row-major
+        const float cosf = d_bf2f(rp[0]);
+        const float sinf = d_bf2f(rp[2]);
+        const float f = d_bf2f(x[r * D + j]);
+        const float s = d_bf2f(x[r * D + p + j]);
+        // DISPATCH chain: round each product to bf16, sum in f32, single final rounding
+        const float o0 = d_rne(d_rne(cosf * f) - d_rne(sinf * s));
+        const float o1 = d_rne(d_rne(sinf * f) + d_rne(cosf * s));
+        out[r * D + j] = d_f2bf(o0);
+        out[r * D + p + j] = d_f2bf(o1);
+    }
+}
+
+void rope_split_half_bf16_gpu(const uint16_t* x, const uint16_t* rot, uint16_t* out,
+                              size_t rows, size_t D) {
+    const size_t p = D / 2;
+    const size_t total = rows * p;
+    k_rope_split_half<<<(unsigned)((total + 255) / 256), 256>>>(x, rot, out, rows, D, p);
+}
+
+// ---- attention helpers ----
+
+__global__ void k_softmax_scale_bf16out(const float* __restrict__ S, uint16_t* __restrict__ P,
+                                        size_t cols, float scale) {
+    const size_t row = blockIdx.x;
+    const float* sr = S + row * cols;
+    __shared__ float red[32];
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    const int nw = ((int)blockDim.x + 31) >> 5;
+
+    float m = -3.4e38f;
+    for (size_t i = threadIdx.x; i < cols; i += blockDim.x) m = fmaxf(m, sr[i] * scale);
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if (lane == 0) red[wid] = m;
+    __syncthreads();
+    if (wid == 0) {
+        m = (lane < nw) ? red[lane] : -3.4e38f;
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        if (lane == 0) red[0] = m;
+    }
+    __syncthreads();
+    const float rowmax = red[0];
+
+    float sum = 0.f;
+    for (size_t i = threadIdx.x; i < cols; i += blockDim.x) sum += expf(sr[i] * scale - rowmax);
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, o);
+    if (lane == 0) red[wid] = sum;
+    __syncthreads();
+    if (wid == 0) {
+        sum = (lane < nw) ? red[lane] : 0.f;
+        for (int o = 16; o > 0; o >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, o);
+        if (lane == 0) red[0] = sum;
+    }
+    __syncthreads();
+    const float inv = 1.0f / red[0];
+
+    uint16_t* pr = P + row * cols;
+    for (size_t i = threadIdx.x; i < cols; i += blockDim.x)
+        pr[i] = d_f2bf(expf(sr[i] * scale - rowmax) * inv);
+}
+
+void softmax_scale_bf16out_gpu(const float* S, uint16_t* P, size_t rows, size_t cols, float scale) {
+    k_softmax_scale_bf16out<<<(unsigned)rows, 256>>>(S, P, cols, scale);
+}
+
+__global__ void k_gather_head(const uint16_t* __restrict__ x, uint16_t* __restrict__ out,
+                              size_t T, size_t HD, size_t D, size_t h) {
+    const size_t total = T * D;
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += stride) {
+        const size_t t = i / D, j = i % D;
+        out[i] = x[t * HD + h * D + j];
+    }
+}
+void gather_head_bf16_gpu(const uint16_t* x, uint16_t* out, size_t T, size_t H, size_t D, size_t h) {
+    const size_t total = T * D;
+    k_gather_head<<<(unsigned)((total + 255) / 256), 256>>>(x, out, T, H * D, D, h);
+}
+
+__global__ void k_scatter_head_f32(const float* __restrict__ src, uint16_t* __restrict__ dst,
+                                   size_t T, size_t HD, size_t D, size_t h) {
+    const size_t total = T * D;
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += stride) {
+        const size_t t = i / D, j = i % D;
+        dst[t * HD + h * D + j] = d_f2bf(src[i]);
+    }
+}
+void scatter_head_f32_gpu(const float* src, uint16_t* dst, size_t T, size_t H, size_t D, size_t h) {
+    const size_t total = T * D;
+    k_scatter_head_f32<<<(unsigned)((total + 255) / 256), 256>>>(src, dst, T, H * D, D, h);
+}
+
+} // namespace ltx_strata

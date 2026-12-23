@@ -1,0 +1,204 @@
+# LTX-2.3 DiT (LTXAVModel) — C++/CUDA Port Specification
+
+Source of truth: `J:\ComfyUI-Dekstop\ComfyUI\ComfyUI\comfy\ldm\lightricks\` (av_model.py 1123 L, model.py 1451 L,
+embeddings_connector.py, symmetric_patchifier.py) + `comfy/ldm/modules/attention.py` + comfy_kitchen eager refs.
+Weights: `ltx-2-3-22b-dev-Q4_K_M.gguf` (4444 tensors) + embedded config JSON (`tests/ref_model_dit_gguf_config.json`).
+
+## 0. Model config (from GGUF `config` string, AVTransformer3DModel)
+
+| Key | Value | Meaning |
+|---|---|---|
+| num_attention_heads / attention_head_dim | 32 / 128 | video: hidden 4096 |
+| audio_num_attention_heads / audio_attention_head_dim | 32 / 64 | audio: hidden 2048 |
+| num_layers | 48 | transformer blocks |
+| input/final channels | 128 / 128 | latent ch (patchify_proj / proj_out) |
+| cross_attention_dim | 4096 | text ctx (video); audio ctx = 2048 |
+| qk_norm / standardization_norm | rms_norm / rms_norm | eps 1e-6 (std), **1e-5 (q/k norm)** |
+| positional_embedding_theta / max_pos | 10000 / [20, 2048, 2048] | video RoPE (t,h,w); audio [20]; causal_temporal |
+| audio_audio_cross_attention_dim | 2048 | AV-CA shared geometry |
+| use_audio_video_cross_attention | true | a2v + v2a per block |
+| activation_fn | gelu-approximate | (code actually uses `F.gelu` default = **erf-exact**) |
+| attention_bias | true | all q/k/v/to_out have bias |
+| adaln: num_embeds_ada_norm 1000, timestep_scale_multiplier 1000 | | timestep embedder |
+| apply_gated_attention | true | per-head gates `2*sigmoid` |
+| cross_attention_adaln | true | 9-row ada tables (+3 for cross-attn Q) |
+| connectors | 8×(audio+video) 1D blocks, 128 registers, gated attn, connector_positional max_pos [4096] | embeddings_connector.py |
+
+## 1. GGUF storage rules (CRITICAL)
+
+- **2D weights stored TRANSPOSED**: `(in_features, out_features)` — torch `nn.Linear` computes with `(out, in)`.
+  Verified: `ff.net.0.proj [4096,16384]`→linear (16384,4096); `to_gate_logits [4096,32]`→(32,4096);
+  `scale_shift_table [4096,9]`→(9,4096); `patchify_proj [128,4096]`→(4096,128); `audio_to_video_attn.to_q [4096,2048]`→(2048,4096).
+  1D tensors (norms, biases) as-is. Engine must transpose on dequant/use.
+- Quant types: Q4_K (1214), Q6_K (326), Q5_K (204), F32 (2672), BF16 (28). Attn/FF weights are Q5_K/Q6_K/Q4_K;
+  tables/norms/biases F32; patchify_proj/proj_out BF16.
+- Dequant kernels: DONE + bit-exact (Step 3/4). NVFP4 (gemma TE): DONE + bit-exact (Step 5a).
+
+## 2. Tensor inventory map (4444 names → roles)
+
+Per block N (0..47), 86 tensors:
+- `transformer_blocks.N.attn1.{to_q,to_k,to_v,to_out.0}.weight[+bias]` — video self-attn (4096³, bias ✓)
+- `transformer_blocks.N.attn1.{q_norm,k_norm}.weight [4096]` — FULL-dim RMSNorm (eps 1e-5, affine) — NOT per-head
+- `transformer_blocks.N.attn1.to_gate_logits.weight [32,4096]+bias[32]` — per-head gate (input = attn1 INPUT x)
+- `transformer_blocks.N.attn2.*` — video text cross-attn (q 4096, kv ctx 4096)
+- `transformer_blocks.N.audio_attn1.*` (2048²), `audio_attn2.*` (q 2048, ctx 2048)
+- `transformer_blocks.N.audio_to_video_attn.*` — Q video 4096→2048 (32×64), KV audio 2048→2048
+- `transformer_blocks.N.video_to_audio_attn.*` — Q audio 2048→2048, KV video 4096→2048
+- `transformer_blocks.N.ff.net.0.proj.weight [16384,4096]+bias` — GEGLU proj (value=first 8192, gate=last 8192)
+- `transformer_blocks.N.ff.net.2.weight [4096,16384]+bias` — FF out; `audio_ff.*` same at 2048 (inner 8192)
+- `transformer_blocks.N.scale_shift_table [9,4096]` — rows: 0=shift_msa 1=scale_msa 2=gate_msa 3=shift_mlp 4=scale_mlp 5=gate_mlp 6=shift_q 7=scale_q 8=gate_xattn
+- `transformer_blocks.N.audio_scale_shift_table [9,2048]` — same layout
+- `transformer_blocks.N.prompt_scale_shift_table [2,4096]` (row0=shift_kv, row1=scale_kv) + `audio_prompt_scale_shift_table [2,2048]`
+- `transformer_blocks.N.scale_shift_table_a2v_ca_audio [5,2048]` — rows 0,1=a2v (scale,shift)… actually [:4] slices [0:2]=a2v(scale,shift), [2:4]=v2a(scale,shift), [4:]=gate
+- `transformer_blocks.N.scale_shift_table_a2v_ca_video [5,4096]` — same slicing
+Model-level:
+- `adaln_single.{0..5?}.timestep_embedder.linear_{1,2}.{weight,bias}` — 8 variants (video/audio × cond/uncond/etc — map via _prepare_timestep)
+- `scale_shift_table [4096,2]`, `audio_scale_shift_table [2048,2]` — input standardization (model-level)
+- `patchify_proj [4096,128]`, `proj_out [128,4096]`, `audio_patchify_proj`, `audio_proj_out` — BF16
+- `audio_embeddings_connector.transformer_1d_blocks.{0..7}.*` + `video_embeddings_connector.…` — 8 blocks each:
+  attn1.{to_q,to_k,to_v,to_out.0}, q_norm/k_norm, to_gate_logits, ff.net.0.proj/net.2, scale_shift_table, norm(s)
+- `text_embedding_projection`?? — NO: that's the separate projection safetensors (gemma→4096/2048)
+
+## 3. Block forward (BasicAVTransformerBlock.forward — inference path, in_training=False)
+
+Inputs: vx [B,Tv,4096], ax [B,Ta,2048], contexts, timesteps (CompressedTimestep for video), pos-embeds.
+ada_values(table, timestep, indices) = (table[indices] + timestep.reshape(B,F,9,-1)[:,:,indices,:]).unbind(2)
+— CompressedTimestep: compute per-FRAME then spatially expand (patches_per_frame identical within frame).
+
+```
+# VIDEO
+vshift,vscale = ada(scale_shift_table, v_t, slice(0,2))          # rms_adaln inputs
+norm_vx = rms_adaln(vx, vscale, vshift)                          # ck fused: rmsnorm(vx)*(1+scale)+shift, eps 1e-6
+attn1_out = attn1(norm_vx, pe=v_pe)                              # §4
+vx += attn1_out * ada(scale_shift_table, v_t, slice(2,3))        # gated residual (gate row 2)
+vx += text_xattn(vx, v_context, attn2, ...)                      # §5
+# AUDIO (mirror with audio_scale_shift_table / audio_attn1 / audio_attn2 / a_timestep)
+...
+# AV CROSS (run_a2v = vx && ax; run_v2a = ax && vx)
+ax_norm3 = rms_norm(ax)                                          # plain, eps 1e-6
+a2v: v_s,v_sh = ada(a2v_ca_video[:4], v_cross_ts)[:2]; a_s,a_sh = ada(a2v_ca_audio[:4], a_cross_ts)[:2]
+     vx_scaled = rms_adaln(vx, v_s, v_sh); ax_scaled = ax_norm3*(1+a_s)+a_sh   # NOTE audio side uses PLAIN rms_norm math
+     out = audio_to_video_attn(vx_scaled, context=ax_scaled, pe=v_cross_pe, k_pe=a_cross_pe)
+     vx += out * ada(a2v_ca_video[4:], v_cross_gate_ts)[0]
+v2a: mirror (audio queries): ax_scaled = ax_norm3*(1+a_s')+a_sh' (slices [2:4]); vx_scaled = rms_adaln(vx, v_s2, v_sh2) ([2:4])
+     out = video_to_audio_attn(ax_scaled, context=vx_scaled, pe=a_cross_pe, k_pe=v_cross_pe)
+     ax += out * ada(a2v_ca_audio[4:], a_cross_gate_ts)[0]
+# FF (both streams)
+vx_scaled = rms_adaln(vx, ada(slice(3,5))[1], ada(slice(3,5))[0])   # shift= row3, scale= row4
+vx += ff(vx_scaled) * ada(scale_shift_table, v_t, slice(5,6))[0]    # GEGLU FF §6
+# audio FF same (audio tables)
+```
+Order NOTE: self-attn → text x-attn → AV-CA → FF. Residuals are IN-PLACE (vx.addcmul_/add_).
+
+## 4. Attention (lightricks CrossAttention, model.py:427)
+
+```
+q = to_q(x); k = to_k(ctx); v = to_v(ctx)            # bias=True, x = attn input (post rms_adaln)
+q = q_norm(q)   # RMSNorm FULL inner_dim, eps=1e-5, affine weight — spans all heads!
+k = k_norm(k)
+if pe: q,k = apply_rope_qk(q,k,pe)   (self-attn)  |  q=rope(q,pe); k=rope(k,k_pe)  (cross)
+out = optimized_attention(q,k,v,heads,mask)          # comfy backend (sdpa/flash); softmax(QK^T*scale)V
+if gate: out = out.view(B,T,H,D) * (2*sigmoid(to_gate_logits(x))).unsqueeze(-1); out = out.view(B,T,H*D)
+return to_out(out)
+```
+- STG skip option exists (stg_skip_self_attn → out=v) — NOT used by our workflow; ignore.
+- a2v/v2a use heads=32, dim_head=64 (audio geometry) even though query is video 4096→2048 proj.
+- rope: **LTX-2.3 config `rope_type: "split"` → ALL rope is split-half** (interleaved apply_rope1 is dead code here).
+  **Freqs construction** (model.py `_precompute_freqs_cis`/`generate_freqs`/`freqs_cis_matrix`):
+  indices_grid is CHANNEL-FIRST `[B, n_pos, S, (2)]` (config `use_middle_indices_grid: true` → (start,end) pairs averaged);
+  indices = theta^linspace(0,1,dim//(2·n_pos))·π/2 (f32); angle = index·(2·coord/max_pos − 1) — note coord/max_pos ∈ [0,1]
+  mapped to [−1,+1]; video: dim 4096, n_pos 3 → 682 indices ×3 + **2 identity pad pairs prepended** = 64 pairs/head;
+  audio: dim 2048, n_pos 1 → 1024 ×1, pad 0 → 32 pairs/head; av-cross: time-only coords (÷frame_rate), dim 2048.
+  cos/sin computed f32 then **cast to bf16** (out_dtype); rotation = [[cos,−sin],[sin,cos]] per pair, laid out
+  `[B,S,H,p,2,2]`; apply_rotary_emb reshapes x to (B,S,H,D) first.
+- **RoPE kernel — GATE PASSED (2026-12-24), bit-exact vs production DISPATCH** (video [2,37,32,128] 0/303k,
+  audio [2,101,32,64] 0/414k). Dispatch chain (rope_chain_probe2: candB 0 mismatches): **both products rounded to
+  bf16, sum in f32, single final rounding**: o0 = bf16(bf16(cos·f) − bf16(sin·s)); o1 = bf16(bf16(sin·f) + bf16(cos·s)).
+  (eager differs on ~23-25% of elems — probe technique was essential again.) Kernel: `rope_split_half_bf16_gpu`.
+
+## 5. Text cross-attention with adaLN (apply_cross_attention_adaln, model.py:595)
+
+```
+shift_kv, scale_kv = (prompt_scale_shift_table[None,None] + prompt_timestep.reshape(B,Tp,2,-1)).unbind(2)
+attn_input = rms_adaln(x, q_scale, q_shift)                    # q rows = scale_shift_table slice(6,9) → (shift_q, scale_q, gate)
+ctx_mod = context * (1 + scale_kv) + shift_kv                  # PLAIN math (not ck fused)
+out = attn(attn_input, context=ctx_mod, mask=attention_mask) * q_gate
+```
+prompt_timestep: from prompt_scale_shift_table path — per-token text embeddings modulated (Tdim=2).
+
+## 6. FeedForward (GEGLU, attention.py:170)
+
+```
+p = net.0.proj(x)                 # [.., 2*inner]
+value, gate = p.chunk(2, -1)      # value = FIRST half, gate = SECOND half
+h = value * F.gelu(gate)          # F.gelu default = erf-exact: 0.5*g*(1+erf(g/sqrt2))
+out = net.2(h)                    # all with bias
+```
+Video inner=8192 (proj out 16384), audio inner=4096?? — ff.net.0.proj [16384,4096] → inner_dim = 8192;
+audio_ff shapes: verify (audio inner likely 8192 too? config ff_multiplier… check block audio_ff.net.0.proj shape).
+
+## 7. Stateless op math (exact rounding chains for bit-exact kernels)
+
+torch bf16 elementwise: compute f32 → round RNE to bf16 per op. Reductions (mean) accumulate f32 → round once.
+- `rms_norm(x, eps)`: **fused f32-through, SINGLE bf16 rounding at store**: r = rsqrtf(mean_f32(x²)+eps);
+  out = bf16(x_f32 * r) [weighted: bf16(x_f32 * r * w_f32)]. Verified bit-exact vs torch F.rms_norm (2M elems, 0 flips;
+  weighted variant: 5/2M 1-ulp boundary flips from reduction order — tolerated).
+- `rms_adaln(x, scale, shift, eps)` — **TWO SEMANTICS, kernel targets PRODUCTION dispatch**:
+  * eager ref (comfy_kitchen/backends/eager/adaln.py): per-op bf16 rounding (norm→bf16, ×(1+scale)→bf16, +shift→bf16).
+  * production dispatch (CUDA fused kernel, identified empirically via rms_chain_probe.py): **all-f32-through,
+    single bf16 rounding at store**: out = bf16(x*r*(1+scale)+shift) with __fmul_rn/__fadd_rn (no FMA contraction).
+  * dispatch ≠ eager on 43% of elements (≤2 ulp) — kernel matches dispatch (37/2M residual boundary flips = reduction order).
+  * **WARNING: other ck fused ops (apply_rope1 / apply_rope_split_half) likely ALSO differ dispatch-vs-eager —
+    rope gate MUST compare against production dispatch (same probe technique), not just eager.**
+- `gelu_erf(x)`: bf16(0.5*x*(1+erf(x/√2))) f32-through — bit-exact vs F.gelu (1M elems, 0 flips).
+- `gate`: s = bf16(1/(1+expf(-x))); out = 2*s (×2 exact) — bit-exact vs 2*sigmoid (1M elems, 0 flips).
+- Validation refs (venv python): torch.nn.functional.rms_norm / comfy_kitchen rms_adaln (dispatch AND eager) / F.gelu.
+
+## 8. Timestep / adaLN plumbing
+
+- `adaln_single.*`: timestep embedder (linear_1 → GELU? → linear_2 — verify in model.py AdaLayerNormSingle ~L167-237)
+  produces per-token/per-frame ada embeddings [B, T, 9*dim]?; timestep_scale_multiplier 1000, num_embeds 1000 (sinusoidal?).
+- Video ada is CompressedTimestep: per-FRAME [B, F, 9*4096] → expand_for_computation computes ada per frame then
+  unsqueeze/expand/reshape to per-token. Audio: plain per-token (verify _prepare_timestep).
+- Cross-attn prompt timesteps: [B, Tp, 2*dim] (shift/scale per text token) + gates from main table slice(6,9).
+- AV-CA timesteps: v_cross_scale_shift_timestep / a_cross_* / *_gate_timestep — separate compressed tensors (verify _prepare_timestep).
+
+## 9. Pipeline (LTXAVModel.forward, av_model.py:1074+)
+
+```
+_process_input(x, keyframes, denoise_mask)        # patchify video+audio (symmetric_patchifier), standardization tables
+_prepare_timestep(timestep, B, dtype)             # embedders → CompressedTimestep(video) + plain(audio) + cross timesteps
+_prepare_context(context, B, x)                   # text embeds (from projection model) → v/a contexts
+_prepare_positional_embeddings(pixel_coords, fps) # v_pe (3D rope), a_pe (1D), av-cross time-only freqs (÷frame_rate, middle indices)
+_process_transformer_blocks(x, context, ...)      # 48× BasicAVTransformerBlock (av_model.py:914-1035 — streaming/prefetch structure)
+_process_output(x, embedded_timestep, ...)        # proj_out (+audio_proj_out), unpatchify
+```
+TODO(next reads): _process_input/output (687-740, 1035-1074), _prepare_timestep (740-851), _process_transformer_blocks
+(914-1035), embeddings_connector.py, symmetric_patchifier.py, _precompute_freqs_cis + generate_freq_grid (model.py 627-780),
+AdaLayerNormSingle (model.py 144-237), optimized_attention backend selection on sm_86.
+
+## 10. Engine mapping (ltx-strata)
+
+- Stream blocks N+1 dequant (slot_prefetch) while block N computes (slot_compute) — Q5_K/Q6_K/Q4_K dequant kernels DONE.
+- Per-block weight footprint: video attn 4×4096² + audio 4×2048² + AV-CA 2×(4096×2048+2048²) + FF 2×(16384×4096+4096×16384)…
+  ≈ 1.5 GB fp32-equiv per block?? — dequant-on-the-fly per GEMM keeps VRAM tier 12GB feasible (compute tier streams).
+- GEMM: cuBLASLt bf16 (DONE, kernels.cu) — dequant Q5_K/Q6_K/Q4_K → bf16 tile → GEMM.
+- Attention: custom flash-style kernel or cuBLASLt batched GEMM + softmax (decide at 5b impl; ref = optimized_attention tolerance gate).
+- Validation: per-block intermediate dumps from patched ComfyUI run (5d) + kernel-level bit-exact gates (this step).
+
+## 11. Gate status
+
+- [x] Dequant Q4_K/Q5_K/Q6_K bit-exact (Step 3/4); NVFP4 bit-exact ×3 (Step 5a)
+- [x] **Step 5b kernels — GATE PASSED (2026-12-24):** rms_norm bit-exact (0/2M), rms_norm_weighted 5/2M 1-ulp
+      boundary flips (tolerated, reduction order), rms_adaln == production dispatch chain (37/2M flips, ≤0.002%),
+      gelu_erf bit-exact (0/1M), gate 2*sigmoid bit-exact (0/1M). Dispatch-vs-eager rms_adaln difference
+      IDENTIFIED and documented (§7) — kernel targets dispatch (production).
+- [x] **RoPE split-half — GATE PASSED (2026-12-24): bit-exact vs dispatch, video 0/303k + audio 0/414k** (§4;
+      dispatch chain = products-rounded-then-f32-sum; interleaved variant dead code for rope_type="split").
+- [x] **Attention core — GATE PASSED (2026-12-24):** per-head QK^T (cuBLASLt bf16→f32, transposed-B variant) +
+      row softmax-scale (f32, bf16 P) + PV GEMM + scatter. vs torch flash (production backend: no flash_attn/
+      xformers → attention_pytorch → F.sdpa FLASH-priority): relL2(mine,flash) ≈ 3.2e-3 vs flash's own
+      relL2(flash,exact-math) ≈ 2.5e-3 → numerically equivalent (1-2 bf16 ulp). Cases: video self 4096²(32×128),
+      audio self 512²(32×64), a2v 4096×512, v2a 512×4096. NOTE: head-sequential full-S design (S buffer reused
+      per head: 4096² f32 = 67MB; 12k tokens → 642MB — fits act tier; flash-style tiling = future opt).
+- [ ] full-block forward assembly (glue: weights+transpose, adaLN slices, 6 attn + FF orchestration) → comfy dump validation (5d)

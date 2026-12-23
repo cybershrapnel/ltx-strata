@@ -1,0 +1,41 @@
+{
+ "generated": "2026-12-23",
+ "prompt_id": "9bf0b785-6d02-4491-858b-d7e75e4bc02a",
+ "resolution": "768x512 (base latent 384x256, spatial upscaler x2)",
+ "frames": 121,
+ "fps": 24,
+ "clip_length_seconds": 5,
+ "seed": 42,
+ "sampler": "euler_ancestral (Sampler Selector node 1110 -> Set_m sampler)",
+ "base_pass": {
+  "steps": 8,
+  "sigmas": "1., 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0",
+  "node": "759:1065 ManualSigmas"
+ },
+ "upscale_pass": {
+  "steps": 3,
+  "sigmas": "0.8025, 0.6332, 0.3425, 0.0",
+  "node": "759:1069 ManualSigmas"
+ },
+ "cfg": 1.0,
+ "guiders": [
+  "759:1052",
+  "759:1062 CFGGuider"
+ ],
+ "chunk_feedforward": {
+  "node": "700 LTXVChunkFeedForward",
+  "chunks": 4,
+  "dim_threshold": 4096
+ },
+ "dit": "ltx-2-3-22b-dev-Q4_K_M.gguf via UnetLoaderGGUF (node 366), 48 transformer blocks",
+ "lora": "ltx-2.3-22b-distilled-lora-dynamic_fro09_avg_rank_105_bf16.safetensors strength=1 (Power Lora Loader node 211, on=true)",
+ "text_encoder": "gemma_3_12B_it_fp4_mixed.safetensors + ltx-2.3_text_projection_bf16.safetensors (DualCLIPLoader node 146, type=ltxv)",
+ "video_vae": "LTX23_video_vae_bf16.safetensors (VAELoaderKJ node 174)",
+ "audio_vae": "LTX23_audio_vae_bf16.safetensors (VAELoaderKJ node 175)",
+ "spatial_upscaler": "ltx-2.3-spatial-upscaler-x2-1.1.safetensors (LatentUpscaleModelLoader node 101)",
+ "conditioning": "LTXVConditioning (759:1067, frame_rate=24) <- Any Switch <- Get_pos/Get_neg <- CLIPTextEncode 1792/1793; t2v profile active (P:01), i2v/v2v/audio-input branches bypassed",
+ "temporal": "single-shot 121 pixel frames (16 latent frames), no sliding-window chunking in current workflow; LTXVChunkFeedForward chunks FFN only",
+ "prompt_positive_node": "1792",
+ "prompt_negative": "animation, cartoon",
+ "audio": "model-generated (LTXVAudioVAEDecode 759:1064 -> VHS_VideoCombine 188 audio input), aac 48kHz"
+}
