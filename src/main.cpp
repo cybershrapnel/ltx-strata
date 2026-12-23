@@ -7,7 +7,9 @@
 #include "gguf.hpp"
 #include "kernels.hpp"
 #include "nvfp4.hpp"
+#include "dit_block.hpp"
 #include <array>
+#include <random>
 #include "safetensors.hpp"
 
 #include <cuda_runtime.h>
@@ -38,6 +40,7 @@ int usage() {
         "  --rope-test <dir>             split-half rope gate on dir inputs (x_sv/x_sa/rot_sv/rot_sa + dims.txt)\n"
         "  --attn-test <dir>             attention gate: per-head GEMM+softmax vs torch flash/math refs\n"
         "  --bf16gemm-test <dir>         bf16-out GEMM gate vs torch CPU ref (shapes.txt + a_/b_/ref_ files)\n"
+        "  --ditblock-test <dir> [gguf]  synthetic one-block forward (finite check) + optional resolver check\n"
         "  --dump-tensor <file.st> <tensor> <out.bin> raw safetensors tensor bytes\n");
     return 0;
 }
@@ -786,6 +789,194 @@ int bf16gemm_test_cmd(const std::string& dir) {
     return rc;
 }
 
+// Synthetic one-block forward: random BF16 weights/activations, finite-output check.
+// Optional gguf arg: also resolve block 0 from the real GGUF (resolver check).
+int ditblock_test_cmd(const std::string& dir, const std::string& gguf) {
+    if (!gguf.empty()) {
+        GGUFFile g;
+        if (g.open(gguf) != GgufStatus::OK) { std::printf("gguf open FAIL\n"); return 1; }
+        DitBlockW bw{};
+        if (resolve_block_weights(g, 0, bw) != ErrorCode::OK) { std::printf("resolver FAIL\n"); return 1; }
+        std::printf("resolver: block 0 OK (86/86 tensors)\n");
+    }
+    const size_t Tv = 128, Ta = 64, Tpv = 64, Tpa = 64;
+    constexpr size_t VD = 4096, AD = 2048, VH = 32, VDH = 128, AH = 32, ADH = 64;
+    constexpr size_t VFF = 4 * VD, AFF = 4 * AD;
+    std::mt19937 rng(1234);
+    auto rnd = [&](float lo, float hi) { return lo + (hi - lo) * (float)(rng() & 0xffff) / 65535.0f; };
+    auto host_bf16 = [&](size_t n, float lo, float hi) {
+        std::vector<uint16_t> t(n);
+        for (size_t i = 0; i < n; ++i) t[i] = f32_to_bf16_rne(rnd(lo, hi));
+        return t;
+    };
+    // ---- synthetic weight pool (host BF16) ----
+    std::vector<uint16_t> pool;
+    pool.reserve(400u * 1024 * 1024);
+    struct Slot { size_t off, n; };
+    std::vector<Slot> slots;
+    auto addw = [&](size_t n, float lo, float hi) {
+        slots.push_back({pool.size(), n});
+        for (size_t i = 0; i < n; ++i) pool.push_back(f32_to_bf16_rne(rnd(lo, hi)));
+    };
+    auto attn12 = [&](size_t qd, size_t kd, size_t inner) {
+        addw(qd * inner, -0.02f, 0.02f); addw(inner, -0.05f, 0.05f);
+        addw(kd * inner, -0.02f, 0.02f); addw(inner, -0.05f, 0.05f);
+        addw(kd * inner, -0.02f, 0.02f); addw(inner, -0.05f, 0.05f);
+        addw(inner * qd, -0.02f, 0.02f); addw(qd, -0.05f, 0.05f);
+        addw(inner, 0.9f, 1.1f);
+        addw(inner, 0.9f, 1.1f);
+        addw(qd * 32, -0.02f, 0.02f); addw(32, -0.05f, 0.05f);
+    };
+    attn12(VD, VD, VH * VDH);   // v_self
+    attn12(VD, VD, VH * VDH);   // v_text
+    attn12(AD, AD, AH * ADH);   // a_self
+    attn12(AD, AD, AH * ADH);   // a_text
+    attn12(VD, AD, AH * ADH);   // a2v
+    attn12(AD, VD, AH * ADH);   // v2a
+    auto ff4 = [&](size_t d, size_t inner4) {
+        addw(d * inner4, -0.02f, 0.02f); addw(inner4, -0.05f, 0.05f);
+        addw(inner4 * d, -0.02f, 0.02f); addw(d, -0.05f, 0.05f);
+    };
+    ff4(VD, VFF);
+    ff4(AD, AFF);
+    std::printf("weight pool: %zu elems (%.0f MB)\n", pool.size(), pool.size() * 2 / 1e6);
+
+    size_t si = 0;
+    auto wr = [&](int ndim, int64_t d0, int64_t d1 = 1) {
+        WRef r;
+        r.data = (const uint8_t*)pool.data() + slots[si].off;
+        r.type = GGUF_BF16;
+        r.ndim = ndim; r.d0 = d0; r.d1 = d1;
+        ++si;
+        return r;
+    };
+    DitBlockW bw{};
+    auto fill_attn = [&](AttnW& a, size_t qd, size_t kd, size_t inner) {
+        a.q = wr(2, (int64_t)qd, (int64_t)inner);  a.qb = wr(1, (int64_t)inner);
+        a.k = wr(2, (int64_t)kd, (int64_t)inner);  a.kb = wr(1, (int64_t)inner);
+        a.v = wr(2, (int64_t)kd, (int64_t)inner);  a.vb = wr(1, (int64_t)inner);
+        a.out = wr(2, (int64_t)inner, (int64_t)qd); a.outb = wr(1, (int64_t)qd);
+        a.qn = wr(1, (int64_t)inner); a.kn = wr(1, (int64_t)inner);
+        a.gw = wr(2, (int64_t)qd, 32); a.gb = wr(1, 32);
+    };
+    fill_attn(bw.v_self, VD, VD, VH * VDH);
+    fill_attn(bw.v_text, VD, VD, VH * VDH);
+    fill_attn(bw.a_self, AD, AD, AH * ADH);
+    fill_attn(bw.a_text, AD, AD, AH * ADH);
+    fill_attn(bw.a2v, VD, AD, AH * ADH);
+    fill_attn(bw.v2a, AD, VD, AH * ADH);
+    auto fill_ff = [&](FFW& f, size_t d, size_t inner4) {
+        f.p1 = wr(2, (int64_t)d, (int64_t)inner4); f.b1 = wr(1, (int64_t)inner4);
+        f.p2 = wr(2, (int64_t)inner4, (int64_t)d); f.b2 = wr(1, (int64_t)d);
+    };
+    fill_ff(bw.v_ff, VD, VFF);
+    fill_ff(bw.a_ff, AD, AFF);
+    if (si != slots.size()) { std::printf("slot mismatch %zu vs %zu\n", si, slots.size()); return 1; }
+
+    // ---- activations / ada / pos (host) ----
+    auto h_vx = host_bf16(Tv * VD, -0.5f, 0.5f);
+    auto h_ax = host_bf16(Ta * AD, -0.5f, 0.5f);
+    auto h_vctx = host_bf16(Tpv * VD, -0.5f, 0.5f);
+    auto h_actx = host_bf16(Tpa * AD, -0.5f, 0.5f);
+    auto h_av = host_bf16(14 * Tv * VD, -0.1f, 0.1f);
+    auto h_aa = host_bf16(14 * Ta * AD, -0.1f, 0.1f);
+    auto h_avc = host_bf16(2 * Tpv * VD, -0.1f, 0.1f);
+    auto h_aac = host_bf16(2 * Tpa * AD, -0.1f, 0.1f);
+    auto make_rot = [&](size_t R, size_t p) {
+        std::vector<uint16_t> t(R * p * 4);
+        for (size_t r = 0; r < R; ++r)
+            for (size_t j = 0; j < p; ++j) {
+                const float th = rnd(0.f, 6.283185f);
+                const float c = std::cos(th), s = std::sin(th);
+                const size_t o = (r * p + j) * 4;
+                t[o] = f32_to_bf16_rne(c); t[o + 1] = f32_to_bf16_rne(-s);
+                t[o + 2] = f32_to_bf16_rne(s); t[o + 3] = f32_to_bf16_rne(c);
+            }
+        return t;
+    };
+    auto h_rvs = make_rot(Tv * VH, VDH / 2);
+    auto h_ras = make_rot(Ta * AH, ADH / 2);
+    auto h_rvc = make_rot(Tv * VH, ADH / 2);
+    auto h_rac = make_rot(Ta * AH, ADH / 2);
+
+    // ---- device ----
+    std::vector<void*> devs;
+    auto dup = [&](const std::vector<uint16_t>& h) {
+        void* d = nullptr;
+        if (cudaMalloc(&d, h.size() * 2) != cudaSuccess ||
+            cudaMemcpy(d, h.data(), h.size() * 2, cudaMemcpyHostToDevice) != cudaSuccess) return (uint16_t*)nullptr;
+        devs.push_back(d);
+        return (uint16_t*)d;
+    };
+    uint16_t *d_vx = dup(h_vx), *d_ax = dup(h_ax), *d_vctx = dup(h_vctx), *d_actx = dup(h_actx);
+    uint16_t *d_av = dup(h_av), *d_aa = dup(h_aa), *d_avc = dup(h_avc), *d_aac = dup(h_aac);
+    uint16_t *d_rvs = dup(h_rvs), *d_ras = dup(h_ras), *d_rvc = dup(h_rvc), *d_rac = dup(h_rac);
+    DitBlockAct act{};
+    act.vx = d_vx; act.ax = d_ax; act.vctx = d_vctx; act.actx = d_actx;
+    const size_t work_n = 8u * 1024 * 1024, scores_n = Tv * Tv, raw_n = 1u * 1024 * 1024;
+    const size_t wtile_n = VFF * VD, btile_n = 32768;
+    if (cudaMalloc(&act.work, work_n * 2) != cudaSuccess ||
+        cudaMalloc(&act.scores, scores_n * 4) != cudaSuccess ||
+        cudaMalloc(&act.probs, scores_n * 2) != cudaSuccess ||
+        cudaMalloc(&act.raw, raw_n) != cudaSuccess ||
+        cudaMalloc(&act.wtile, wtile_n * 2) != cudaSuccess ||
+        cudaMalloc(&act.btile, btile_n * 2) != cudaSuccess) { std::printf("scratch alloc FAIL\n"); return 1; }
+    devs.insert(devs.end(), {act.work, act.scores, act.probs, act.raw, act.wtile, act.btile});
+    act.work_elems = work_n; act.scores_elems = scores_n; act.probs_elems = scores_n;
+    act.raw_bytes = raw_n; act.wtile_elems = wtile_n; act.btile_elems = btile_n;
+    if (!d_vx || !d_ax || !d_av || !d_aa) { std::printf("H2D FAIL\n"); return 1; }
+
+    DitAda ada{};
+    const size_t sv = Tv * VD, sa = Ta * AD;
+    ada.v.shift_msa = d_av;            ada.v.scale_msa = d_av + sv;      ada.v.gate_msa = d_av + 2 * sv;
+    ada.v.shift_mlp = d_av + 3 * sv;   ada.v.scale_mlp = d_av + 4 * sv;  ada.v.gate_mlp = d_av + 5 * sv;
+    ada.v.shift_q = d_av + 6 * sv;     ada.v.scale_q = d_av + 7 * sv;    ada.v.gate_x = d_av + 8 * sv;
+    ada.v_a2v_scale = d_av + 9 * sv; ada.v_a2v_shift = d_av + 10 * sv; ada.v_a2v_gate = d_av + 11 * sv;
+    ada.v_v2a_scale = d_av + 12 * sv; ada.v_v2a_shift = d_av + 13 * sv;
+    ada.v.ctx_shift = d_avc;           ada.v.ctx_scale = d_avc + Tpv * VD;
+    ada.a.shift_msa = d_aa;            ada.a.scale_msa = d_aa + sa;      ada.a.gate_msa = d_aa + 2 * sa;
+    ada.a.shift_mlp = d_aa + 3 * sa;   ada.a.scale_mlp = d_aa + 4 * sa;  ada.a.gate_mlp = d_aa + 5 * sa;
+    ada.a.shift_q = d_aa + 6 * sa;     ada.a.scale_q = d_aa + 7 * sa;    ada.a.gate_x = d_aa + 8 * sa;
+    ada.a_a2v_scale = d_aa + 9 * sa; ada.a_a2v_shift = d_aa + 10 * sa; ada.a_a2v_gate = d_aa + 11 * sa;
+    ada.a_v2a_scale = d_aa + 12 * sa; ada.a_v2a_shift = d_aa + 13 * sa;
+    ada.a.ctx_shift = d_aac;           ada.a.ctx_scale = d_aac + Tpa * AD;
+    DitPos pos{};
+    pos.v_self = d_rvs; pos.a_self = d_ras; pos.v_cross = d_rvc; pos.a_cross = d_rac;
+
+    if (lt_init_workspace(64ull * 1024 * 1024) != KernelStatus::OK) { std::printf("lt ws FAIL\n"); return 1; }
+    const ErrorCode rc = dit_block_forward(bw, act, ada, pos, Tv, Ta, Tpv, Tpa);
+    cudaDeviceSynchronize();
+    std::printf("dit_block_forward: %d (%s)\n", (int)rc, rc == ErrorCode::OK ? "OK" : "ERR");
+
+    // ---- finite check + dump ----
+    std::vector<uint16_t> o_vx(Tv * VD), o_ax(Ta * AD);
+    cudaMemcpy(o_vx.data(), d_vx, o_vx.size() * 2, cudaMemcpyDeviceToHost);
+    cudaMemcpy(o_ax.data(), d_ax, o_ax.size() * 2, cudaMemcpyDeviceToHost);
+    size_t bad = 0;
+    float mn = 1e30f, mx = -1e30f;
+    const auto scan = [&](const std::vector<uint16_t>& t) {
+        for (const uint16_t h : t) {
+            const float f = bf16_to_f32_host(h);
+            if (!std::isfinite(f)) ++bad;
+            mn = std::min(mn, f); mx = std::max(mx, f);
+        }
+    };
+    scan(o_vx); scan(o_ax);
+    {
+        FILE* f = std::fopen((dir + "/vx.bf16").c_str(), "wb");
+        if (f) { std::fwrite(o_vx.data(), 2, o_vx.size(), f); std::fclose(f); }
+        f = std::fopen((dir + "/ax.bf16").c_str(), "wb");
+        if (f) { std::fwrite(o_ax.data(), 2, o_ax.size(), f); std::fclose(f); }
+    }
+    std::printf("outputs: vx+ax %zu elems, non-finite=%zu, range [%.3f, %.3f]\n",
+                o_vx.size() + o_ax.size(), bad, mn, mx);
+    for (void* p : devs) if (p) cudaFree(p);
+    lt_destroy_workspace();
+    const bool pass = rc == ErrorCode::OK && bad == 0;
+    std::printf("DITBLOCK TEST: %s\n", pass ? "PASS" : "FAIL");
+    return pass ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -801,6 +992,8 @@ int main(int argc, char** argv) {
         return attn_test_cmd(argv[2]);
     if (mode == "--bf16gemm-test" && argc > 2)
         return bf16gemm_test_cmd(argv[2]);
+    if (mode == "--ditblock-test" && argc > 2)
+        return ditblock_test_cmd(argv[2], argc > 3 ? argv[3] : "");
     if (mode == "--rope-test" && argc > 2)
         return rope_test_cmd(argv[2]);
     if (mode == "--kops-test" && argc > 2)

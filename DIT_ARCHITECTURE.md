@@ -126,16 +126,23 @@ out = attn(attn_input, context=ctx_mod, mask=attention_mask) * q_gate
 ```
 prompt_timestep: from prompt_scale_shift_table path — per-token text embeddings modulated (Tdim=2).
 
-## 6. FeedForward (GEGLU, attention.py:170)
+## 6. FeedForward — LTX FeedForward (model.py:316), NOT attention.py's GEGLU
+**CORRECTION (2026-12-25):** av_model.py imports FeedForward from lightricks/model.py — it is a
+plain MLP with **tanh-approximate GELU**; the `glu=True` kwarg is IGNORED. The earlier "GEGLU
+value*gelu(gate), erf" note was from attention.py (wrong class) — disproven by the shape dump
+(proj/net.2 numels are EQUAL, impossible for GEGLU-chunk) and confirmed by model.py:316-331.
 
 ```
-p = net.0.proj(x)                 # [.., 2*inner]
-value, gate = p.chunk(2, -1)      # value = FIRST half, gate = SECOND half
-h = value * F.gelu(gate)          # F.gelu default = erf-exact: 0.5*g*(1+erf(g/sqrt2))
-out = net.2(h)                    # all with bias
+p   = net.0.proj(x)                    # GELU_approx.proj: Linear(dim -> 4*dim) + bias
+h   = F.gelu(p, approximate="tanh")    # 0.5*p*(1+tanh(sqrt(2/pi)*(p + 0.044715*p^3)))
+out = net.2(h)                         # Linear(4*dim -> dim) + bias
 ```
-Video inner=8192 (proj out 16384), audio inner=4096?? — ff.net.0.proj [16384,4096] → inner_dim = 8192;
-audio_ff shapes: verify (audio inner likely 8192 too? config ff_multiplier… check block audio_ff.net.0.proj shape).
+- Inference path is FUSED: `comfy.ops.linear_input_act(net[2], net[0].proj(x), "gelu_tanh")`
+  — activation applied inside the fused op; semantics = net.2(gelu_tanh(proj(x))).
+- Shapes (verified from GGUF, stored (in,out)): video proj (4096,16384)+bias[16384],
+  net.2 (16384,4096)+bias[4096]; audio proj (2048,8192), net.2 (8192,2048).
+- gelu_tanh kernel: torch bf16 F.gelu semantics = f32-through, single bf16 rounding at store
+  (same structure as the gated gelu_erf kernel). GATE vs torch required (new kernel).
 
 ## 7. Stateless op math (exact rounding chains for bit-exact kernels)
 

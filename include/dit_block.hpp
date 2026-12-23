@@ -1,16 +1,17 @@
 #pragma once
 // ltx-strata :: dit_block.hpp — DiT block-forward contract (Step 5b assembly).
 // Source of truth: DIT_ARCHITECTURE.md §§2-5 (= comfy/ldm/lightricks/av_model.py
-// BasicAVTransformerBlock + lightricks CrossAttention + GEGLU FeedForward).
+// BasicAVTransformerBlock + lightricks CrossAttention + lightricks FeedForward (model.py:316:
+// Linear+gelu_tanh+Linear — NOT attention.py's GEGLU; the glu=True kwarg is ignored).
 //
 // DESIGN RULES (production parity — every kernel already gated against these):
 //  1. Residuals vx/ax are BF16, updated IN PLACE with torch-per-op rounding:
 //       addcmul_(x, out, gate): x = bf16(f32(x) + f32(gate)*f32(out))   [one rounding]
 //       add_(x, y):             x = bf16(f32(x) + f32(y))
 //  2. GEMM dtype policy:
-//       - Linear projections (q/k/v/out, gate_logits, ff): bf16 x bf16 -> BF16 store
-//         (comfy: dequant to bf16 + F.linear = f32 accumulate, bf16 store).
-//         => REQUIRES gemm_bf16_bf16out (cuBLASLt COMPUTE_32F + CUDA_R_16BF out) — to add.
+//       - Linear projections (q/k/v/out, gate_logits, ff): bf16 x bf16 -> BF16 store with
+//         bias in the cuBLASLt epilogue (f32 acc + bias -> ONE rounding; torch addmm semantics)
+//         => gemm_bf16_bias_bf16out (gated vs torch F.linear, 99.7-99.9% bit-exact).
 //       - QK^T scores: f32 out (flash semantics); softmax f32; P bf16; PV f32 acc -> bf16 store.
 //  3. Weights are NEVER resident: dequant per-GEMM into slot_compute tiles; 5c streams
 //     block N+1 (slot_prefetch) while block N computes (slot_compute).
@@ -24,11 +25,13 @@
 //     audio: mirror
 //     AV-CA: ax_norm3 = rms_norm(ax) plain; a2v (q=video rms_adaln'd, kv=audio modulated)
 //            -> gated residual (video gate row 4); v2a mirror (audio gate row 4)
-//     FF: rms_adaln(mlp rows 3-4) -> GEGLU(value|gate, erf) -> net.2 -> gated residual (row 5)
+//     FF: rms_adaln(mlp rows 3-4) -> net.0.proj(+bias) -> gelu_tanh -> net.2(+bias)
+//         -> gated residual (row 5). [LTX FeedForward = plain MLP, tanh-approx gelu]
 //     NOTE audio-side plain-rms paths use per-op bf16 rounding EXCEPT video rms_adaln
 //     which uses the ck DISPATCH fused chain (kernels.cu k_rms_adaln).
 
 #include "arena.hpp"
+#include "gguf.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -53,8 +56,8 @@ struct AttnW {
     WRef gw, gb;              // to_gate_logits stored (in, heads) + bias [heads]
 };
 
-struct FFW {                  // GEGLU: net.0.proj stored (in, 2*inner) -> value|gate halves
-    WRef p1, b1, p2, b2;      // net.2 stored (2*inner, out)
+struct FFW {                  // LTX MLP (model.py:316): net.0.proj stored (in, 4*dim);
+    WRef p1, b1, p2, b2;      // net.2 stored (4*dim, out); gelu_tanh between; biases [out]
 };
 
 struct DitBlockW {
@@ -105,8 +108,15 @@ struct DitBlockAct {
     uint16_t* work;           // generic bf16 scratch (projections/norms/gates)
     float* scores;            // f32 QK^T scratch (max Tq*Tkv over the 6 attn calls)
     uint16_t* probs;          // bf16 softmax P scratch
+    void* raw = nullptr;      // raw quantized weight staging (H2D copy before GPU dequant)
+    uint16_t* wtile = nullptr; // dequantized bf16 weight tile for the current GEMM
+    uint16_t* btile = nullptr; // dequantized bf16 bias tile [N] (reuses raw staging)
     size_t work_elems = 0, scores_elems = 0, probs_elems = 0;
+    size_t raw_bytes = 0, wtile_elems = 0, btile_elems = 0;
 };
+
+// Resolve the 86 tensors of transformer block `block` from an open GGUF by name.
+ErrorCode resolve_block_weights(GGUFFile& g, int block, DitBlockW& w);
 
 // Execute one transformer block in-place. Returns ErrorCode (OK / ERR_ARENA_EXHAUSTED /
 // ERR_CUDA_OOM / ERR_ARG...). Gate: 5d compares per-substep dumps vs patched ComfyUI.

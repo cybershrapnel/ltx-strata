@@ -32,6 +32,7 @@ set(SOURCES
     src/gguf.cpp
     src/kernels.cu
     src/nvfp4.cpp
+    src/dit_block.cpp
     src/dit_scheduler.cu
     src/chunk_manager.cu
     src/main.cpp

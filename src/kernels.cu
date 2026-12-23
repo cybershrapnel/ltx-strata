@@ -153,6 +153,10 @@ __global__ void k_dequant_q6_k(const uint8_t* __restrict__ raw, size_t n_element
     d_write<TO_BF16>(out, idx, res);
 }
 
+// Plain-type cast kernels (defined after the bf16 helpers below).
+template <bool TO_BF16> __global__ void k_cast_f32(const float* __restrict__ x, size_t n, void* out);
+template <bool TO_BF16> __global__ void k_cast_bf16(const uint16_t* __restrict__ x, size_t n, void* out);
+
 void dequant_gguf_gpu(const void* raw, uint32_t type, size_t n_elements,
                       void* out, bool to_bf16, cudaStream_t stream) {
     if (!raw || !out || n_elements == 0) return;
@@ -172,8 +176,16 @@ void dequant_gguf_gpu(const void* raw, uint32_t type, size_t n_elements,
             if (to_bf16) k_dequant_q6_k<true><<<blocks, threads, 0, stream>>>(r, n_elements, out);
             else         k_dequant_q6_k<false><<<blocks, threads, 0, stream>>>(r, n_elements, out);
             break;
+        case GGUF_F32:
+            if (to_bf16) k_cast_f32<true><<<blocks, threads, 0, stream>>>((const float*)r, n_elements, out);
+            else         k_cast_f32<false><<<blocks, threads, 0, stream>>>((const float*)r, n_elements, out);
+            break;
+        case GGUF_BF16:
+            if (to_bf16) k_cast_bf16<true><<<blocks, threads, 0, stream>>>((const uint16_t*)r, n_elements, out);
+            else         k_cast_bf16<false><<<blocks, threads, 0, stream>>>((const uint16_t*)r, n_elements, out);
+            break;
         default:
-            break; // plain types: caller converts directly
+            break; // other plain types: caller converts directly
     }
 }
 
@@ -441,6 +453,54 @@ KernelStatus gemm_bf16_bf16out(const __nv_bfloat16* A, const __nv_bfloat16* B, u
     return result;
 }
 
+// C(M,N) = A(M,K).B(K,N) + bias[N] — cuBLASLt BIAS epilogue: f32 acc + f32(bias) rounded
+// ONCE to bf16 (torch addmm epilogue semantics). bias = bf16 bits [N].
+KernelStatus gemm_bf16_bias_bf16out(const __nv_bfloat16* A, const __nv_bfloat16* B, const uint16_t* bias,
+                                    uint16_t* C, int M, int K, int N, cudaStream_t stream) {
+    if (!g_lt || !A || !B || !bias || !C || M <= 0 || K <= 0 || N <= 0) return KernelStatus::ERR_ARG;
+    cublasLtMatmulDesc_t op = nullptr;
+    cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
+    cublasLtMatmulPreference_t pref = nullptr;
+    cublasLtMatmulHeuristicResult_t heur{};
+    int nres = 0;
+    KernelStatus result = KernelStatus::OK;
+    do {
+        cublasStatus_t st = cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+        if (st != CUBLAS_STATUS_SUCCESS) { result = KernelStatus::ERR_CUBLASLT; break; }
+        cublasOperation_t tN = CUBLAS_OP_N;
+        cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &tN, sizeof(tN));
+        cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &tN, sizeof(tN));
+        cublasLtEpilogue_t epi = CUBLASLT_EPILOGUE_BIAS;
+        cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi, sizeof(epi));
+        const void* bp = (const void*)bias;
+        cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bp, sizeof(bp));
+        cudaDataType_t bt = CUDA_R_16BF;
+        cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bt, sizeof(bt));
+        st = cublasLtMatrixLayoutCreate(&la, CUDA_R_16BF, N, K, N);
+        if (st == CUBLAS_STATUS_SUCCESS)
+            st = cublasLtMatrixLayoutCreate(&lb, CUDA_R_16BF, K, M, K);
+        if (st == CUBLAS_STATUS_SUCCESS)
+            st = cublasLtMatrixLayoutCreate(&lc, CUDA_R_16BF, N, M, N);
+        if (st != CUBLAS_STATUS_SUCCESS) { result = KernelStatus::ERR_CUBLASLT; break; }
+        cublasLtMatmulPreferenceCreate(&pref);
+        size_t ws = g_ws_size;
+        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                             &ws, sizeof(ws));
+        st = cublasLtMatmulAlgoGetHeuristic(g_lt, op, la, lb, lc, lc, pref, 1, &heur, &nres);
+        if (st != CUBLAS_STATUS_SUCCESS || nres < 1) { result = KernelStatus::ERR_CUBLASLT; break; }
+        float alpha = 1.0f, beta = 0.0f;
+        st = cublasLtMatmul(g_lt, op, &alpha, (const void*)B, la, (const void*)A, lb,
+                            &beta, (const void*)C, lc, (void*)C, lc, &heur.algo, g_ws, g_ws_size, stream);
+        if (st != CUBLAS_STATUS_SUCCESS) result = KernelStatus::ERR_CUBLASLT;
+    } while (0);
+    if (pref) cublasLtMatmulPreferenceDestroy(pref);
+    if (la) cublasLtMatrixLayoutDestroy(la);
+    if (lb) cublasLtMatrixLayoutDestroy(lb);
+    if (lc) cublasLtMatrixLayoutDestroy(lc);
+    if (op) cublasLtMatmulDescDestroy(op);
+    return result;
+}
+
 // ------------------------------------------------- Step 5b stateless ops ----
 
 __device__ __forceinline__ float d_bf2f(uint16_t h) {
@@ -456,6 +516,21 @@ __device__ __forceinline__ uint16_t d_f2bf(float f) {
 }
 // round f32 -> bf16 -> f32 (exact value, bf16-representable)
 __device__ __forceinline__ float d_rne(float f) { return d_bf2f(d_f2bf(f)); }
+
+template <bool TO_BF16> __global__ void k_cast_f32(const float* __restrict__ x, size_t n, void* out) {
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        if (TO_BF16) ((uint16_t*)out)[i] = d_f2bf(x[i]);
+        else         ((float*)out)[i] = x[i];
+    }
+}
+template <bool TO_BF16> __global__ void k_cast_bf16(const uint16_t* __restrict__ x, size_t n, void* out) {
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        if (TO_BF16) ((uint16_t*)out)[i] = x[i];
+        else         ((float*)out)[i] = d_bf2f(x[i]);
+    }
+}
 
 __device__ float d_block_sum(float acc) {
     __shared__ float red[32];
@@ -651,6 +726,82 @@ __global__ void k_scatter_head_f32(const float* __restrict__ src, uint16_t* __re
 void scatter_head_f32_gpu(const float* src, uint16_t* dst, size_t T, size_t H, size_t D, size_t h) {
     const size_t total = T * D;
     k_scatter_head_f32<<<(unsigned)((total + 255) / 256), 256>>>(src, dst, T, H * D, D, h);
+}
+
+// ---- dit_block support kernels (Step 5b assembly) ----
+
+__global__ void k_gelu_tanh(const uint16_t* __restrict__ x, uint16_t* __restrict__ out, size_t n) {
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const float v = d_bf2f(x[i]);
+        const float inner = 0.7978845608028654f * (v + 0.044715f * v * v * v);
+        out[i] = d_f2bf(0.5f * v * (1.0f + tanhf(inner)));
+    }
+}
+void gelu_tanh_bf16_gpu(const uint16_t* x, uint16_t* out, size_t n) {
+    k_gelu_tanh<<<(unsigned)((n + 255) / 256), 256>>>(x, out, n);
+}
+
+__global__ void k_ctx_modulate(const uint16_t* __restrict__ base, const uint16_t* __restrict__ scale,
+                               const uint16_t* __restrict__ shift, uint16_t* __restrict__ out, size_t n) {
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const float t1 = d_rne(1.0f + d_bf2f(scale[i]));   // bf16(1+scale)
+        const float t2 = d_rne(d_bf2f(base[i]) * t1);      // bf16(base*t1)
+        out[i] = d_rne(t2 + d_bf2f(shift[i]));             // bf16(t2+shift)
+    }
+}
+void ctx_modulate_bf16_gpu(const uint16_t* base, const uint16_t* scale, const uint16_t* shift,
+                           uint16_t* out, size_t n) {
+    k_ctx_modulate<<<(unsigned)((n + 255) / 256), 256>>>(base, scale, shift, out, n);
+}
+
+__global__ void k_gated_res_add(uint16_t* __restrict__ x, const uint16_t* __restrict__ y,
+                                const uint16_t* __restrict__ gate, size_t n) {
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const float v = __fadd_rn(d_bf2f(x[i]), __fmul_rn(d_bf2f(y[i]), d_bf2f(gate[i])));
+        x[i] = d_f2bf(v);
+    }
+}
+void gated_residual_add_bf16_gpu(uint16_t* x, const uint16_t* y, const uint16_t* gate, size_t n) {
+    k_gated_res_add<<<(unsigned)((n + 255) / 256), 256>>>(x, y, gate, n);
+}
+
+__global__ void k_res_add(uint16_t* __restrict__ x, const uint16_t* __restrict__ y, size_t n) {
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        x[i] = d_f2bf(__fadd_rn(d_bf2f(x[i]), d_bf2f(y[i])));
+    }
+}
+void residual_add_bf16_gpu(uint16_t* x, const uint16_t* y, size_t n) {
+    k_res_add<<<(unsigned)((n + 255) / 256), 256>>>(x, y, n);
+}
+
+__global__ void k_attn_gate_mul(uint16_t* __restrict__ out, const uint16_t* __restrict__ gate,
+                                size_t T, size_t H, size_t D) {
+    const size_t n = T * H * D;
+    const size_t HD = H * D;
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const size_t t = i / HD;
+        const size_t h = (i % HD) / D;
+        const float g = d_bf2f(gate[t * H + h]);
+        out[i] = d_f2bf(d_bf2f(out[i]) * g);
+    }
+}
+void attn_gate_mul_bf16_gpu(uint16_t* out, const uint16_t* gate, size_t T, size_t H, size_t D) {
+    k_attn_gate_mul<<<(unsigned)((T * H * D + 255) / 256), 256>>>(out, gate, T, H, D);
+}
+
+__global__ void k_elem_mul(const uint16_t* __restrict__ a, const uint16_t* __restrict__ b,
+                           uint16_t* __restrict__ out, size_t n) {
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride)
+        out[i] = d_f2bf(d_bf2f(a[i]) * d_bf2f(b[i]));
+}
+void elem_mul_bf16_gpu(const uint16_t* a, const uint16_t* b, uint16_t* out, size_t n) {
+    k_elem_mul<<<(unsigned)((n + 255) / 256), 256>>>(a, b, out, n);
 }
 
 } // namespace ltx_strata

@@ -81,4 +81,25 @@ void softmax_scale_bf16out_gpu(const float* S, uint16_t* P, size_t rows, size_t 
 void gather_head_bf16_gpu(const uint16_t* x, uint16_t* out, size_t T, size_t H, size_t D, size_t h);
 void scatter_head_f32_gpu(const float* src, uint16_t* dst, size_t T, size_t H, size_t D, size_t h);
 
+// ---- dit_block support kernels (Step 5b assembly) ----
+// GELU tanh-approximate (LTX FeedForward = Linear + gelu_tanh + Linear, model.py:316):
+// out = bf16(0.5*x*(1+tanhf(sqrt(2/pi)*(x+0.044715*x^3)))), f32-through, single rounding.
+void gelu_tanh_bf16_gpu(const uint16_t* x, uint16_t* out, size_t n);
+// C(M,N) = A(M,K).B(K,N) + bias[N]: cuBLASLt BIAS epilogue — f32 acc + f32(bias) -> ONE bf16
+// rounding (matches torch addmm epilogue semantics). bias = bf16 bits [N].
+KernelStatus gemm_bf16_bias_bf16out(const __nv_bfloat16* A, const __nv_bfloat16* B, const uint16_t* bias,
+                                    uint16_t* C, int M, int K, int N, cudaStream_t stream = 0);
+// Torch-eager per-op modulation (audio-side adaLN + text-ctx modulation):
+// t1 = bf16(1+scale); t2 = bf16(base*t1); out = bf16(t2+shift) — three single roundings.
+void ctx_modulate_bf16_gpu(const uint16_t* base, const uint16_t* scale, const uint16_t* shift,
+                           uint16_t* out, size_t n);
+// In-place gated residual (torch addcmul_): x = bf16(f32(x) + f32(y)*f32(gate)), one rounding.
+void gated_residual_add_bf16_gpu(uint16_t* x, const uint16_t* y, const uint16_t* gate, size_t n);
+// In-place residual add (torch add_): x = bf16(f32(x) + f32(y)), one rounding.
+void residual_add_bf16_gpu(uint16_t* x, const uint16_t* y, size_t n);
+// Per-head gate mul (in-place, CrossAttention): out[t, h*D+j] = bf16(f32(out)*f32(gate[t,h])).
+void attn_gate_mul_bf16_gpu(uint16_t* out, const uint16_t* gate, size_t T, size_t H, size_t D);
+// Elementwise bf16 multiply (torch a*b: f32 compute, one rounding): out = bf16(f32(a)*f32(b)).
+void elem_mul_bf16_gpu(const uint16_t* a, const uint16_t* b, uint16_t* out, size_t n);
+
 } // namespace ltx_strata
