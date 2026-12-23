@@ -400,6 +400,47 @@ KernelStatus gemm_bf16_f32out_bt(const __nv_bfloat16* A, const __nv_bfloat16* B,
     return result;
 }
 
+KernelStatus gemm_bf16_bf16out(const __nv_bfloat16* A, const __nv_bfloat16* B, uint16_t* C,
+                               int M, int K, int N, cudaStream_t stream) {
+    if (!g_lt || !A || !B || !C || M <= 0 || K <= 0 || N <= 0) return KernelStatus::ERR_ARG;
+    cublasLtMatmulDesc_t op = nullptr;
+    cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
+    cublasLtMatmulPreference_t pref = nullptr;
+    cublasLtMatmulHeuristicResult_t heur{};
+    int nres = 0;
+    KernelStatus result = KernelStatus::OK;
+    // Same row-major trick as gemm_bf16_f32out; output layout/dtype -> CUDA_R_16BF.
+    do {
+        cublasStatus_t st = cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+        if (st != CUBLAS_STATUS_SUCCESS) { result = KernelStatus::ERR_CUBLASLT; break; }
+        cublasOperation_t tN = CUBLAS_OP_N;
+        cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &tN, sizeof(tN));
+        cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &tN, sizeof(tN));
+        st = cublasLtMatrixLayoutCreate(&la, CUDA_R_16BF, N, K, N);
+        if (st == CUBLAS_STATUS_SUCCESS)
+            st = cublasLtMatrixLayoutCreate(&lb, CUDA_R_16BF, K, M, K);
+        if (st == CUBLAS_STATUS_SUCCESS)
+            st = cublasLtMatrixLayoutCreate(&lc, CUDA_R_16BF, N, M, N); // bf16 out
+        if (st != CUBLAS_STATUS_SUCCESS) { result = KernelStatus::ERR_CUBLASLT; break; }
+        cublasLtMatmulPreferenceCreate(&pref);
+        size_t ws = g_ws_size;
+        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                             &ws, sizeof(ws));
+        st = cublasLtMatmulAlgoGetHeuristic(g_lt, op, la, lb, lc, lc, pref, 1, &heur, &nres);
+        if (st != CUBLAS_STATUS_SUCCESS || nres < 1) { result = KernelStatus::ERR_CUBLASLT; break; }
+        float alpha = 1.0f, beta = 0.0f;
+        st = cublasLtMatmul(g_lt, op, &alpha, (const void*)B, la, (const void*)A, lb,
+                            &beta, (const void*)C, lc, (void*)C, lc, &heur.algo, g_ws, g_ws_size, stream);
+        if (st != CUBLAS_STATUS_SUCCESS) result = KernelStatus::ERR_CUBLASLT;
+    } while (0);
+    if (pref) cublasLtMatmulPreferenceDestroy(pref);
+    if (la) cublasLtMatrixLayoutDestroy(la);
+    if (lb) cublasLtMatrixLayoutDestroy(lb);
+    if (lc) cublasLtMatrixLayoutDestroy(lc);
+    if (op) cublasLtMatmulDescDestroy(op);
+    return result;
+}
+
 // ------------------------------------------------- Step 5b stateless ops ----
 
 __device__ __forceinline__ float d_bf2f(uint16_t h) {

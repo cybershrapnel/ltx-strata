@@ -69,6 +69,10 @@ KernelStatus gemm_bf16_f32out(const __nv_bfloat16* A, const __nv_bfloat16* B, fl
 // C(M,N) = A(M,K) . B(N,K)^T — all row-major contiguous bf16 (A/B), f32 C. (QK^T case)
 KernelStatus gemm_bf16_f32out_bt(const __nv_bfloat16* A, const __nv_bfloat16* B, float* C,
                                  int M, int K, int N, cudaStream_t stream = 0);
+// C(M,N) = A(M,K) . B(K,N) with BF16 output (f32 accumulate) — production Linear semantics
+// (comfy: dequant bf16 + F.linear). Used by dit_block projections/FF.
+KernelStatus gemm_bf16_bf16out(const __nv_bfloat16* A, const __nv_bfloat16* B, uint16_t* C,
+                               int M, int K, int N, cudaStream_t stream = 0);
 
 // ---- attention helpers (Step 5b) ----
 // Row-wise softmax with score scaling, bf16 output: P = softmax(S * scale), S f32 [rows, cols].
