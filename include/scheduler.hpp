@@ -39,7 +39,7 @@ struct SchedGeometry {
     size_t ppf() const { return H * W; }  // patches (tokens) per latent frame
 };
 
-// One AdaLayerNormSingle: 6 tensors, GGUF stored (in, out).
+// One AdaLayerNormSingle: 6 tensors, flat (out, in) buffers (declared (in,out) is a mislabel).
 struct SingleW {
     WRef lin1_w, lin1_b, lin2_w, lin2_b, out_w, out_b;
 };

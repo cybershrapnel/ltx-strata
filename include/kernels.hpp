@@ -89,6 +89,10 @@ void gelu_tanh_bf16_gpu(const uint16_t* x, uint16_t* out, size_t n);
 // rounding (matches torch addmm epilogue semantics). bias = bf16 bits [N].
 KernelStatus gemm_bf16_bias_bf16out(const __nv_bfloat16* A, const __nv_bfloat16* B, const uint16_t* bias,
                                     uint16_t* C, int M, int K, int N, cudaStream_t stream = 0);
+// C(M,N) = A(M,K).B(N,K)^T + bias[N] — B = GGUF flat buffer in ORIGINAL (out,in) row-major
+// order (declared (in,out) is a mislabel). This is the production-faithful Linear for DiT weights.
+KernelStatus gemm_bf16_bias_bf16out_bt(const __nv_bfloat16* A, const __nv_bfloat16* B, const uint16_t* bias,
+                                       uint16_t* C, int M, int K, int N, cudaStream_t stream = 0);
 // Torch-eager per-op modulation (audio-side adaLN + text-ctx modulation):
 // t1 = bf16(1+scale); t2 = bf16(base*t1); out = bf16(t2+shift) — three single roundings.
 void ctx_modulate_bf16_gpu(const uint16_t* base, const uint16_t* scale, const uint16_t* shift,

@@ -53,6 +53,20 @@ namespace {
 constexpr float EPS_ADALN = 1e-6f;   // rms_adaln / plain rms_norm (comfy defaults)
 constexpr float EPS_QKNORM = 1e-5f;  // q/k norm (operations.RMSNorm eps=1e-5)
 
+// Debug: dump a stage tensor to $LTX5D_STAGES/<name>.u16 when the env var is set.
+void stage_dump(const char* name, const uint16_t* dev, size_t n) {
+    const char* dir = std::getenv("LTX5D_STAGES");
+    if (!dir || !dir[0] || !dev) return;
+    std::vector<uint16_t> h(n);
+    if (cudaMemcpy(h.data(), dev, n * 2, cudaMemcpyDeviceToHost) != cudaSuccess) return;
+    char path[512];
+    std::snprintf(path, sizeof(path), "%s/%s.u16", dir, name);
+    FILE* f = std::fopen(path, "wb");
+    if (!f) return;
+    std::fwrite(h.data(), 2, n, f);
+    std::fclose(f);
+}
+
 // Config constants (tests/ref_model_dit_gguf_config.json).
 constexpr size_t VD = 4096, AD = 2048;         // video / audio hidden
 constexpr size_t VH = 32, VDH = 128;           // video heads / head dim
@@ -77,13 +91,15 @@ ErrorCode tile(const WRef& r, DitBlockAct& act, uint16_t* dst, size_t cap) {
     return ErrorCode::OK;
 }
 
-// y[M,N] = x[M,K] @ W_stored[K,N] + bias[N] — bias via cuBLASLt epilogue (one rounding).
+// y[M,N] = x[M,K] @ W_flat[N,K]^T + bias[N] — W_flat = GGUF flat buffer in the ORIGINAL
+// (out,in) row-major order (declared (in,out) shape is a converter mislabel; production
+// F.linear(x, flat_as_(out,in)) = x @ flat.T, verified vs ca_* dumps 2026-12-23).
 ErrorCode linear(const WRef& wgt, const WRef& bias, const uint16_t* x, uint16_t* y,
                  int M, int K, int N, DitBlockAct& act) {
     if (tile(wgt, act, act.wtile, act.wtile_elems) != ErrorCode::OK) return ErrorCode::ERR_ARENA_EXHAUSTED;
     if (tile(bias, act, act.btile, act.btile_elems) != ErrorCode::OK) return ErrorCode::ERR_ARENA_EXHAUSTED;
-    if (gemm_bf16_bias_bf16out((const __nv_bfloat16*)x, (const __nv_bfloat16*)act.wtile, act.btile,
-                               y, M, K, N) != KernelStatus::OK)
+    if (gemm_bf16_bias_bf16out_bt((const __nv_bfloat16*)x, (const __nv_bfloat16*)act.wtile, act.btile,
+                                  y, M, K, N) != KernelStatus::OK)
         return ErrorCode::ERR_CUDA_OOM;
     return ErrorCode::OK;
 }
@@ -224,11 +240,13 @@ ErrorCode dit_block_forward(const DitBlockW& w, DitBlockAct& act, const DitAda& 
         if (!norm || !q || !k || !v || !qh || !kh || !vh || !gl || !aout)
             return ErrorCode::ERR_ARENA_EXHAUSTED;
         rms_adaln_bf16_gpu(act.vx, ada.v.scale_msa, ada.v.shift_msa, norm, Tv, VD, EPS_ADALN);
+        stage_dump("e_norm_vx", norm, Tv * VD);
         if (cross_attention(w.v_self, norm, norm, Tv, Tv, VD, VD, VH, VDH,
                             pos.v_self, pos.v_self, q, k, v, qh, kh, vh, gl, aout, y, act)
                 != ErrorCode::OK)
             return ErrorCode::ERR_CUDA_OOM;
         gated_residual_add_bf16_gpu(act.vx, y, ada.v.gate_msa, Tv * VD);
+        stage_dump("e_vx_self", act.vx, Tv * VD);
     }
 
     // ============================ video text cross-attention ============================
@@ -255,6 +273,7 @@ ErrorCode dit_block_forward(const DitBlockW& w, DitBlockAct& act, const DitAda& 
             return ErrorCode::ERR_CUDA_OOM;
         elem_mul_bf16_gpu(y, ada.v.gate_x, y, Tv * VD);  // * q_gate (table row 8)
         residual_add_bf16_gpu(act.vx, y, Tv * VD);       // vx.add_(...)
+        stage_dump("e_vx_xattn", act.vx, Tv * VD);
     }
 
     // ============================ audio self-attention (PLAIN rms path) ============================
@@ -273,12 +292,17 @@ ErrorCode dit_block_forward(const DitBlockW& w, DitBlockAct& act, const DitAda& 
         if (!norm || !q || !k || !v || !qh || !kh || !vh || !gl || !aout)
             return ErrorCode::ERR_ARENA_EXHAUSTED;
         rms_norm_bf16_gpu(act.ax, norm, Ta, AD, EPS_ADALN);  // plain F.rms_norm
+        stage_dump("e_rms_ax_raw", norm, Ta * AD);
         ctx_modulate_bf16_gpu(norm, ada.a.scale_msa, ada.a.shift_msa, norm, Ta * AD);
+        stage_dump("e_norm_ax", norm, Ta * AD);
+        stage_dump("e_ada_as0", ada.a.shift_msa, Ta * AD);
+        stage_dump("e_ada_as1", ada.a.scale_msa, Ta * AD);
         if (cross_attention(w.a_self, norm, norm, Ta, Ta, AD, AD, AH, ADH,
                             pos.a_self, pos.a_self, q, k, v, qh, kh, vh, gl, aout, y, act)
                 != ErrorCode::OK)
             return ErrorCode::ERR_CUDA_OOM;
         gated_residual_add_bf16_gpu(act.ax, y, ada.a.gate_msa, Ta * AD);
+        stage_dump("e_ax_self", act.ax, Ta * AD);
     }
 
     // ============================ audio text cross-attention ============================
@@ -305,6 +329,7 @@ ErrorCode dit_block_forward(const DitBlockW& w, DitBlockAct& act, const DitAda& 
             return ErrorCode::ERR_CUDA_OOM;
         elem_mul_bf16_gpu(y, ada.a.gate_x, y, Ta * AD);
         residual_add_bf16_gpu(act.ax, y, Ta * AD);
+        stage_dump("e_ax_xattn", act.ax, Ta * AD);
     }
 
     // ============================ AV cross-attention (a2v + v2a) ============================
@@ -333,6 +358,7 @@ ErrorCode dit_block_forward(const DitBlockW& w, DitBlockAct& act, const DitAda& 
                 != ErrorCode::OK)
             return ErrorCode::ERR_CUDA_OOM;
         gated_residual_add_bf16_gpu(act.vx, y, ada.v_a2v_gate, Tv * VD);
+        stage_dump("e_vx_a2v", act.vx, Tv * VD);
         // --- v2a: Q = audio (plain, rows 2-3), KV = video (fused rms_adaln, rows 2-3) ---
         ctx_modulate_bf16_gpu(axn3, ada.a_v2a_scale, ada.a_v2a_shift, axs, Ta * AD);
         rms_adaln_bf16_gpu(act.vx, ada.v_v2a_scale, ada.v_v2a_shift, vxs, Tv, VD, EPS_ADALN);
@@ -341,6 +367,7 @@ ErrorCode dit_block_forward(const DitBlockW& w, DitBlockAct& act, const DitAda& 
                 != ErrorCode::OK)
             return ErrorCode::ERR_CUDA_OOM;
         gated_residual_add_bf16_gpu(act.ax, y, ada.a_a2v_gate, Ta * AD);
+        stage_dump("e_ax_v2a", act.ax, Ta * AD);
     }
 
     // ============================ video FF (fused rms_adaln + gelu_tanh MLP) ============================
@@ -357,6 +384,7 @@ ErrorCode dit_block_forward(const DitBlockW& w, DitBlockAct& act, const DitAda& 
         if (linear(w.v_ff.p2, w.v_ff.b2, p1, y, (int)Tv, (int)VFF, (int)VD, act) != ErrorCode::OK)
             return ErrorCode::ERR_CUDA_OOM;
         gated_residual_add_bf16_gpu(act.vx, y, ada.v.gate_mlp, Tv * VD);
+        stage_dump("e_vx_ff", act.vx, Tv * VD);
     }
 
     // ============================ audio FF (PLAIN rms path) ============================
@@ -374,6 +402,7 @@ ErrorCode dit_block_forward(const DitBlockW& w, DitBlockAct& act, const DitAda& 
         if (linear(w.a_ff.p2, w.a_ff.b2, p1, y, (int)Ta, (int)AFF, (int)AD, act) != ErrorCode::OK)
             return ErrorCode::ERR_CUDA_OOM;
         gated_residual_add_bf16_gpu(act.ax, y, ada.a.gate_mlp, Ta * AD);
+        stage_dump("e_ax_ff", act.ax, Ta * AD);
     }
 
     return ErrorCode::OK;

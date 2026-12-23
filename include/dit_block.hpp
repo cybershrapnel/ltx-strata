@@ -15,12 +15,13 @@
 //       - QK^T scores: f32 out (flash semantics); softmax f32; P bf16; PV f32 acc -> bf16 store.
 //  3. Weights are NEVER resident: dequant per-GEMM into slot_compute tiles; 5c streams
 //     block N+1 (slot_prefetch) while block N computes (slot_compute).
-//  4. GGUF 2D weights stored (in, out) TRANSPOSED vs torch Linear (out, in):
-//     row-major x[T, in] @ W_stored[in, out] = y[T, out] — use gemm_bf16_bf16out directly
-//     with A=x, B=W_stored (no transpose needed); tables: GGUF declares [dim, rows] but the
-//     raw data buffer is the ORIGINAL [rows, dim] layout (prod loader reshapes raw, no transpose)
+//  4. GGUF 2D flat buffers are in the ORIGINAL torch-Linear (out, in) row-major order —
+//     the declared (in, out) shape is a converter mislabel (verified vs prod ca_* dumps
+//     2026-12-23): prod F.linear(x, flat_as_(out,in)) = x @ flat.T. Use
+//     gemm_bf16_bias_bf16out_bt with B = flat (N=out, K=in); tables: GGUF declares
+//     [dim, rows] but the raw data buffer is the ORIGINAL [rows, dim] layout
+//     (prod loader reshapes raw, no transpose)
 //     -> logical row r = contiguous dim slice at data[r*dim .. r*dim+dim)
-//     [rows, dim]: read with stride (row r of logical = column r of stored).
 //  5. Sub-op order per block (av_model.py forward, inference path):
 //     video: rms_adaln(msa) -> self-attn(rope q/k, gate) -> gated residual
 //            -> text x-attn (adaLN Q rows 6-8, ctx modulated by prompt tables) -> residual
@@ -52,7 +53,7 @@ struct WRef {
 
 // One CrossAttention weight set (model.py:427; bias=true everywhere; gates optional).
 struct AttnW {
-    WRef q, k, v, out;        // stored (in, out)
+    WRef q, k, v, out;        // flat (out, in) — gemm _bt
     WRef qb, kb, vb, outb;    // biases [out]
     WRef qn, kn;              // q_norm/k_norm [inner] F32 (FULL-dim rms, eps 1e-5)
     WRef gw, gb;              // to_gate_logits stored (in, heads) + bias [heads]

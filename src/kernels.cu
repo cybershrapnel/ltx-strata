@@ -502,6 +502,58 @@ KernelStatus gemm_bf16_bias_bf16out(const __nv_bfloat16* A, const __nv_bfloat16*
     return result;
 }
 
+// C(M,N) = A(M,K).B(N,K)^T + bias[N] — B = GGUF flat buffer in the ORIGINAL (out,in)
+// row-major order (declared (in,out) shape is a converter mislabel; verified 2026-12-23
+// against production ca_* dumps: prod F.linear(x, flat_as_(out,in)) = x @ flat.T).
+// Same cuBLASLt BIAS epilogue semantics as the NN variant (f32 acc, one bf16 rounding).
+KernelStatus gemm_bf16_bias_bf16out_bt(const __nv_bfloat16* A, const __nv_bfloat16* B, const uint16_t* bias,
+                                       uint16_t* C, int M, int K, int N, cudaStream_t stream) {
+    if (!g_lt || !A || !B || !bias || !C || M <= 0 || K <= 0 || N <= 0) return KernelStatus::ERR_ARG;
+    cublasLtMatmulDesc_t op = nullptr;
+    cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
+    cublasLtMatmulPreference_t pref = nullptr;
+    cublasLtMatmulHeuristicResult_t heur{};
+    int nres = 0;
+    KernelStatus result = KernelStatus::OK;
+    // C_row(M,N) = A_row(M,K) . B_row(N,K)^T
+    //   col-major: D(N,M) = B'(K,N)^T . A'(K,M);  la = (K,N) ld=K with TRANSA=T
+    do {
+        cublasStatus_t st = cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+        if (st != CUBLAS_STATUS_SUCCESS) { result = KernelStatus::ERR_CUBLASLT; break; }
+        cublasOperation_t tT = CUBLAS_OP_T, tN = CUBLAS_OP_N;
+        cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &tT, sizeof(tT));
+        cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &tN, sizeof(tN));
+        cublasLtEpilogue_t epi = CUBLASLT_EPILOGUE_BIAS;
+        cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi, sizeof(epi));
+        const void* bp = (const void*)bias;
+        cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bp, sizeof(bp));
+        cudaDataType_t bt = CUDA_R_16BF;
+        cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bt, sizeof(bt));
+        st = cublasLtMatrixLayoutCreate(&la, CUDA_R_16BF, K, N, K); // B operand = B_row (N,K), transposed
+        if (st == CUBLAS_STATUS_SUCCESS)
+            st = cublasLtMatrixLayoutCreate(&lb, CUDA_R_16BF, K, M, K); // A operand = A_row (M,K)
+        if (st == CUBLAS_STATUS_SUCCESS)
+            st = cublasLtMatrixLayoutCreate(&lc, CUDA_R_16BF, N, M, N);
+        if (st != CUBLAS_STATUS_SUCCESS) { result = KernelStatus::ERR_CUBLASLT; break; }
+        cublasLtMatmulPreferenceCreate(&pref);
+        size_t ws = g_ws_size;
+        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                             &ws, sizeof(ws));
+        st = cublasLtMatmulAlgoGetHeuristic(g_lt, op, la, lb, lc, lc, pref, 1, &heur, &nres);
+        if (st != CUBLAS_STATUS_SUCCESS || nres < 1) { result = KernelStatus::ERR_CUBLASLT; break; }
+        float alpha = 1.0f, beta = 0.0f;
+        st = cublasLtMatmul(g_lt, op, &alpha, (const void*)B, la, (const void*)A, lb,
+                            &beta, (const void*)C, lc, (void*)C, lc, &heur.algo, g_ws, g_ws_size, stream);
+        if (st != CUBLAS_STATUS_SUCCESS) result = KernelStatus::ERR_CUBLASLT;
+    } while (0);
+    if (pref) cublasLtMatmulPreferenceDestroy(pref);
+    if (la) cublasLtMatrixLayoutDestroy(la);
+    if (lb) cublasLtMatrixLayoutDestroy(lb);
+    if (lc) cublasLtMatrixLayoutDestroy(lc);
+    if (op) cublasLtMatmulDescDestroy(op);
+    return result;
+}
+
 // ------------------------------------------------- Step 5b stateless ops ----
 
 __device__ __forceinline__ float d_bf2f(uint16_t h) {
@@ -754,7 +806,7 @@ __global__ void k_ctx_modulate(const uint16_t* __restrict__ base, const uint16_t
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
         const float t1 = d_rne(1.0f + d_bf2f(scale[i]));   // bf16(1+scale)
         const float t2 = d_rne(d_bf2f(base[i]) * t1);      // bf16(base*t1)
-        out[i] = d_rne(t2 + d_bf2f(shift[i]));             // bf16(t2+shift)
+        out[i] = d_f2bf(t2 + d_bf2f(shift[i]));            // bf16(t2+shift) — d_f2bf, NOT d_rne (float->u16 truncation bug)
     }
 }
 void ctx_modulate_bf16_gpu(const uint16_t* base, const uint16_t* scale, const uint16_t* shift,

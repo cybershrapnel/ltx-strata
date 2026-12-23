@@ -1396,6 +1396,51 @@ int act5d_test_cmd(const std::string& dir, const std::string& gguf) {
 
 } // namespace
 
+int ctxmod_test_cmd() {
+    const size_t n = 1u << 20;
+    std::mt19937 rng(7);
+    auto f2b = [](float x) { return f32_to_bf16_rne(x); };
+    auto b2f = [](uint16_t v) { uint32_t u = (uint32_t)v << 16; float x; std::memcpy(&x, &u, 4); return x; };
+    std::vector<uint16_t> h_base(n), h_scale(n), h_shift(n), h_out(n, 0);
+    for (size_t i = 0; i < n; ++i) {
+        h_base[i] = f2b(-1.0f + 2.0f * (float)(rng() & 0xffff) / 65535.0f);
+        h_scale[i] = f2b(-0.5f + (float)(rng() & 0xffff) / 65535.0f);
+        h_shift[i] = f2b(-0.2f + 0.4f * (float)(rng() & 0xffff) / 65535.0f);
+    }
+    uint16_t *d_b = nullptr, *d_s = nullptr, *d_sh = nullptr, *d_o = nullptr;
+    if (cudaMalloc(&d_b, n * 2) || cudaMalloc(&d_s, n * 2) || cudaMalloc(&d_sh, n * 2) || cudaMalloc(&d_o, n * 2)) {
+        std::printf("alloc FAIL\n"); return 1;
+    }
+    cudaMemcpy(d_b, h_base.data(), n * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_s, h_scale.data(), n * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_sh, h_shift.data(), n * 2, cudaMemcpyHostToDevice);
+    auto check = [&](const char* tag) {
+        std::vector<uint16_t> got(n);
+        cudaMemcpy(got.data(), (tag[0] == 'I' ? d_b : d_o), n * 2, cudaMemcpyDeviceToHost);
+        size_t bad = 0; double se = 0; float worst = 0;
+        for (size_t i = 0; i < n; ++i) {
+            float t1 = b2f(f2b(1.0f + b2f(h_scale[i])));
+            float t2 = b2f(f2b(b2f(h_base[i]) * t1));
+            float ref = b2f(f2b(t2 + b2f(h_shift[i])));
+            float g = b2f(got[i]);
+            float d = std::fabs(g - ref);
+            if (d > 1e-3f) ++bad;
+            se += (double)d * d;
+            if (d > worst) worst = d;
+        }
+        std::printf("ctxmod %s: bad=%zu/%zu worst=%.3e relL2=%.3e first3: got %.4g %.4g %.4g ref %.4g %.4g %.4g\n",
+                    tag, bad, n, worst, std::sqrt(se / n), b2f(got[0]), b2f(got[1]), b2f(got[2]),
+                    b2f(f2b(b2f(f2b(1.0f + b2f(h_scale[0]))) * b2f(h_base[0])) + b2f(h_shift[0])), 0.0f, 0.0f);
+    };
+    ctx_modulate_bf16_gpu(d_b, d_s, d_sh, d_o, n);
+    check("out-of-place");
+    cudaMemcpy(d_b, h_base.data(), n * 2, cudaMemcpyHostToDevice);
+    ctx_modulate_bf16_gpu(d_b, d_s, d_sh, d_b, n);   // in-place (the act5d usage)
+    check("IN-PLACE");
+    cudaFree(d_b); cudaFree(d_s); cudaFree(d_sh); cudaFree(d_o);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) return usage();
     std::string mode = argv[1];
@@ -1417,6 +1462,8 @@ int main(int argc, char** argv) {
         return act5d_test_cmd(argv[2], argv[3]);
     if (mode == "--rope-test" && argc > 2)
         return rope_test_cmd(argv[2]);
+    if (mode == "--ctxmod-test")
+        return ctxmod_test_cmd();
     if (mode == "--kops-test" && argc > 2)
         return kops_test_cmd(argv[2]);
     if (mode == "--nvfp4-dequant" && argc > 4)

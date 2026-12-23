@@ -3,7 +3,7 @@
 // Contract + source map: scheduler.hpp. Numerical policy:
 //   - sinusoidal/silu/pe cos-sin run on DEVICE (cosf/sinf/expf = torch CUDA functions) so the
 //     bf16 stores are bit-exact vs production; host code only builds f32 freqs (all-IEEE ops).
-//   - embedder GEMMs = gemm_bf16_bias_bf16out (torch addmm epilogue semantics, gated).
+//   - embedder GEMMs = gemm_bf16_bias_bf16out_bt (flat (out,in) buffers; prod F.linear semantics).
 //   - ada expansion = ONE bf16 add per element (get_ada_values: table_slice + emb), then
 //     spatial replication (CompressedTimestep.expand_for_computation).
 //   - indices via the numpy-f64 path (config frequencies_precision=float64):
@@ -45,8 +45,9 @@ ErrorCode sc_linear(const WRef& wgt, const WRef& bias, const uint16_t* x, uint16
                     int M, int K, int N, SchedScratch& sc) {
     if (sc_tile(wgt, sc, sc.wtile, sc.wtile_elems) != ErrorCode::OK) return ErrorCode::ERR_ARENA_EXHAUSTED;
     if (sc_tile(bias, sc, sc.btile, sc.btile_elems) != ErrorCode::OK) return ErrorCode::ERR_ARENA_EXHAUSTED;
-    if (gemm_bf16_bias_bf16out((const __nv_bfloat16*)x, (const __nv_bfloat16*)sc.wtile, sc.btile,
-                               y, M, K, N) != KernelStatus::OK)
+    // B = flat (out,in) buffer -> y = x @ B^T (production F.linear semantics; see dit_block.hpp §4).
+    if (gemm_bf16_bias_bf16out_bt((const __nv_bfloat16*)x, (const __nv_bfloat16*)sc.wtile, sc.btile,
+                                  y, M, K, N) != KernelStatus::OK)
         return ErrorCode::ERR_CUDA_OOM;
     return ErrorCode::OK;
 }
