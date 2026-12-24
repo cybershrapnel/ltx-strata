@@ -127,4 +127,38 @@ void ada_expand_bf16_gpu(const uint16_t* emb, const uint16_t* table, uint16_t* o
 // via DEVICE cosf/sinf (torch CUDA parity) -> bf16. Matrix = [[c, -s], [s, c]] row-major.
 void pe_build_bf16_gpu(const float* freqs, uint16_t* out, size_t N, size_t F_real, size_t H, size_t pad);
 
+// ---------------- Step 6: video VAE kernels (all position-last PL [T,H,W,C]) ----
+
+// im2col for Conv3d k3 (single-chunk causal=False semantics): input x [T,H,W,C] bf16;
+// output col [tcount*H*W, 27*C] bf16 for output frames [t0, t0+tcount) with
+// col[m, c*27 + dt*9+dh*3+dw] =
+//   x[rep_t(t+dt-1), zero(h+dh-1), zero(w+dw-1), c]  (temporal: replicate edge frame;
+//   spatial: zero pad). Matches conv weight flat (Cout, Cin*27) k-layout.
+void im2col_conv3d_k3_pl_gpu(const uint16_t* x, uint16_t* col, size_t T, size_t H, size_t W, size_t C,
+                             size_t t0, size_t tcount);
+
+// un_normalize (per_channel_statistics): out[i] = bf16(f32(bf16(f32(x[i])*f32(std[i%C])))
+// + f32(mean[i%C])) — two single roundings, matching production (x*std)+mean in bf16.
+void unnormalize_pl_gpu(const uint16_t* x, uint16_t* out, size_t n, size_t C,
+                        const uint16_t* std_means, const uint16_t* mean_means);
+
+// unpatchify (production LTX rearrange, p=1 q=4 r=4): x [T,H,W,48] -> out [T,4H,4W,3];
+// out(to,ho,wo,c) = x(to, ho/4, wo/4, 16c + 4*(wo%4) + (ho%4)). NOTE: transposed vs the
+// generic d2s shuffle (h gets the o%4 factor, w gets the (o/4)%4 factor).
+void unpatchify4_pl_gpu(const uint16_t* x, uint16_t* out, size_t T, size_t H, size_t W);
+
+// PixelNorm (production chain): out[n,:] = x[n,:] / bf16(sqrt(bf16(mean_c(bf16(x_c^2)) + 1e-8)))
+// per position n over contiguous C (warp-per-position; only accumulation order may differ ~1ulp).
+void pixel_norm_pl_gpu(const uint16_t* x, uint16_t* out, size_t N, size_t C);
+
+// Space-to-depth inverse (DepthToSpaceUpsample shuffle): x [T,H,W,Ctot] with
+// Ctot = C*p1*p2*p3; channel o = ((c*p1+dt)*p2+dh)*p3+dw -> out pos (t*p1+dt, h*p2+dh,
+// w*p3+dw) channel c. drop_first: p1==2 -> shuffled frame 0 dropped (out T = T*p1-1).
+void d2s_shuffle_pl_gpu(const uint16_t* x, uint16_t* out, size_t T, size_t H, size_t W,
+                        size_t Ctot, size_t p1, size_t p2, size_t p3, bool drop_first);
+
+// Channel-first <-> position-last transposes (latent in / video out).
+void transpose_ct_pl_gpu(const uint16_t* x, uint16_t* out, size_t C, size_t T, size_t H, size_t W);
+void transpose_pl_ct_gpu(const uint16_t* x, uint16_t* out, size_t C, size_t T, size_t H, size_t W);
+
 } // namespace ltx_strata

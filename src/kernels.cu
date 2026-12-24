@@ -944,4 +944,181 @@ void pe_build_bf16_gpu(const float* freqs, uint16_t* out, size_t N, size_t F_rea
     k_pe_build<<<(unsigned)((n + 255) / 256), 256>>>(freqs, out, N, F_real, H, pad);
 }
 
+// ---------------- Step 6: video VAE kernels ------------------------------------
+
+__global__ void k_im2col_k3(const uint16_t* __restrict__ x, uint16_t* __restrict__ col,
+                            size_t T, size_t H, size_t W, size_t C, size_t t0, size_t tcount) {
+    const size_t K27C = 27 * C;
+    const size_t total = tcount * H * W * K27C;
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        const size_t k = idx % K27C;
+        const size_t m = idx / K27C;
+        const size_t hw = m % (H * W);
+        const size_t t = t0 + m / (H * W);
+        const size_t h = hw / W;
+        const size_t w = hw % W;
+        const size_t c = k / 27;
+        const size_t r = k % 27;           // r = dt*9 + dh*3 + dw
+        const int dt = (int)(r / 9), dh = (int)((r / 3) % 3), dw = (int)(r % 3);
+        int tt = (int)t + dt - 1;          // temporal: replicate edge frames
+        tt = tt < 0 ? 0 : (tt >= (int)T ? (int)T - 1 : tt);
+        const int hh = (int)h + dh - 1;    // spatial: zero pad
+        const int ww = (int)w + dw - 1;
+        uint16_t v = 0;
+        if (hh >= 0 && hh < (int)H && ww >= 0 && ww < (int)W)
+            v = x[((tt * H + hh) * W + ww) * C + c];
+        col[m * K27C + k] = v;
+    }
+}
+
+void im2col_conv3d_k3_pl_gpu(const uint16_t* x, uint16_t* col, size_t T, size_t H, size_t W, size_t C,
+                             size_t t0, size_t tcount) {
+    const size_t total = tcount * H * W * 27 * C;
+    const int blocks = (int)((total + 255) / 256);
+    k_im2col_k3<<<blocks < 65535 ? blocks : 65535, 256>>>(x, col, T, H, W, C, t0, tcount);
+}
+
+__global__ void k_unpatchify4(const uint16_t* __restrict__ x, uint16_t* __restrict__ out,
+                              size_t T, size_t H, size_t W) {
+    // production unpatchify (p=1,q=4,r=4): out(to,ho,wo,c) = x(to, ho/4, wo/4, 16c+4*(wo%4)+(ho%4))
+    const size_t Ho = 4 * H, Wo = 4 * W;
+    const size_t total = T * Ho * Wo * 3;
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        size_t k = idx;
+        const size_t c = k % 3; k /= 3;
+        const size_t wo = k % Wo; k /= Wo;
+        const size_t ho = k % Ho; k /= Ho;
+        const size_t to = k;
+        const size_t h = ho / 4, w = wo / 4;
+        const size_t o = 16 * c + 4 * (wo % 4) + (ho % 4);
+        out[idx] = x[((to * H + h) * W + w) * 48 + o];
+    }
+}
+
+void unpatchify4_pl_gpu(const uint16_t* x, uint16_t* out, size_t T, size_t H, size_t W) {
+    const size_t total = T * 4 * H * 4 * W * 3;
+    const int blocks = (int)((total + 255) / 256);
+    k_unpatchify4<<<blocks < 65535 ? blocks : 65535, 256>>>(x, out, T, H, W);
+}
+
+__global__ void k_unnormalize(const uint16_t* __restrict__ x, uint16_t* __restrict__ out, size_t n,
+                              size_t C, const uint16_t* __restrict__ stdm,
+                              const uint16_t* __restrict__ meanm) {
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const size_t c = i % C;
+        const float t1 = d_bf2f(d_f2bf(d_bf2f(x[i]) * d_bf2f(stdm[c])));
+        out[i] = d_f2bf(t1 + d_bf2f(meanm[c]));
+    }
+}
+
+void unnormalize_pl_gpu(const uint16_t* x, uint16_t* out, size_t n, size_t C,
+                        const uint16_t* std_means, const uint16_t* mean_means) {
+    const int blocks = (int)((n + 255) / 256);
+    k_unnormalize<<<blocks < 65535 ? blocks : 65535, 256>>>(x, out, n, C, std_means, mean_means);
+}
+
+__global__ void k_pixel_norm(const uint16_t* __restrict__ x, uint16_t* __restrict__ out,
+                             size_t N, size_t C) {
+    const size_t warp = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (warp >= N) return;
+    const uint16_t* xp = x + warp * C;
+    uint16_t* op = out + warp * C;
+    float acc = 0.f;
+    for (size_t i = lane; i < C; i += 32) {
+        const float v = d_bf2f(xp[i]);
+        acc += d_bf2f(d_f2bf(v * v));     // torch rounds x^2 to bf16 per element
+    }
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+    acc = __shfl_sync(0xffffffffu, acc, 0);
+    // production chain: mean(bf16) -> +eps(bf16) -> sqrt(bf16) -> divide(bf16)
+    const float mean = d_bf2f(d_f2bf(acc / (float)C));
+    const float s = d_bf2f(d_f2bf(sqrtf(d_bf2f(d_f2bf(mean + 1e-8f)))));
+    for (size_t i = lane; i < C; i += 32) {
+        const float v = d_bf2f(xp[i]);
+        op[i] = d_f2bf(v / s);
+    }
+}
+
+void pixel_norm_pl_gpu(const uint16_t* x, uint16_t* out, size_t N, size_t C) {
+    const size_t warps = N;
+    const int blocks = (int)((warps * 32 + 255) / 256);
+    k_pixel_norm<<<blocks, 256>>>(x, out, N, C);
+}
+
+__global__ void k_d2s_shuffle(const uint16_t* __restrict__ x, uint16_t* __restrict__ out,
+                              size_t T, size_t H, size_t W, size_t Ctot,
+                              size_t p1, size_t p2, size_t p3, int drop) {
+    const size_t C = Ctot / (p1 * p2 * p3);
+    const size_t To = T * p1 - (drop ? 1 : 0);
+    const size_t Ho = H * p2, Wo = W * p3;
+    const size_t total = To * Ho * Wo * C;
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        size_t k = idx;
+        const size_t c = k % C; k /= C;
+        const size_t wo = k % Wo; k /= Wo;
+        const size_t ho = k % Ho; k /= Ho;
+        const size_t to = k;
+        const size_t sf = to + (drop ? 1 : 0);   // shuffled-frame index
+        const size_t t = sf / p1, dt = sf % p1;
+        const size_t h = ho / p2, dh = ho % p2;
+        const size_t w = wo / p3, dw = wo % p3;
+        const size_t o = ((c * p1 + dt) * p2 + dh) * p3 + dw;
+        out[idx] = x[((t * H + h) * W + w) * Ctot + o];
+    }
+}
+
+void d2s_shuffle_pl_gpu(const uint16_t* x, uint16_t* out, size_t T, size_t H, size_t W,
+                        size_t Ctot, size_t p1, size_t p2, size_t p3, bool drop_first) {
+    const size_t To = T * p1 - (drop_first && p1 == 2 ? 1 : 0);
+    const size_t total = To * H * p2 * W * p3 * (Ctot / (p1 * p2 * p3));
+    const int blocks = (int)((total + 255) / 256);
+    k_d2s_shuffle<<<blocks < 65535 ? blocks : 65535, 256>>>(x, out, T, H, W, Ctot, p1, p2, p3,
+                                                            (drop_first && p1 == 2) ? 1 : 0);
+}
+
+__global__ void k_transpose_ct_pl(const uint16_t* __restrict__ x, uint16_t* __restrict__ out,
+                                  size_t C, size_t T, size_t H, size_t W) {
+    const size_t total = T * H * W * C;
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        size_t k = idx;                       // out index PL: ((t*H+h)*W+w)*C + c
+        const size_t c = k % C; k /= C;
+        const size_t w = k % W; k /= W;
+        const size_t h = k % H; k /= H;
+        const size_t t = k;
+        out[idx] = x[((c * T + t) * H + h) * W + w];
+    }
+}
+
+void transpose_ct_pl_gpu(const uint16_t* x, uint16_t* out, size_t C, size_t T, size_t H, size_t W) {
+    const size_t total = T * H * W * C;
+    const int blocks = (int)((total + 255) / 256);
+    k_transpose_ct_pl<<<blocks < 65535 ? blocks : 65535, 256>>>(x, out, C, T, H, W);
+}
+
+__global__ void k_transpose_pl_ct(const uint16_t* __restrict__ x, uint16_t* __restrict__ out,
+                                  size_t C, size_t T, size_t H, size_t W) {
+    const size_t total = T * H * W * C;
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        size_t k = idx;                       // out index CT: ((c*T+t)*H+h)*W + w
+        const size_t w = k % W; k /= W;
+        const size_t h = k % H; k /= H;
+        const size_t t = k % T; k /= T;
+        const size_t c = k;
+        out[idx] = x[((t * H + h) * W + w) * C + c];
+    }
+}
+
+void transpose_pl_ct_gpu(const uint16_t* x, uint16_t* out, size_t C, size_t T, size_t H, size_t W) {
+    const size_t total = T * H * W * C;
+    const int blocks = (int)((total + 255) / 256);
+    k_transpose_pl_ct<<<blocks < 65535 ? blocks : 65535, 256>>>(x, out, C, T, H, W);
+}
+
 } // namespace ltx_strata

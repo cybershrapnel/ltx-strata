@@ -9,6 +9,7 @@
 #include "nvfp4.hpp"
 #include "dit_block.hpp"
 #include "scheduler.hpp"
+#include "vae.hpp"
 #include <array>
 #include <random>
 #include "safetensors.hpp"
@@ -1441,6 +1442,80 @@ int ctxmod_test_cmd() {
     return 0;
 }
 
+// Step 6 gate: decode the production-dumped latent (build/vaeref) with the engine
+// decoder and compare vs the production VideoVAE output (video.u16).
+int vae_test_cmd(const std::string& st_path, const std::string& dir) {
+    auto load_u16 = [&](const std::string& path, std::vector<uint16_t>& out) -> bool {
+        FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) { std::printf("%s missing\n", path.c_str()); return false; }
+        std::fseek(f, 0, SEEK_END); long sz = std::ftell(f); std::fseek(f, 0, SEEK_SET);
+        out.resize((size_t)sz / 2);
+        size_t rd = std::fread(out.data(), 2, out.size(), f);
+        std::fclose(f);
+        return rd == out.size();
+    };
+    std::vector<uint16_t> h_lat, h_ref;
+    if (!load_u16(dir + "/latent.u16", h_lat)) return 1;
+    if (!load_u16(dir + "/video.u16", h_ref)) return 1;
+    const size_t T = 16, H = 16, W = 24;
+    size_t Tout, Hout, Wout;
+    vae_decode_output_shape(T, H, W, &Tout, &Hout, &Wout);
+    if (h_lat.size() != 128 * T * H * W) { std::printf("latent size %zu != %zu\n", h_lat.size(), 128*T*H*W); return 1; }
+    if (h_ref.size() != 3 * Tout * Hout * Wout) { std::printf("ref size %zu != %zu\n", h_ref.size(), 3*Tout*Hout*Wout); return 1; }
+
+    SafetensorsFile st;
+    if (st.open(st_path) != ErrorCode::OK) { std::printf("safetensors open FAIL\n"); return 1; }
+    VaeW w;
+    if (w.load(st) != ErrorCode::OK) { std::printf("vae weight load FAIL\n"); return 1; }
+    std::printf("weights: %zu tensors in file, all 90 VAE keys resolved\n", st.tensor_count());
+
+    const size_t maxact = vae_max_act_numel(T, H, W);
+    const size_t col_n = 268435456;           // 512MB im2col tile
+    const size_t wtile_n = 4096ull * 1024 * 27;  // max D2S weight (ub1: 4096x1024x27)
+    const size_t btile_n = 8192;
+    const size_t lat_n = 128 * T * H * W;
+    const size_t out_n = 3 * Tout * Hout * Wout;
+    uint16_t *d_act = nullptr, *d_act2 = nullptr, *d_act3 = nullptr, *d_col = nullptr,
+            *d_w = nullptr, *d_b = nullptr, *d_lat = nullptr, *d_out = nullptr;
+    if (cudaMalloc(&d_act, maxact * 2) || cudaMalloc(&d_act2, maxact * 2) || cudaMalloc(&d_act3, maxact * 2) ||
+        cudaMalloc(&d_col, col_n * 2) || cudaMalloc(&d_w, wtile_n * 2) || cudaMalloc(&d_b, btile_n * 2) ||
+        cudaMalloc(&d_lat, lat_n * 2) || cudaMalloc(&d_out, out_n * 2)) {
+        std::printf("alloc FAIL (maxact=%zu elems)\n", maxact);
+        return 1;
+    }
+    cudaMemcpy(d_lat, h_lat.data(), lat_n * 2, cudaMemcpyHostToDevice);
+    if (lt_init_workspace(64ull * 1024 * 1024) != KernelStatus::OK) { std::printf("lt ws FAIL\n"); return 1; }
+
+    VaeScratch sc;
+    if (sc.bind(d_act, maxact, d_act2, maxact, d_act3, maxact, d_col, col_n, d_w, wtile_n, d_b, btile_n)
+        != ErrorCode::OK) { std::printf("bind FAIL\n"); return 1; }
+
+    std::printf("decoding %zux%zux%zu latent -> %zux%zux%zu video ...\n", T, H, W, Tout, Hout, Wout);
+    ErrorCode rc = vae_video_decode(w, sc, d_lat, T, H, W, d_out);
+    std::printf("vae_video_decode: %d (%s)\n", (int)rc, rc == ErrorCode::OK ? "OK" : "FAIL");
+    if (rc != ErrorCode::OK) return 1;
+
+    std::vector<uint16_t> mine(out_n);
+    cudaMemcpy(mine.data(), d_out, out_n * 2, cudaMemcpyDeviceToHost);
+    auto f32of = [](uint16_t b) -> float { uint32_t u = (uint32_t)b << 16; float v; std::memcpy(&v, &u, 4); return v; };
+    double se = 0, sr = 0, mx = 0; size_t be = 0, nf = 0;
+    for (size_t i = 0; i < out_n; ++i) {
+        float a = f32of(mine[i]), b = f32of(h_ref[i]);
+        if (!std::isfinite(a) || !std::isfinite(b)) { ++nf; continue; }
+        double d = std::fabs((double)a - b);
+        se += d * d; sr += (double)b * b;
+        if (d > mx) mx = d;
+        be += (mine[i] == h_ref[i]);
+    }
+    double rel = std::sqrt(se / std::max(sr, 1e-30));
+    std::printf("video: relL2=%.4e maxabs=%.4g bitexact=%.2f%% nonfinite=%zu\n",
+                rel, mx, 100.0 * (double)be / (double)out_n, nf);
+    const bool pass = rel <= 5e-2 && nf == 0;
+    std::printf("VAE TEST: %s\n", pass ? "PASS" : "FAIL");
+    lt_destroy_workspace();
+    return pass ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) return usage();
     std::string mode = argv[1];
@@ -1464,6 +1539,8 @@ int main(int argc, char** argv) {
         return rope_test_cmd(argv[2]);
     if (mode == "--ctxmod-test")
         return ctxmod_test_cmd();
+    if (mode == "--vae-test" && argc > 3)
+        return vae_test_cmd(argv[2], argv[3]);
     if (mode == "--kops-test" && argc > 2)
         return kops_test_cmd(argv[2]);
     if (mode == "--nvfp4-dequant" && argc > 4)
