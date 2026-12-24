@@ -1150,6 +1150,50 @@ void unnormalize_pl_gpu(const uint16_t* x, uint16_t* out, size_t n, size_t C,
     k_unnormalize<<<blocks < 65535 ? blocks : 65535, 256>>>(x, out, n, C, std_means, mean_means);
 }
 
+// ---------------------------------------------------------------------------
+// 8c-2: per-channel normalize/un_normalize for the CT layout [C,T,H,W] flat
+// (channel first). The production upscaler node wrapper applies the video
+// VAE's PerChannelStatistics on the CT latent (nodes_lt_upsampler.py):
+//   un_normalize(x) = (x * std.to(x)) + mean.to(x)   (bf16 stats, 2 roundings)
+//   normalize(x)    = (x - mean.to(x)) / std.to(x)   (bf16 stats, 2 roundings)
+// (causal_video_autoencoder.py:1145-1149). Channel index for flat CT position
+// i: c = (i / (T*H*W)) % C. kernels.cu is compiled with --use_fast_math, so
+// the division uses __fdiv_rn (IEEE RN) to match torch bit-for-bit.
+// ---------------------------------------------------------------------------
+__global__ void k_normalize_ct(const uint16_t* __restrict__ x, uint16_t* __restrict__ out, size_t n,
+                               size_t C, size_t THW, const uint16_t* __restrict__ stdm,
+                               const uint16_t* __restrict__ meanm) {
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const size_t c = (i / THW) % C;
+        const float t1 = d_f2bf(d_bf2f(x[i]) - d_bf2f(meanm[c]));
+        out[i] = d_f2bf(__fdiv_rn(d_bf2f(t1), d_bf2f(stdm[c])));
+    }
+}
+
+void normalize_ct_gpu(const uint16_t* x, uint16_t* out, size_t n, size_t C, size_t THW,
+                      const uint16_t* std_means, const uint16_t* mean_means) {
+    const int blocks = (int)((n + 255) / 256);
+    k_normalize_ct<<<blocks < 65535 ? blocks : 65535, 256>>>(x, out, n, C, THW, std_means, mean_means);
+}
+
+__global__ void k_unnormalize_ct(const uint16_t* __restrict__ x, uint16_t* __restrict__ out, size_t n,
+                                 size_t C, size_t THW, const uint16_t* __restrict__ stdm,
+                                 const uint16_t* __restrict__ meanm) {
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const size_t c = (i / THW) % C;
+        const float t1 = d_bf2f(d_f2bf(d_bf2f(x[i]) * d_bf2f(stdm[c])));
+        out[i] = d_f2bf(t1 + d_bf2f(meanm[c]));
+    }
+}
+
+void unnormalize_ct_gpu(const uint16_t* x, uint16_t* out, size_t n, size_t C, size_t THW,
+                        const uint16_t* std_means, const uint16_t* mean_means) {
+    const int blocks = (int)((n + 255) / 256);
+    k_unnormalize_ct<<<blocks < 65535 ? blocks : 65535, 256>>>(x, out, n, C, THW, std_means, mean_means);
+}
+
 __global__ void k_pixel_norm(const uint16_t* __restrict__ x, uint16_t* __restrict__ out,
                              size_t N, size_t C, float eps) {
     const size_t warp = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;

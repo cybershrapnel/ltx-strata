@@ -149,6 +149,14 @@ void im2col_conv3d_k3_zt_pl_gpu(const uint16_t* x, uint16_t* col, size_t T, size
 void unnormalize_pl_gpu(const uint16_t* x, uint16_t* out, size_t n, size_t C,
                         const uint16_t* std_means, const uint16_t* mean_means);
 
+// 8c-2: same per-channel stats on the CT layout [C,T,H,W] flat (channel first,
+// c = (i/THW)%C) — the upscaler node wrapper's un_normalize/normalize operate
+// on the CT latent. Division uses __fdiv_rn (IEEE) despite fast math.
+void normalize_ct_gpu(const uint16_t* x, uint16_t* out, size_t n, size_t C, size_t THW,
+                      const uint16_t* std_means, const uint16_t* mean_means);
+void unnormalize_ct_gpu(const uint16_t* x, uint16_t* out, size_t n, size_t C, size_t THW,
+                        const uint16_t* std_means, const uint16_t* mean_means);
+
 // unpatchify (production LTX rearrange, p=1 q=4 r=4): x [T,H,W,48] -> out [T,4H,4W,3];
 // out(to,ho,wo,c) = x(to, ho/4, wo/4, 16c + 4*(wo%4) + (ho%4)). NOTE: transposed vs the
 // generic d2s shuffle (h gets the o%4 factor, w gets the (o/4)%4 factor).

@@ -3232,6 +3232,145 @@ int rng_refine_test_cmd(const std::string& ref_noise_path) {
     return ok ? 0 : 1;
 }
 
+// handoff_test_cmd — 8c-2: prove the engine can build the refine sampler's
+// input from the dumped upscaler output. Chain (all production-verified pieces):
+//   normalize_ct(up_out)                      [new kernel, bf16 stats]
+//   latent_image = [normalized video | base audio]   (ConcatAVLatent is a
+//                                                     nested wrapper: video
+//                                                     759:1329 + base audio
+//                                                     759:1068[1])
+//   x_in = s0*noise + (1-s0)*latent_image     [CONST noise_scaling, samplers.py:1004]
+// and compare vs dump6d traj_c1_x_in (the production refine sampler input).
+// Expected: near bit-exact (noise is bit-exact per --rng-refine-test; the bf16
+// two-rounding normalize reproduces production's (x-mean)/std elementwise).
+//
+// argv[2] = dump6d dir, argv[3] = dump8a dir, argv[4] = video VAE safetensors.
+int handoff_test_cmd(const std::string& d6, const std::string& d8, const std::string& vae_st) {
+    const size_t T = 16, H = 16, W = 24, C = 128, THW = T * H * W;  // refine geometry
+    const size_t NV = C * THW;             // 786432 upscaled video
+    const size_t NA = 16128;               // audio stream (base pass-through)
+    const size_t NPACK = NV + NA;          // 802560
+    const float s0 = 0.8025f;              // refine sigmas[0]
+
+    // (a) dumped upscaler model output (bf16 CT [1,128,16,16,24], pre-normalize)
+    std::vector<uint16_t> up_out(NV);
+    {
+        FILE* f = std::fopen((d8 + "/up_out.u16").c_str(), "rb");
+        if (!f) { std::printf("handoff-test: cannot open %s/up_out.u16\n", d8.c_str()); return 1; }
+        size_t rd = std::fread(up_out.data(), 2, NV, f);
+        std::fclose(f);
+        if (rd != NV) { std::printf("handoff-test: up_out read %zu != %zu\n", rd, NV); return 1; }
+    }
+    // (b) per-channel stats from the video VAE (bf16 [128] each)
+    SafetensorsFile st;
+    if (st.open(vae_st) != ErrorCode::OK) { std::printf("handoff-test: cannot open VAE %s\n", vae_st.c_str()); return 1; }
+    std::vector<uint16_t> stdm(C), meanm(C);
+    auto read_stat = [&](const char* name, std::vector<uint16_t>& dst) -> bool {
+        const STTensorInfo* ti = st.find_tensor(name);
+        if (!ti || ti->dtype != STDType::BF16 || ti->shape.size() != 1 || ti->shape[0] != (int64_t)C) {
+            std::printf("handoff-test: bad stat tensor %s\n", name);
+            return false;
+        }
+        std::memcpy(dst.data(), st.tensor_data(*ti), C * 2);
+        return true;
+    };
+    if (!read_stat("per_channel_statistics.std-of-means", stdm) ||
+        !read_stat("per_channel_statistics.mean-of-means", meanm)) return 1;
+    // (c) normalize on device
+    uint16_t *d_up = nullptr, *d_norm = nullptr, *d_std = nullptr, *d_mean = nullptr;
+    if (cudaMalloc((void**)&d_up, NV * 2) != cudaSuccess ||
+        cudaMalloc((void**)&d_norm, NV * 2) != cudaSuccess ||
+        cudaMalloc((void**)&d_std, C * 2) != cudaSuccess ||
+        cudaMalloc((void**)&d_mean, C * 2) != cudaSuccess) {
+        std::printf("handoff-test: cudaMalloc FAIL\n"); return 1;
+    }
+    cudaMemcpy(d_up, up_out.data(), NV * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_std, stdm.data(), C * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_mean, meanm.data(), C * 2, cudaMemcpyHostToDevice);
+    normalize_ct_gpu(d_up, d_norm, NV, C, THW, d_std, d_mean);
+    if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("handoff-test: normalize kernel FAIL\n"); return 1; }
+    std::vector<uint16_t> norm(NV);
+    cudaMemcpy(norm.data(), d_norm, NV * 2, cudaMemcpyDeviceToHost);
+    // (d) base trajectory tail (video 196608 + audio 16128, f32)
+    std::vector<float> c0x7(212736);
+    {
+        FILE* f = std::fopen((d6 + "/traj_c0_x7.f32").c_str(), "rb");
+        if (!f) { std::printf("handoff-test: cannot open %s/traj_c0_x7.f32\n", d6.c_str()); return 1; }
+        size_t rd = std::fread(c0x7.data(), 4, 212736, f);
+        std::fclose(f);
+        if (rd != 212736) { std::printf("handoff-test: c0x7 read %zu != 212736\n", rd); return 1; }
+    }
+    // (d2) wrapper check: un_normalize(bf16(base video)) must reproduce the
+    // dumped upscaler input (dump8a up_in) bit-exactly. Production casts the
+    // sampler latent to bf16 BEFORE un_normalize (nodes_lt_upsampler.py).
+    bool ups_ok = false;
+    {
+        const size_t NB = 196608;                 // 128*16*8*12 base video elems
+        const size_t THW_B = 16 * 8 * 12;         // base geometry
+        std::vector<uint16_t> base_bf16(NB), up_in(NB), up_pred(NB);
+        for (size_t i = 0; i < NB; i++) base_bf16[i] = ltx::f32_to_bf16_rne(c0x7[i]);
+        uint16_t *d_b = nullptr, *d_p = nullptr;
+        if (cudaMalloc((void**)&d_b, NB * 2) != cudaSuccess ||
+            cudaMalloc((void**)&d_p, NB * 2) != cudaSuccess) {
+            std::printf("handoff-test: cudaMalloc FAIL (unnormalize)\n"); return 1;
+        }
+        cudaMemcpy(d_b, base_bf16.data(), NB * 2, cudaMemcpyHostToDevice);
+        unnormalize_ct_gpu(d_b, d_p, NB, C, THW_B, d_std, d_mean);
+        if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("handoff-test: unnormalize kernel FAIL\n"); return 1; }
+        cudaMemcpy(up_pred.data(), d_p, NB * 2, cudaMemcpyDeviceToHost);
+        cudaFree(d_b); cudaFree(d_p);
+        FILE* f = std::fopen((d8 + "/up_in.u16").c_str(), "rb");
+        if (!f) { std::printf("handoff-test: cannot open %s/up_in.u16\n", d8.c_str()); return 1; }
+        size_t rd = std::fread(up_in.data(), 2, NB, f);
+        std::fclose(f);
+        if (rd != NB) { std::printf("handoff-test: up_in read %zu != %zu\n", rd, NB); return 1; }
+        size_t mism = 0;
+        for (size_t i = 0; i < NB; i++) if (up_pred[i] != up_in[i]) mism++;
+        ups_ok = (mism == 0);
+        std::printf("  unnormalize_ct(bf16 base video) vs up_in: mismatches=%zu/%zu -> %s\n",
+                    mism, NB, ups_ok ? "bit-exact" : "MISMATCH");
+    }
+    // (e) latent_image f32 = [normalize(up_out) | base audio]
+    std::vector<float> lat(NPACK), noise(NPACK), x_in(NPACK), ref(NPACK);
+    for (size_t i = 0; i < NV; i++) lat[i] = ltx::bf16_to_f32_bits(norm[i]);
+    std::memcpy(lat.data() + NV, c0x7.data() + 196608, NA * 4);  // base audio tail
+    // (e2) refine initial noise (bit-exact vs torch prepare_noise — --rng-refine-test)
+    ltx::initial_noise_packed_f32_sz(noise.data(), NV, NA, 42);
+    // (f) CONST noise_scaling: x = s0*(1.0*noise) + (1-s0)*latent, all f32 IEEE
+    const float om = 1.0f - s0;
+    for (size_t i = 0; i < NPACK; i++) x_in[i] = s0 * noise[i] + om * lat[i];
+    // (g) compare vs production traj_c1_x_in
+    {
+        FILE* f = std::fopen((d6 + "/traj_c1_x_in.f32").c_str(), "rb");
+        if (!f) { std::printf("handoff-test: cannot open %s/traj_c1_x_in.f32\n", d6.c_str()); return 1; }
+        size_t rd = std::fread(ref.data(), 4, NPACK, f);
+        std::fclose(f);
+        if (rd != NPACK) { std::printf("handoff-test: c1in read %zu != %zu\n", rd, NPACK); return 1; }
+    }
+    auto cmp = [](const std::vector<float>& a, const std::vector<float>& b, size_t from, size_t to,
+                  const char* tag) -> double {
+        double se = 0, sb = 0, maxabs = 0; size_t be = 0; const size_t n = to - from;
+        for (size_t i = from; i < to; i++) {
+            const double d = (double)a[i] - (double)b[i];
+            se += d * d; sb += (double)b[i] * (double)b[i];
+            const double ad = std::fabs(d); if (ad > maxabs) maxabs = ad;
+            if (a[i] == b[i]) be++;
+        }
+        const double rel = std::sqrt(se / (sb + 1e-300));
+        std::printf("  %-11s relL2=%.4e maxabs=%.4e bitexact=%.2f%%\n",
+                    tag, rel, maxabs, 100.0 * (double)be / (double)n);
+        return rel;
+    };
+    const double rel_all = cmp(x_in, ref, 0, NPACK, "x_in all");
+    cmp(x_in, ref, 0, NV, "x_in video");
+    cmp(x_in, ref, NV, NPACK, "x_in audio");
+    const bool ok = (rel_all <= 1e-5) && ups_ok;
+    std::printf("HANDOFF (8c-2): %s (relL2=%.4e, thr 1e-5; unnormalize %s)\n",
+                ok ? "PASS" : "FAIL", rel_all, ups_ok ? "bit-exact" : "FAIL");
+    cudaFree(d_up); cudaFree(d_norm); cudaFree(d_std); cudaFree(d_mean);
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) return usage();
     std::string mode = argv[1];
@@ -3281,6 +3420,8 @@ int main(int argc, char** argv) {
         return refine_test_cmd(argv[2], argv[3], argv[4]);
     if (mode == "--rng-refine-test" && argc > 2)
         return rng_refine_test_cmd(argv[2]);
+    if (mode == "--handoff-test" && argc > 4)
+        return handoff_test_cmd(argv[2], argv[3], argv[4]);
     if (mode == "--kops-test" && argc > 2)
         return kops_test_cmd(argv[2]);
     if (mode == "--nvfp4-dequant" && argc > 4)
