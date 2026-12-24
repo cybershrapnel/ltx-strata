@@ -291,6 +291,14 @@ for i in range(len(sigmas)-1):
 -> `proj_out` Linear(4096->128) -> unpatchify. Audio mirrors (`audio_norm_out`/`audio_proj_out`, 2048->128).
 The DiT output is the VELOCITY; the sampler converts to x0 via CONST.
 
+**Output adaLN detail (shapes nailed 2026-12-24):** `embedded_timestep` = the RAW adaln_single emb
+(PixArtAlphaCombinedTimestepSizeEmbeddings, model.py:246 SECOND return), shape (B,dim) -> view(B,1,dim).
+Output adaLN weight `scale_shift_table` (2,dim)[video] / `audio_scale_shift_table` (2,2048)[audio]
+(created in `_init_output_components`, av_model.py:629): `sst[None,None] + emb[:,:,None]` = (B,1,2,dim) ->
+`shift = sst[0]+emb`, `scale = sst[1]+emb`, both PER-BATCH (broadcast over all Tv/Ta tokens). av_model.py:1035
+splits x=(vx,ax) + emb=(v_emb,a_emb): video via `super()._process_output`, audio via `audio_norm_out` ->
+`ax*(1+a_scale)+a_shift` -> `audio_proj_out` -> `a_patchifier.unpatchify(channels, freq)`.
+
 **Sub-steps:** 7c-1 latent<->token wrapper (patchify + output adaLN/proj_out + unpatchify);
 7c-2 euler_ancestral sampler + flow + seeded noise; 7c-3 production dump (initial+final latent) + gate.
 
