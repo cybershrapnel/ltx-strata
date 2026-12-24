@@ -2000,7 +2000,7 @@ int ditmodel_test_cmd(const std::string& dir, const std::string& gguf) {
     cudaMemcpy(ovx.data(), sc.act.vx, Tv * 4096 * 2, cudaMemcpyDeviceToHost);
     cudaMemcpy(oax.data(), sc.act.ax, Ta * 2048 * 2, cudaMemcpyDeviceToHost);
     auto f32of = [](uint16_t b) -> float { uint32_t u = (uint32_t)b << 16; float v; std::memcpy(&v, &u, 4); return v; };
-    auto stats = [&](const std::vector<uint16_t>& h, const char* tag) -> bool {
+    auto stats = [&](const std::vector<uint16_t>& h, const char* tag) -> size_t {
         double n2 = 0; size_t nf = 0; float mx = 0;
         for (uint16_t b : h) {
             float v = f32of(b);
@@ -2009,13 +2009,46 @@ int ditmodel_test_cmd(const std::string& dir, const std::string& gguf) {
             if (std::fabs(v) > mx) mx = std::fabs(v);
         }
         std::printf("%s: norm=%.4g maxabs=%.4g nonfinite=%zu\n", tag, std::sqrt(n2), mx, nf);
-        return nf == 0;
+        return nf;
     };
-    bool ok = stats(ovx, "out vx") && stats(oax, "out ax");
-    std::printf("DIT MODEL TEST (48-block loop): %s\n", ok ? "PASS" : "FAIL");
+    size_t nfv = stats(ovx, "out vx"), nfa = stats(oax, "out ax");
+    // 7b: load the production post-48-block refs (out_vx47/out_ax47) if present
+    std::vector<uint16_t> ref_vx, ref_ax;
+    bool have_ref = true;
+    { FILE* f = std::fopen((dir + "/out_vx47.u16").c_str(), "rb");
+      if (!f) have_ref = false;
+      else { ref_vx.resize(Tv * 4096); size_t rd = std::fread(ref_vx.data(), 2, Tv * 4096, f); std::fclose(f); if (rd != Tv * 4096) have_ref = false; } }
+    { FILE* f = std::fopen((dir + "/out_ax47.u16").c_str(), "rb");
+      if (!f) have_ref = false;
+      else { ref_ax.resize(Ta * 2048); size_t rd = std::fread(ref_ax.data(), 2, Ta * 2048, f); std::fclose(f); if (rd != Ta * 2048) have_ref = false; } }
+    if (!have_ref) {
+        std::printf("out_vx47/out_ax47 absent -- finite-only (7a) check\n");
+        bool ok = (nfv == 0) && (nfa == 0);
+        std::printf("DIT MODEL TEST (48-block loop): %s\n", ok ? "PASS" : "FAIL");
+        dit_model_scratch_free(sc);
+        lt_destroy_workspace();
+        return ok ? 0 : 1;
+    }
+    auto cmp = [&](const std::vector<uint16_t>& eng, const std::vector<uint16_t>& ref, const char* tag) -> double {
+        double num = 0, den = 0, mx = 0; size_t be = 0;
+        for (size_t i = 0; i < eng.size(); ++i) {
+            double e = f32of(eng[i]), r = f32of(ref[i]);
+            double d = e - r;
+            num += d * d; den += r * r;
+            if (std::fabs(d) > mx) mx = std::fabs(d);
+            if (eng[i] == ref[i]) ++be;
+        }
+        double rel = (den > 0) ? std::sqrt(num / den) : 0.0;
+        std::printf("%s: relL2=%.4e maxabs=%.4g bitexact=%.2f%%\n", tag, rel, mx, 100.0 * (double)be / (double)eng.size());
+        return rel;
+    };
+    double rel_v = cmp(ovx, ref_vx, "vx vs prod47");
+    double rel_a = cmp(oax, ref_ax, "ax vs prod47");
+    bool pass = (nfv == 0) && (nfa == 0) && (rel_v <= 5e-2) && (rel_a <= 5e-2);
+    std::printf("DIT FULL-FORWARD (7b): %s  [rel_v=%.4e rel_a=%.4e, thr relL2<=5e-2]\n", pass ? "PASS" : "FAIL", rel_v, rel_a);
     dit_model_scratch_free(sc);
     lt_destroy_workspace();
-    return ok ? 0 : 1;
+    return pass ? 0 : 1;
 }
 
 int main(int argc, char** argv) {
