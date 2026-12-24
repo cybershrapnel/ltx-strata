@@ -1021,7 +1021,7 @@ void unnormalize_pl_gpu(const uint16_t* x, uint16_t* out, size_t n, size_t C,
 }
 
 __global__ void k_pixel_norm(const uint16_t* __restrict__ x, uint16_t* __restrict__ out,
-                             size_t N, size_t C) {
+                             size_t N, size_t C, float eps) {
     const size_t warp = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const int lane = threadIdx.x & 31;
     if (warp >= N) return;
@@ -1036,17 +1036,88 @@ __global__ void k_pixel_norm(const uint16_t* __restrict__ x, uint16_t* __restric
     acc = __shfl_sync(0xffffffffu, acc, 0);
     // production chain: mean(bf16) -> +eps(bf16) -> sqrt(bf16) -> divide(bf16)
     const float mean = d_bf2f(d_f2bf(acc / (float)C));
-    const float s = d_bf2f(d_f2bf(sqrtf(d_bf2f(d_f2bf(mean + 1e-8f)))));
+    const float s = d_bf2f(d_f2bf(sqrtf(d_bf2f(d_f2bf(mean + eps)))));
     for (size_t i = lane; i < C; i += 32) {
         const float v = d_bf2f(xp[i]);
         op[i] = d_f2bf(v / s);
     }
 }
 
-void pixel_norm_pl_gpu(const uint16_t* x, uint16_t* out, size_t N, size_t C) {
+void pixel_norm_pl_gpu(const uint16_t* x, uint16_t* out, size_t N, size_t C, float eps) {
     const size_t warps = N;
     const int blocks = (int)((warps * 32 + 255) / 256);
-    k_pixel_norm<<<blocks, 256>>>(x, out, N, C);
+    k_pixel_norm<<<blocks, 256>>>(x, out, N, C, eps);
+}
+
+// ---- audio VAE: 2D causal conv im2col (time-front zero-pad 2, freq zero-pad 1),
+//      position-last [T,F,C] -> col [T*F, C*9]; col[(t*F+f), c*9+dt*3+df] = x[t+dt-2, f+df-1, c]
+__global__ void k_im2col2d_causal(const uint16_t* __restrict__ x, uint16_t* __restrict__ col,
+                                  size_t T, size_t F, size_t C) {
+    const size_t total = T * F * C * 9;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (size_t)gridDim.x * blockDim.x) {
+        const size_t m = i / (C * 9);
+        const size_t rem = i % (C * 9);
+        const size_t c = rem / 9;
+        const size_t k9 = rem % 9;                 // dt*3 + df
+        const size_t dt = k9 / 3, df = k9 % 3;
+        const size_t t = m / F, f = m % F;
+        const int64_t ti = (int64_t)t + (int64_t)dt - 2;   // time front-pad 2
+        const int64_t fi = (int64_t)f + (int64_t)df - 1;   // freq pad 1
+        float v = 0.f;
+        if (ti >= 0 && ti < (int64_t)T && fi >= 0 && fi < (int64_t)F)
+            v = d_bf2f(x[((size_t)ti * F + fi) * C + c]);
+        col[i] = d_f2bf(v);
+    }
+}
+void im2col2d_causal_pl_gpu(const uint16_t* x, uint16_t* col, size_t T, size_t F, size_t C) {
+    const size_t total = T * F * C * 9;
+    const int blocks = (int)((total + 255) / 256);
+    k_im2col2d_causal<<<blocks < 65535 ? blocks : 65535, 256>>>(x, col, T, F, C);
+}
+
+// nearest x2 upsample, position-last [T,F,C] -> [2T,2F,C]  (out[2t+a,2f+b] = x[t,f])
+__global__ void k_nearest_up2d(const uint16_t* __restrict__ x, uint16_t* __restrict__ out,
+                               size_t T, size_t F, size_t C) {
+    const size_t total = 2 * T * 2 * F * C;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (size_t)gridDim.x * blockDim.x) {
+        const size_t c = i % C;
+        const size_t tmp = i / C;
+        const size_t fo = tmp % (2 * F);
+        const size_t to = tmp / (2 * F);
+        out[i] = x[((to >> 1) * F + (fo >> 1)) * C + c];
+    }
+}
+void nearest_upsample2d_pl_gpu(const uint16_t* x, uint16_t* out, size_t T, size_t F, size_t C) {
+    const size_t total = 2 * T * 2 * F * C;
+    const int blocks = (int)((total + 255) / 256);
+    k_nearest_up2d<<<blocks < 65535 ? blocks : 65535, 256>>>(x, out, T, F, C);
+}
+
+// Audio VAE denormalize + transpose: lat CT [C=8,T,F] -> PL [T,F,8] with per-patch-channel
+// stats (patch_idx = c*F + f). out[(t*F+f)*8+c] = bf16(bf16(f2b(lat[(c*T+t)*F+f])*f2b(std)) + f2b(mean)).
+__global__ void k_denorm_patch_pl(const uint16_t* __restrict__ lat, uint16_t* __restrict__ out,
+                                  size_t T, size_t F, const uint16_t* __restrict__ stdm,
+                                  const uint16_t* __restrict__ meanm) {
+    const size_t total = 8 * T * F;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (size_t)gridDim.x * blockDim.x) {
+        const size_t c = i % 8;
+        const size_t tf = i / 8;
+        const size_t f = tf % F;
+        const size_t t = tf / F;
+        const size_t pidx = c * F + f;
+        const uint16_t v = lat[(c * T + t) * F + f];
+        const float t1 = d_bf2f(d_f2bf(d_bf2f(v) * d_bf2f(stdm[pidx])));
+        out[i] = d_f2bf(t1 + d_bf2f(meanm[pidx]));
+    }
+}
+void denorm_patch_pl_gpu(const uint16_t* lat, uint16_t* out, size_t T, size_t F,
+                         const uint16_t* stdm, const uint16_t* meanm) {
+    const size_t total = 8 * T * F;
+    const int blocks = (int)((total + 255) / 256);
+    k_denorm_patch_pl<<<blocks < 65535 ? blocks : 65535, 256>>>(lat, out, T, F, stdm, meanm);
 }
 
 __global__ void k_d2s_shuffle(const uint16_t* __restrict__ x, uint16_t* __restrict__ out,

@@ -147,9 +147,16 @@ void unnormalize_pl_gpu(const uint16_t* x, uint16_t* out, size_t n, size_t C,
 // generic d2s shuffle (h gets the o%4 factor, w gets the (o/4)%4 factor).
 void unpatchify4_pl_gpu(const uint16_t* x, uint16_t* out, size_t T, size_t H, size_t W);
 
-// PixelNorm (production chain): out[n,:] = x[n,:] / bf16(sqrt(bf16(mean_c(bf16(x_c^2)) + 1e-8)))
-// per position n over contiguous C (warp-per-position; only accumulation order may differ ~1ulp).
-void pixel_norm_pl_gpu(const uint16_t* x, uint16_t* out, size_t N, size_t C);
+// PixelNorm (production chain): out[n,:] = x[n,:] / bf16(sqrt(bf16(mean_c(bf16(x_c^2)) + eps)))
+// per position n over contiguous C (warp-per-position). Video VAE eps=1e-8, audio VAE eps=1e-6.
+void pixel_norm_pl_gpu(const uint16_t* x, uint16_t* out, size_t N, size_t C, float eps);
+// Audio VAE: 2D causal conv im2col (time-front zero-pad 2, freq zero-pad 1), position-last.
+void im2col2d_causal_pl_gpu(const uint16_t* x, uint16_t* col, size_t T, size_t F, size_t C);
+// Nearest x2 upsample, position-last [T,F,C] -> [2T,2F,C].
+void nearest_upsample2d_pl_gpu(const uint16_t* x, uint16_t* out, size_t T, size_t F, size_t C);
+// Audio VAE denormalize + transpose: lat CT [8,T,F] -> PL [T,F,8], per-patch stats (c*F+f).
+void denorm_patch_pl_gpu(const uint16_t* lat, uint16_t* out, size_t T, size_t F,
+                         const uint16_t* stdm, const uint16_t* meanm);
 
 // Space-to-depth inverse (DepthToSpaceUpsample shuffle): x [T,H,W,Ctot] with
 // Ctot = C*p1*p2*p3; channel o = ((c*p1+dt)*p2+dh)*p3+dw -> out pos (t*p1+dt, h*p2+dh,

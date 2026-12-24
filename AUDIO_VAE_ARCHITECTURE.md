@@ -76,3 +76,16 @@ latent [1,8,126,16] (121f@24fps: 126 = round(121/24 × 25 latents/s), freq 16 = 
 `--audiovae-test` latent→mel; `--audiovoc-test` mel→wav16; `--audiobwe-test` wav16→wav48;
 full `--audio-test` latent→wav48. Tolerance relL2 ≤ 5e-2, nonfinite 0 (bf16 chain).
 Production intermediates already dumped: build/audioref/{mel,wav16,wav48,waveform}.u16.
+
+## STATUS — audio VAE decoder (2D causal UNet): IMPLEMENTED, GATE PASSED 2026-12-24
+`--audiovae-test` latent [1,8,126,16] → mel [1,2,501,64]:
+  **relL2=2.9609e-03  maxabs=0.0625  bitexact=68.76%  nonfinite=0 → PASS** (gate 5e-2).
+No regression: video VAE 6.7371e-03 PASS, act5d vx 2.4953e-03 / ax 2.8991e-03 PASS.
+Files: include/audio_vae.hpp, src/audio_vae.cpp, kernels (im2col2d_causal_pl,
+nearest_upsample2d_pl, denorm_patch_pl, pixel_norm eps param — video 1e-8 / audio 1e-6).
+Lessons: (1) mel freq = 4F (two x2-up), time = 4T-3 (two x2-up + drop-first each).
+(2) denormalize MUST be a device kernel (latent arrives as a device pointer; a host
+dereference segfaults). (3) nin_shortcut k1 reuses the freed pn/silu scratch (B) — the
+shortcut output buffer must not alias Cbuf. (4) Weight keys: "<base>.conv.weight" for
+conv_in/res/nin, "<base>.conv.conv.weight" for upsample (Upsample.conv is a CausalConv2d).
+REMAINING Step 6 audio: base BigVGAN vocoder (mel→wav16) + BWE (wav16→wav48). NOT yet built.

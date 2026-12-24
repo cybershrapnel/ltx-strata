@@ -167,10 +167,10 @@ static ErrorCode res_block(const VaeRef& c1w, const VaeRef& c1b, const VaeRef& c
                            uint16_t* A, uint16_t* B, uint16_t* Cbuf,
                            size_t T, size_t H, size_t W, size_t Cc, VaeScratch& sc) {
     const size_t N = T * H * W;
-    pixel_norm_pl_gpu(A, B, N, Cc);            // B = pn(x)          [A = x intact]
+    pixel_norm_pl_gpu(A, B, N, Cc, 1e-8f);     // B = pn(x)          [A = x intact]
     silu_bf16_gpu(B, B, N * Cc);               // B = silu(pn(x))
     if (conv3d_same(c1w, c1b, B, Cbuf, T, H, W, Cc, Cc, sc) != ErrorCode::OK) return ErrorCode::ERR_CUDA_OOM;
-    pixel_norm_pl_gpu(Cbuf, B, N, Cc);         // B = pn(conv1)
+    pixel_norm_pl_gpu(Cbuf, B, N, Cc, 1e-8f);  // B = pn(conv1)
     silu_bf16_gpu(B, B, N * Cc);               // B = silu(pn(conv1))
     if (conv3d_same(c2w, c2b, B, Cbuf, T, H, W, Cc, Cc, sc) != ErrorCode::OK) return ErrorCode::ERR_CUDA_OOM;
     residual_add_bf16_gpu(A, Cbuf, N * Cc);    // A = x + conv2(...)  (identity shortcut)
@@ -257,7 +257,7 @@ ErrorCode vae_video_decode(const VaeW& w, VaeScratch& sc,
 
     // 4) PixelNorm -> SiLU -> conv_out (128->48) -> unpatchify (p=(1,4,4), 48->3)
     const size_t N = T * H * W;
-    pixel_norm_pl_gpu(sc.act, sc.act, N, 128);
+    pixel_norm_pl_gpu(sc.act, sc.act, N, 128, 1e-8f);
     silu_bf16_gpu(sc.act, sc.act, N * 128);
     if (conv3d_same(w.conv_out_w, w.conv_out_b, sc.act, sc.act2, T, H, W, 128, 48, sc) != ErrorCode::OK)
         return ErrorCode::ERR_CUDA_OOM;
