@@ -263,8 +263,14 @@ PROCESS_OUTPUT (av_model.py:1035 / model.py:1423):
     (model_sampling.py:94). So refine `x_in = 0.8025*noise + 0.1975*concat(normalize(up_out), base_audio)` —
     verified in Python vs dump6d `traj_c1_x_in` (relL2 3.2e-4; audio 3.2e-8 bit-exact, video 3.3e-4 from bf16
     up_out). `initial_noise_packed_f32_sz` generalized to the refine AV shape (video 786432 + audio 16128, one
-    shared MT generator, video first); `--rng-refine-test` gate PASS bit-exact (0/802560). Remaining: wire
-    un_normalize -> upscale -> normalize -> concat -> noise_scaling -> refine into one command.
+    shared MT generator, video first); `--rng-refine-test` gate PASS bit-exact (0/802560).
+    **Handoff gate DONE** (`--handoff-test`, commit 125fdfc): new CT-layout kernels `normalize_ct_gpu` /
+    `unnormalize_ct_gpu` (bf16 two-rounding per-channel stats; `__fdiv_rn` keeps the division IEEE under
+    kernels.cu fast math) + the CONST f32 blend reproduce the FULL refine input bit-exactly:
+    un_normalize(bf16 base video) == dump8a `up_in` (0/196608 mismatches) and x_in == dump6d
+    `traj_c1_x_in` at **100.00% bit-exact** (video + audio). Remaining: wire base sampler ->
+    un_normalize -> upscale -> normalize -> concat -> noise_scaling -> refine into one command
+    (every piece individually gated).
   - 8c-3. Decode-chain wiring (video VAE + audio VAE/vocoder/BWE) to frames/wav.
 - Chunking: ref = 16 latent frames < max_pos[0]=20 -> SINGLE window; temporal sliding-window chunking is a
   later feature for longer videos (chunk_manager.cu is currently a 3-line stub).
