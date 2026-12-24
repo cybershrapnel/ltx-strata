@@ -183,9 +183,67 @@ _prepare_positional_embeddings(pixel_coords, fps) # v_pe (3D rope), a_pe (1D), a
 _process_transformer_blocks(x, context, ...)      # 48× BasicAVTransformerBlock (av_model.py:914-1035 — streaming/prefetch structure)
 _process_output(x, embedded_timestep, ...)        # proj_out (+audio_proj_out), unpatchify
 ```
-TODO(next reads): _process_input/output (687-740, 1035-1074), _prepare_timestep (740-851), _process_transformer_blocks
-(914-1035), embeddings_connector.py, symmetric_patchifier.py, _precompute_freqs_cis + generate_freq_grid (model.py 627-780),
-AdaLayerNormSingle (model.py 144-237), optimized_attention backend selection on sm_86.
+### 9.1 Full-forward contract (read + verified 2026-12-24 — Steps 7-8 blueprint)
+
+Master orchestration `LTXBaseModel._forward` (model.py:978): `_process_input` -> `_prepare_timestep` ->
+`_prepare_context` -> `_prepare_attention_mask` -> `_prepare_positional_embeddings` -> `_build_guide_self_
+attention_mask` -> `_process_transformer_blocks` -> `_process_output`. `LTXAVModel.forward` (av_model.py:1074)
+splits a `(v_timestep, a_timestep)` tuple then calls `super().forward`.
+
+PROCESS_INPUT (av_model.py:687 / model.py:1114):
+- `x = [vx, ax]`. **DiT latent vx=[B,128,16,8,12]** (NOT the VAE 16x24 — see upscaler), ax=[B,8,126,16].
+- VIDEO patchify: `SymmetricPatchifier(1)` -> `_patch_size=(1,1,1)` (patch_size=1, model.py:1112). rearrange
+  `"b c (f p1)(h p2)(w p3) -> b (f h w)(c p1 p2 p3)"` => tokens = f*h*w = 16*8*12 = **1536**, token_ch=128.
+  `patchify_proj` Linear(128->4096) [BF16, declared (in,out)=(128,4096)]. `apply_keyframes_abs_pos_embedding`
+  = NO-OP without keyframes (confirm at build). NO input standardization (scale_shift_table = OUTPUT adaLN).
+- AUDIO patchify: `AudioPatchifier(1)` rearrange `"b c t f -> b t (c f)"` => [B,126,128]; `audio_patchify_proj`
+  Linear(128->2048). start_end=True => a_latent_coords carries [start,end] second-timings.
+- **2x LATENT UPSCALER (CONFIRMED in workflow: LTXVLatentUpsampler + LatentUpscaleModelLoader nodes):**
+  the DiT samples latent 8x12 (=1536 tok); the x2 LatentUpsampler (72 tensors, spatial_scale 2.0) lifts it
+  to the VAE latent 16x24 -> VideoVAE (32x) -> 768x512. Workflow has TWO SamplerCustomAdvanced (base 8 +
+  refine 3 sigmas) + RandomNoise + CFGGuider x2 + LTXVImgToVideoInplace (I2V) + LTXVChunkFeedForward +
+  LTXVSeparateAVLatent/ConcatAVLatent. Exact sampler<->upsampler link order: trace at end-to-end (8c).
+
+PREPARE_TIMESTEP (av_model.py:740): 8 AdaLayerNormSingle embedders; timestep_scale_multiplier=1000,
+av_ca_factor=1000/1000=1. Video = CompressedTimestep (per-frame ppf); audio/prompt plain. Returns
+`[v_t,a_t,cross_av_ss[4],v_prompt,a_prompt]` + `[v_embedded,a_embedded]`. Scheduler 5c builds embedders+ada.
+
+PREPARE_CONTEXT (av_model.py:851) + preprocess_text_embeds (av_model.py:585): DualLinearProjection out
+[B,S,6144] is flagged `unprocessed_ltxav_embeds=True`; model_base.py:1263 -> preprocess_text_embeds(ctx,
+unprocessed=True) -> split[4096|2048] -> caption_projection/audio_caption_projection (caption_proj_before_
+connector=True) -> video/audio_embeddings_connector -> cat. **OPEN: connector effect on the dumped
+v_context/a_context ([1,1024,4096]/[1,1024,2048], Tp=1024, NO +128 registers). DiT-forward/sampling gates
+use the DUMPED contexts directly; the connector only matters to reproduce them from text (end-to-end 7d).**
+
+PREPARE_POSITIONAL_EMBEDDINGS (av_model.py:875): v_pe (3D split), a_pe (1D), av-cross time-only freqs
+(v_coords t *= 1/frame_rate, middle indices). Scheduler 5c builds these.
+
+PROCESS_TRANSFORMER_BLOCKS (av_model.py:914): plain 48x loop == dit_block_forward contract (BUILT, act5d).
+Per block: resolve weights_i + ada_expand(v_timestep,table_i)/audio/av_ca/prompt — **ada is PER-BLOCK**
+(each block has its own scale_shift_tables); the timestep EMBEDDINGS are shared across blocks.
+
+PROCESS_OUTPUT (av_model.py:1035 / model.py:1423):
+- VIDEO: v_embedded CompressedTimestep.expand(); scale_shift = model `scale_shift_table[4096,2]` + embedded;
+  `norm_out` (LayerNorm affine=False, no weights); x*(1+scale)+shift; `proj_out` Linear(4096->128); unpatchify
+  `"b (f h w)(c p q) -> b c f (h p)(w q)"` -> [B,128,16,8,12].
+- AUDIO: `audio_norm_out`; `audio_scale_shift_table[2048,2]` + a_embedded; `audio_proj_out` Linear(2048->128);
+  AudioPatchifier.unpatchify `"b t (c f) -> b c t f"` -> [B,8,126,16]. recombine -> [vx,ax].
+
+### 9.2 Steps 7-8 build plan (sequential, one gate at a time)
+- **7a.** `dit_model.hpp/cpp` — full forward: patchify(v+a) -> 48x dit_block_forward (per-block weights +
+  ada) -> output adaLN/proj_out/unpatchify(v+a). Synthetic wiring test (shapes / no-nan) first.
+- **7b.** PRODUCTION DUMP (gate dependency): extend patch5d to ALSO capture post-48-block vx/ax (+ model
+  output) on call 1; re-run the ref prompt on :8189; collect -> gate 7a (full-forward relL2 <= 5e-2).
+- **7c.** euler_ancestral sampling loop (base 8 + refine 3 sigmas, CFG=1.0 distilled) + seeded noise;
+  gate vs production final latent.
+- **7d.** Text->context: resolve the connector question; implement caption_projection + connectors OR
+  projection->split. Input = gemma3 hidden states (dumped for now; engine gemma3 later).
+- **8a.** LatentUpsampler (x2) stage: DiT latent 8x12 -> 16x24 (72 tensors). Gate vs production.
+- **8b.** ffmpeg mux (VideoVAE frames + BWE wav48 -> mp4).
+- **8c.** End-to-end: text -> base sample -> upscale -> refine sample -> video/audio VAE -> vocoder/BWE ->
+  mux; validate vs ref_ltx23_121f.mp4 (same seed => near-bit-exact latent; decode chain already gated).
+- Chunking: ref = 16 latent frames < max_pos[0]=20 -> SINGLE window; temporal sliding-window chunking is a
+  later feature for longer videos (chunk_manager.cu is currently a 3-line stub).
 
 ## 10. Engine mapping (ltx-strata)
 
