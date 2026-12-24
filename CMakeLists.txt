@@ -38,6 +38,7 @@ set(SOURCES
     src/audio_vae.cpp
     src/vocoder.cpp
     src/text_projection.cpp
+    src/dit_model.cpp
     src/chunk_manager.cu
     src/main.cpp
 )

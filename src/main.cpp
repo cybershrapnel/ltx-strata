@@ -13,6 +13,7 @@
 #include "audio_vae.hpp"
 #include "vocoder.hpp"
 #include "text_projection.hpp"
+#include "dit_model.hpp"
 #include <array>
 #include <random>
 #include "safetensors.hpp"
@@ -1876,6 +1877,147 @@ int textproj_test_cmd(const std::string& st_path, const std::string& dir) {
     return pass ? 0 : 1;
 }
 
+// Step 7a gate: run the FULL 48-block loop on the real 5d production dumps (block-0 inputs:
+// vx/ax + contexts + 8 timestep embeddings + 4 PE matrices) and smoke-check the post-48-block
+// state (all-finite + sane norms). Correctness vs production post-48-block is the 7b gate
+// (needs an extended dump); this verifies the orchestration wires + runs end to end.
+int ditmodel_test_cmd(const std::string& dir, const std::string& gguf) {
+    std::string mt;
+    { FILE* f = std::fopen((dir + "/meta.json").c_str(), "rb");
+      if (!f) { std::printf("meta.json missing — run the 5d dump first\n"); return 1; }
+      char buf[8192]; size_t n;
+      while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) mt.append(buf, n);
+      std::fclose(f); }
+    struct ME { std::vector<long> shape; long ppf = 1; bool present = false; };
+    auto meta = [&](const char* name) -> ME {
+        ME m;
+        std::string key = std::string("\"") + name + "\"";
+        size_t p = mt.find(key);
+        if (p == std::string::npos) return m;
+        size_t c = mt.find(":", p + key.size());
+        if (c == std::string::npos) return m;
+        size_t z = c + 1;
+        while (z < mt.size() && (mt[z] == ' ' || mt[z] == '\n' || mt[z] == '\r' || mt[z] == '\t')) ++z;
+        if (z >= mt.size() || mt[z] != '{') return m;
+        m.present = true;
+        std::string win = mt.substr(z, std::min((size_t)600, mt.size() - z));
+        size_t s = win.find("\"shape\"");
+        if (s != std::string::npos) {
+            size_t lb = win.find("[", s), rb = win.find("]", s);
+            if (lb != std::string::npos && rb != std::string::npos && lb < rb) {
+                const char* cur = win.c_str() + lb + 1;
+                const char* lim = win.c_str() + rb;
+                while (cur < lim) {
+                    char* e2 = nullptr;
+                    long v = strtol(cur, &e2, 10);
+                    if (e2 == cur) break;
+                    m.shape.push_back(v);
+                    cur = e2;
+                    while (cur < lim && (*cur == ',' || *cur == ' ' || *cur == '\n')) ++cur;
+                }
+            }
+        }
+        return m;
+    };
+    auto load = [&](const char* name, std::vector<uint16_t>& out) -> bool {
+        ME m = meta(name);
+        if (!m.present || m.shape.empty()) { std::printf("  %-26s absent\n", name); return false; }
+        size_t ne = 1;
+        for (long d : m.shape) ne *= (size_t)d;
+        FILE* f = std::fopen((dir + "/" + name + ".u16").c_str(), "rb");
+        if (!f) { std::printf("  %-26s FILE MISSING (%zu elems)\n", name, ne); return false; }
+        out.resize(ne);
+        size_t rd = std::fread(out.data(), 2, ne, f);
+        std::fclose(f);
+        if (rd != ne) { std::printf("  %-26s short read %zu/%zu\n", name, rd, ne); return false; }
+        return true;
+    };
+    std::vector<uint16_t> h_vx, h_ax, h_vctx, h_actx, h_vt, h_at, h_vpt, h_aptp,
+        h_avsv, h_avss, h_a2vg, h_v2ag, h_vpe, h_ape, h_xvp, h_xap;
+    const char* need[16] = {"vx", "ax", "v_context", "a_context",
+        "v_timestep", "a_timestep", "v_prompt_timestep", "a_prompt_timestep",
+        "av_ca_video_ss", "av_ca_audio_ss", "av_ca_a2v_gate", "av_ca_v2a_gate",
+        "v_pe", "a_pe", "av_cross_video_freq_cis", "av_cross_audio_freq_cis"};
+    std::vector<uint16_t>* ptrs[16] = {&h_vx, &h_ax, &h_vctx, &h_actx, &h_vt, &h_at, &h_vpt, &h_aptp,
+        &h_avsv, &h_avss, &h_a2vg, &h_v2ag, &h_vpe, &h_ape, &h_xvp, &h_xap};
+    for (int i = 0; i < 16; ++i)
+        if (!load(need[i], *ptrs[i])) { std::printf("load FAIL: %s\n", need[i]); return 1; }
+    std::printf("all 16 dumps loaded\n");
+
+    ME m_vx = meta("vx"), m_ax = meta("ax"), m_vctx = meta("v_context"), m_actx = meta("a_context");
+    const size_t Tv = (size_t)m_vx.shape[1], Ta = (size_t)m_ax.shape[1];
+    const size_t Tp_v = (size_t)m_vctx.shape[1], Tp_a = (size_t)m_actx.shape[1];
+    std::printf("geometry: Tv=%zu Ta=%zu Tp_v=%zu Tp_a=%zu\n", Tv, Ta, Tp_v, Tp_a);
+
+    auto dup = [&](const std::vector<uint16_t>& h) -> uint16_t* {
+        void* d = nullptr;
+        if (cudaMalloc(&d, h.size() * 2) != cudaSuccess ||
+            cudaMemcpy(d, h.data(), h.size() * 2, cudaMemcpyHostToDevice) != cudaSuccess) return nullptr;
+        return (uint16_t*)d;
+    };
+    uint16_t *d_vx = dup(h_vx), *d_ax = dup(h_ax), *d_vctx = dup(h_vctx), *d_actx = dup(h_actx),
+             *d_vt = dup(h_vt), *d_at = dup(h_at), *d_vpt = dup(h_vpt), *d_aptp = dup(h_aptp),
+             *d_avsv = dup(h_avsv), *d_avss = dup(h_avss), *d_a2vg = dup(h_a2vg), *d_v2ag = dup(h_v2ag),
+             *d_vpe = dup(h_vpe), *d_ape = dup(h_ape), *d_xvp = dup(h_xvp), *d_xap = dup(h_xap);
+    for (int i = 0; i < 16; ++i) {
+        uint16_t* arr[16] = {d_vx, d_ax, d_vctx, d_actx, d_vt, d_at, d_vpt, d_aptp,
+                             d_avsv, d_avss, d_a2vg, d_v2ag, d_vpe, d_ape, d_xvp, d_xap};
+        if (!arr[i]) { std::printf("H2D FAIL #%d\n", i); return 1; }
+    }
+
+    GGUFFile g;
+    if (g.open(gguf) != GgufStatus::OK) { std::printf("gguf open FAIL\n"); return 1; }
+    DitModelScratch sc;
+    if (dit_model_scratch_alloc(Tv, Ta, Tp_v, Tp_a, sc) != ErrorCode::OK) { std::printf("scratch alloc FAIL\n"); return 1; }
+    sc.act.vx = d_vx; sc.act.ax = d_ax; sc.act.vctx = d_vctx; sc.act.actx = d_actx;
+
+    ME m_vt = meta("v_timestep"), m_at = meta("a_timestep"), m_vpt = meta("v_prompt_timestep"),
+       m_aptp = meta("a_prompt_timestep"), m_avsv = meta("av_ca_video_ss"), m_avss = meta("av_ca_audio_ss"),
+       m_a2vg = meta("av_ca_a2v_gate"), m_v2ag = meta("av_ca_v2a_gate");
+    auto er = [](const ME& m, size_t dim) -> size_t { return (size_t)(m.shape[2] / (long)dim); };
+    DitModelCtx ctx;
+    ctx.vctx = d_vctx; ctx.actx = d_actx;
+    ctx.v_t = { d_vt, er(m_vt, 4096), Tv / (size_t)m_vt.shape[1] };
+    ctx.a_t = { d_at, er(m_at, 2048), Ta / (size_t)m_at.shape[1] };
+    ctx.v_pt = { d_vpt, er(m_vpt, 4096), Tp_v / (size_t)m_vpt.shape[1] };
+    ctx.a_pt = { d_aptp, er(m_aptp, 2048), Tp_a / (size_t)m_aptp.shape[1] };
+    ctx.av_sv = { d_avsv, er(m_avsv, 4096), Tv / (size_t)m_avsv.shape[1] };
+    ctx.av_a2v = { d_a2vg, er(m_a2vg, 4096), Tv / (size_t)m_a2vg.shape[1] };
+    ctx.av_ss = { d_avss, er(m_avss, 2048), Ta / (size_t)m_avss.shape[1] };
+    ctx.av_v2a = { d_v2ag, er(m_v2ag, 2048), Ta / (size_t)m_v2ag.shape[1] };
+    ctx.v_pe = d_vpe; ctx.a_pe = d_ape; ctx.v_cross_pe = d_xvp; ctx.a_cross_pe = d_xap;
+    std::printf("ada: vt(emb_rows=%zu ppf=%zu) at(%zu,%zu) avsv(%zu,%zu) a2vg(%zu,%zu)\n",
+                ctx.v_t.emb_rows, ctx.v_t.ppf, ctx.a_t.emb_rows, ctx.a_t.ppf,
+                ctx.av_sv.emb_rows, ctx.av_sv.ppf, ctx.av_a2v.emb_rows, ctx.av_a2v.ppf);
+
+    if (lt_init_workspace(64ull * 1024 * 1024) != KernelStatus::OK) { std::printf("lt ws FAIL\n"); return 1; }
+    std::printf("running 48-block loop ...\n");
+    ErrorCode rc = dit_blocks_forward(g, ctx, sc, Tv, Ta, Tp_v, Tp_a);
+    std::printf("dit_blocks_forward: %d (%s)\n", (int)rc, rc == ErrorCode::OK ? "OK" : "FAIL");
+    if (rc != ErrorCode::OK) return 1;
+
+    std::vector<uint16_t> ovx(Tv * 4096), oax(Ta * 2048);
+    cudaMemcpy(ovx.data(), sc.act.vx, Tv * 4096 * 2, cudaMemcpyDeviceToHost);
+    cudaMemcpy(oax.data(), sc.act.ax, Ta * 2048 * 2, cudaMemcpyDeviceToHost);
+    auto f32of = [](uint16_t b) -> float { uint32_t u = (uint32_t)b << 16; float v; std::memcpy(&v, &u, 4); return v; };
+    auto stats = [&](const std::vector<uint16_t>& h, const char* tag) -> bool {
+        double n2 = 0; size_t nf = 0; float mx = 0;
+        for (uint16_t b : h) {
+            float v = f32of(b);
+            if (!std::isfinite(v)) { ++nf; continue; }
+            n2 += (double)v * v;
+            if (std::fabs(v) > mx) mx = std::fabs(v);
+        }
+        std::printf("%s: norm=%.4g maxabs=%.4g nonfinite=%zu\n", tag, std::sqrt(n2), mx, nf);
+        return nf == 0;
+    };
+    bool ok = stats(ovx, "out vx") && stats(oax, "out ax");
+    std::printf("DIT MODEL TEST (48-block loop): %s\n", ok ? "PASS" : "FAIL");
+    dit_model_scratch_free(sc);
+    lt_destroy_workspace();
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) return usage();
     std::string mode = argv[1];
@@ -1909,6 +2051,8 @@ int main(int argc, char** argv) {
         return audiobwe_test_cmd(argv[2], argv[3]);
     if (mode == "--textproj-test" && argc > 3)
         return textproj_test_cmd(argv[2], argv[3]);
+    if (mode == "--ditmodel-test" && argc > 3)
+        return ditmodel_test_cmd(argv[2], argv[3]);
     if (mode == "--kops-test" && argc > 2)
         return kops_test_cmd(argv[2]);
     if (mode == "--nvfp4-dequant" && argc > 4)
