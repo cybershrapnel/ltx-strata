@@ -3848,6 +3848,26 @@ int decode_test_cmd(const std::string& d8, const std::string& vae_st, const std:
         cudaMemcpy(mine.data(), d_blend, NW * 4, cudaMemcpyDeviceToHost);
         g_tiled = cmp_f32("tiled vs prod tiled", mine, h_tiled);
         if (!(g_tiled <= 5e-2)) all_ok = false;
+        // 8b: dump engine frames — process_output ((x+1)/2 clamp [0,1]) -> rgb24 u8,
+        // HWC interleaved, frame-major (what ffmpeg rawvideo consumes).
+        {
+            std::filesystem::create_directories("build/dump8d_eng");
+            std::vector<uint8_t> rgb(NW);
+            const size_t THW = Tout * Hout * Wout;
+            for (size_t t = 0; t < Tout; t++)
+                for (size_t h = 0; h < Hout; h++)
+                    for (size_t w = 0; w < Wout; w++) {
+                        const size_t px = (t * Hout + h) * Wout + w;
+                        for (size_t c = 0; c < 3; c++) {
+                            float v = (mine[c * THW + px] + 1.0f) * 0.5f;
+                            v = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+                            rgb[px * 3 + c] = (uint8_t)(v * 255.0f + 0.5f);
+                        }
+                    }
+            FILE* f = std::fopen("build/dump8d_eng/frames.rgb24", "wb");
+            if (f) { std::fwrite(rgb.data(), 1, rgb.size(), f); std::fclose(f); }
+            std::printf("dumped engine frames -> build/dump8d_eng/frames.rgb24 (%zu bytes)\n", rgb.size());
+        }
     }
     cudaFree(d_lat); cudaFree(d_out); cudaFree(d_lat1); cudaFree(d_lat2);
     cudaFree(d_out1); cudaFree(d_out2); cudaFree(d_blend);

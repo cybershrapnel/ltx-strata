@@ -517,8 +517,26 @@ The central 7c risk (reproducing production's seeded RNG) is resolved on both st
   latent blend shrinks the propagated base error), gate3 refine x2 **3.13e-2** (thr 2.5e-1; per-step
   1.02e-2 / 2.27e-2 / 3.13e-2, no divergence). Entire latent pipeline validated end-to-end.
 - **Remaining for 8c**: ~~8c-3 decode chain~~ DONE (see "8c-3" above) -> 8b ffmpeg mux + end-to-end
-  validation vs ref_ltx23_121f.mp4. LoRA (distilled, strength 1) still unimplemented — gates passing
-  without it suggest it is numerically inert within tolerance, but end-to-end verification is pending.
+  validation vs ref_ltx23_121f.mp4.
+- **8b e2e attempt (2026-12-24) — ROOT CAUSE of the ref mismatch found: model-target mismatch, NOT an engine
+  bug.** The engine decode+mux path is correct: its frames match `process_output(production tiled decode)` at
+  **2.7e-2** (diag_e2e B). But `tests/ref_ltx23_121f.mp4` does NOT correspond to the dump latents — structurally
+  different content (gray NCC **0.36**, per-channel linear fits R^2 < 0.2; not a color-space/encoding artifact).
+  Traced to a workflow difference: the reference mp4 and the dumps were generated with **different model
+  configurations**. The only node differing between `tests/ref_ltx23_121f.prompt.json` (-> reference) and
+  `tests/ref_ltx23_121f.prompt.dump5d.json` (-> every dump + engine validation) is `759:1075
+  (LTX2SamplingPreviewOverride).model`, which feeds both CFGGuiders -> samplers:
+    - prompt.json : `366 GGUF -> 211 Power Lora Loader (distilled LoRA, on) -> 700 LTXVChunkFeedForward -> 759:1075`.
+    - dump5d.json : `366 GGUF -> 759:1075` — nodes **211 (LoRA) and 700 (ChunkFF) are dangling/bypassed**.
+  So the reference ran with the **distilled LoRA + ChunkFeedForward**; every dump (and the engine) ran the **raw
+  GGUF**. The LoRA is real: 2.5 GB, 1660 A/B pairs, rank up to 384, bf16, across the DiT video+audio adaln /
+  timestep embedder / linears — definitively NOT numerically inert. **This disproves the earlier "LoRA appears
+  inert" hypothesis**: the gates passed without LoRA only because the dumps never contained it.
+  **Consequence:** the engine faithfully reproduces the raw GGUF (latents 3.1e-2, video 3.3e-2, audio 2.7e-1) but
+  cannot match ref_ltx23_121f.mp4 until the LoRA is implemented (or the reference is regenerated without it).
+  **Decision: implement the distilled LoRA** (acceptance target is the reference = the LoRA model). ChunkFF
+  (chunks=4, dim_threshold=4096) to be verified as numerically transparent (likely a memory-only chunking) or
+  implemented if it changes the output.
 
 ## 10. Engine mapping (ltx-strata)
 
