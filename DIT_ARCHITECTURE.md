@@ -230,10 +230,14 @@ PROCESS_OUTPUT (av_model.py:1035 / model.py:1423):
   AudioPatchifier.unpatchify `"b t (c f) -> b c t f"` -> [B,8,126,16]. recombine -> [vx,ax].
 
 ### 9.2 Steps 7-8 build plan (sequential, one gate at a time)
-- **7a.** `dit_model.hpp/cpp` — full forward: patchify(v+a) -> 48x dit_block_forward (per-block weights +
-  ada) -> output adaLN/proj_out/unpatchify(v+a). Synthetic wiring test (shapes / no-nan) first.
-- **7b.** PRODUCTION DUMP (gate dependency): extend patch5d to ALSO capture post-48-block vx/ax (+ model
-  output) on call 1; re-run the ref prompt on :8189; collect -> gate 7a (full-forward relL2 <= 5e-2).
+- **7a. DONE** (`60de3c9`): `dit_model.hpp/cpp` — the 48x dit_block_forward loop over patchified tokens
+  (per-block weight resolution + 6 adaLN tables + per-token ada expansion from the shared timestep
+  embeddings). `--ditmodel-test` smoke gate PASS (all 48 blocks resolve+run, finite). Patchify/unpatchify
+  + output adaLN/proj_out live in the latent<->latent wrapper (7c+).
+- **7b. DONE** (`13622d0`): patch5d extended so the LAST block writes out_vx47/out_ax47; runner waits for
+  the full forward; re-ran the ref prompt on :8189. `--ditmodel-test` full-forward gate PASS vs production
+  post-48-block: vx relL2=4.04e-3, ax relL2=4.03e-3 (thr 5e-2); block-0 2.5e-3 -> full 4.0e-3 (minimal
+  accumulation). av_model.py restored pristine; server stopped.
 - **7c.** euler_ancestral sampling loop (base 8 + refine 3 sigmas, CFG=1.0 distilled) + seeded noise;
   gate vs production final latent.
 - **7d.** Text->context: resolve the connector question; implement caption_projection + connectors OR
