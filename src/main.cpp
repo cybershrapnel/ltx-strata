@@ -23,6 +23,7 @@
 #include <random>
 #include <filesystem>
 #include "safetensors.hpp"
+#include "lora.hpp"
 
 #include <cuda_runtime.h>
 
@@ -4011,6 +4012,37 @@ int decode_test_cmd(const std::string& d8, const std::string& vae_st, const std:
     return all_ok ? 0 : 1;
 }
 
+// 8d-1 gate: load the distilled LoRA and verify every layer's mapped engine name
+// resolves to a real GGUF tensor (key-mapping correctness). Also sanity-checks the
+// scale range (this LoRA has alpha==rank or absent => alpha_eff==1 => scale==strength).
+static int lora_test_cmd(const std::string& lora_path, const std::string& gguf_path) {
+    LoraModel lora;
+    ErrorCode ec = lora.open(lora_path, 1.0f);
+    if (ec != ErrorCode::OK) { std::printf("lora open FAIL\n"); return 1; }
+    if (lora.empty()) { std::printf("lora loaded 0 layers FAIL\n"); return 1; }
+
+    GGUFFile g;
+    if (g.open(gguf_path) != GgufStatus::OK) { std::printf("gguf open FAIL\n"); return 1; }
+
+    size_t matched = 0, missing = 0;
+    std::vector<std::string> miss_samples;
+    float min_scale = 1e30f, max_scale = -1e30f;
+    lora.for_each([&](const std::string& name, const LoraLayer& L) {
+        if (g.find_tensor(name)) ++matched;
+        else { ++missing; if (miss_samples.size() < 10) miss_samples.push_back(name); }
+        min_scale = std::min(min_scale, L.scale);
+        max_scale = std::max(max_scale, L.scale);
+    });
+    std::printf("lora layers=%zu  matched_in_gguf=%zu  missing=%zu\n",
+                lora.count(), matched, missing);
+    for (auto& s : miss_samples) std::printf("  MISSING: %s\n", s.c_str());
+    std::printf("scale range=[%.4f, %.4f] (expect ~1.0)\n", min_scale, max_scale);
+
+    bool ok = (missing == 0);
+    std::printf("LORA_TEST (8d-1): %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) return usage();
     std::string mode = argv[1];
@@ -4066,6 +4098,8 @@ int main(int argc, char** argv) {
         return pipe_test_cmd(argv[2], argv[3], argv[4], argv[5], argv[6]);
     if (mode == "--decode-test" && argc > 4)
         return decode_test_cmd(argv[2], argv[3], argv[4]);
+    if (mode == "--lora-test" && argc > 3)
+        return lora_test_cmd(argv[2], argv[3]);
     if (mode == "--kops-test" && argc > 2)
         return kops_test_cmd(argv[2]);
     if (mode == "--nvfp4-dequant" && argc > 4)
