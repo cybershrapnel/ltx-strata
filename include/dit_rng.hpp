@@ -30,6 +30,10 @@ struct MtState {
 void mt_seed(MtState& s, uint32_t seed);   // init_genrand seeding
 uint32_t mt_next(MtState& s);              // twist on exhaustion, temper output
 
+// bf16 helpers (RNE; shared with the sampler replay).
+uint16_t f32_to_bf16_rne(float v);
+float bf16_to_f32_bits(uint16_t b);
+
 // ------------------------------------------------------- torch CPU randn ---
 // In-place Box-Muller on 16 floats (torch NormalFill16, AVX2 cephes path):
 //   u1 = 1 - data[j], u2 = data[j+8]
@@ -47,9 +51,12 @@ void torch_cpu_randn_f32(MtState& s, float* out, size_t n);
 // Single shared MT generator, video first.
 void initial_noise_bf16(uint16_t* out_v, uint16_t* out_a, uint32_t seed);
 
-// Same, but also produces the packed f32 x_init layout used by the sampler:
-//   x[i]        = f32(bf16(v_randn[i]))   for i < 196608
-//   x[196608+j] = f32(bf16(a_randn[j]))
+// Same, but produces the packed f32 x_init layout used by the sampler:
+//   x[i]        = v_randn[i]   for i < 196608   (RAW f32 — the empty AV latent
+//   x[196608+j] = a_randn[j]            is f32, so prepare_noise's .to(dtype)
+//                                       is a no-op; no bf16 rounding at the
+//                                       sampler level — verified bit-exact vs
+//                                       the production traj_c0_x_in dump)
 void initial_noise_packed_f32(float* x_init, uint32_t seed);
 
 } // namespace ltx

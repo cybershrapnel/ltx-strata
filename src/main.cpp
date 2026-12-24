@@ -2483,6 +2483,262 @@ int sampler_test_cmd(const std::string& dir) {
     return all_ok ? 0 : 1;
 }
 
+// ============================================================================
+// --traj-test: 7c-3 full base-stage sampler replay vs the production trajectory.
+//   Inputs:  d5 = build/dump5d (context/PE dumps + meta.json geometry)
+//            d6 = build/dump6d (patch6d trajectory: traj_c0_x_in/sigmas/x0..x7 f32)
+//            gguf = the Q4_K_M diffusion model
+//   Replay:  x_init = engine CPU RNG (bit-exact gate T0 vs traj_c0_x_in);
+//            per step i: 8 embedders @ sigma_i*1000 -> ada tables; patchify
+//            bf16(x); 48-block forward; output adaLN/proj -> v; x0 = x - v*sig;
+//            noise draw i (cuRAND); RF step. Compare x after each step vs
+//            traj_c0_x{i}.f32 (relL2; final gate <= 5e-2).
+// ============================================================================
+int traj_test_cmd(const std::string& d5, const std::string& d6, const std::string& gguf) {
+    using namespace ltx_strata;
+    // ---- meta.json geometry (dump5d) ----
+    std::string mt;
+    { FILE* f = std::fopen((d5 + "/meta.json").c_str(), "rb");
+      if (!f) { std::printf("dump5d meta.json missing\n"); return 1; }
+      char buf[8192]; size_t n;
+      while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) mt.append(buf, n);
+      std::fclose(f); }
+    auto shape_of = [&](const std::string& s, const char* name, std::vector<long>& out) -> bool {
+        std::string key = std::string("\"") + name + "\"";
+        size_t p = s.find(key);
+        if (p == std::string::npos) return false;
+        size_t c = s.find("\"shape\"", p);
+        if (c == std::string::npos || c > p + 200) return false;
+        size_t lb = s.find('[', c), rb = s.find(']', c);
+        if (lb == std::string::npos || rb == std::string::npos) return false;
+        const char* cur = s.c_str() + lb + 1; const char* lim = s.c_str() + rb;
+        while (cur < lim) { char* e2 = nullptr; long v = strtol(cur, &e2, 10);
+            if (e2 == cur) break; out.push_back(v); cur = e2;
+            while (cur < lim && (*cur == ',' || *cur == ' ' || *cur == '\n' || *cur == '\r')) ++cur; }
+        return !out.empty();
+    };
+    std::vector<long> sh_vx, sh_ax, sh_latv, sh_vctx, sh_actx;
+    if (!shape_of(mt, "vx", sh_vx) || !shape_of(mt, "ax", sh_ax) ||
+        !shape_of(mt, "lat_v", sh_latv) || !shape_of(mt, "v_context", sh_vctx) ||
+        !shape_of(mt, "a_context", sh_actx)) { std::printf("meta shapes missing\n"); return 1; }
+    const size_t Tv = (size_t)sh_vx[1], Ta = (size_t)sh_ax[1];
+    const int F = (int)sh_latv[2], H = (int)sh_latv[3], W = (int)sh_latv[4];
+    const size_t Tp_v = (size_t)sh_vctx[1], Tp_a = (size_t)sh_actx[1];
+    const size_t NV = 196608, NA = 16128, NPACK = NV + NA;  // 212736
+    std::printf("geometry: Tv=%zu Ta=%zu F=%d H=%d W=%d Tp_v=%zu Tp_a=%zu\n",
+                Tv, Ta, F, H, W, Tp_v, Tp_a);
+    if (NPACK != 212736 || Tv != 1536 || Ta != 126) { std::printf("unexpected geometry\n"); return 1; }
+
+    auto load_u16 = [&](const std::string& dir, const char* name, std::vector<uint16_t>& v, size_t ne) -> bool {
+        FILE* f = std::fopen((dir + "/" + name + ".u16").c_str(), "rb");
+        if (!f) { std::printf("load FAIL %s\n", name); return false; }
+        v.resize(ne); size_t rd = std::fread(v.data(), 2, ne, f); std::fclose(f);
+        return rd == ne;
+    };
+    auto load_f32 = [&](const std::string& dir, const char* name, std::vector<float>& v, size_t ne) -> bool {
+        FILE* f = std::fopen((dir + "/" + name + ".f32").c_str(), "rb");
+        if (!f) { std::printf("load FAIL %s\n", name); return false; }
+        v.resize(ne); size_t rd = std::fread(v.data(), 4, ne, f); std::fclose(f);
+        return rd == ne;
+    };
+    // ---- dump5d context + PE ----
+    std::vector<uint16_t> h_vctx, h_actx, h_vpe, h_ape, h_xvp, h_xap;
+    if (!load_u16(d5, "v_context", h_vctx, Tp_v * 4096)) return 1;
+    if (!load_u16(d5, "a_context", h_actx, Tp_a * 2048)) return 1;
+    if (!load_u16(d5, "v_pe", h_vpe, Tv * 32 * 64 * 2 * 2)) return 1;
+    if (!load_u16(d5, "a_pe", h_ape, Ta * 32 * 32 * 2 * 2)) return 1;
+    if (!load_u16(d5, "av_cross_video_freq_cis", h_xvp, Tv * 32 * 32 * 2 * 2)) return 1;
+    if (!load_u16(d5, "av_cross_audio_freq_cis", h_xap, Ta * 32 * 32 * 2 * 2)) return 1;
+    // ---- dump6d trajectory ----
+    std::vector<float> ref_xin, ref_sig;
+    std::vector<std::vector<float>> ref_x(8);
+    if (!load_f32(d6, "traj_c0_x_in", ref_xin, NPACK)) return 1;
+    if (!load_f32(d6, "traj_c0_sigmas", ref_sig, 9)) return 1;
+    for (int i = 0; i < 8; i++)
+        if (!load_f32(d6, ("traj_c0_x" + std::to_string(i)).c_str(), ref_x[i], NPACK)) return 1;
+    std::printf("trajectory loaded (x_in + 8 steps + sigmas)\n");
+
+    // ---- T0: engine x_init vs production x_in (BIT-EXACT) ----
+    std::vector<float> x_init(NPACK);
+    ltx::initial_noise_packed_f32(x_init.data(), 42);
+    size_t t0_bad = 0;
+    for (size_t i = 0; i < NPACK; i++) {
+        uint32_t a, b; std::memcpy(&a, &x_init[i], 4); std::memcpy(&b, &ref_xin[i], 4);
+        if (a != b) t0_bad++;
+    }
+    std::printf("T0 engine x_init vs traj_c0_x_in: %s (%zu/%zu mismatch)\n",
+                t0_bad ? "FAIL" : "bitexact", t0_bad, NPACK);
+    // ---- sigma sanity ----
+    const float sig_base[9] = {1.0f, 0.99375f, 0.9875f, 0.98125f, 0.975f,
+                               0.909375f, 0.725f, 0.421875f, 0.0f};
+    size_t sig_bad = 0;
+    for (int i = 0; i < 9; i++) {
+        uint32_t a, b; std::memcpy(&a, &sig_base[i], 4); std::memcpy(&b, &ref_sig[i], 4);
+        if (a != b) sig_bad++;
+    }
+    std::printf("sigma schedule vs traj_c0_sigmas: %s (%zu/9)\n", sig_bad ? "FAIL" : "bitexact", sig_bad);
+    if (t0_bad || sig_bad) { std::printf("TRAJ (7c-3): FAIL (preconditions)\n"); return 1; }
+
+    // ---- GGUF + weights ----
+    GGUFFile g;
+    if (g.open(gguf) != GgufStatus::OK) { std::printf("gguf open FAIL\n"); return 1; }
+    if (lt_init_workspace(64ull * 1024 * 1024) != KernelStatus::OK) { std::printf("lt ws FAIL\n"); return 1; }
+    const size_t STAGE = 320ull * 1024 * 1024;
+    void* stage = nullptr;
+    if (cudaMalloc(&stage, STAGE) != cudaSuccess) { std::printf("stage alloc FAIL\n"); return 1; }
+    auto dw = [&](const char* name, size_t ne) -> uint16_t* {
+        uint16_t* d = nullptr;
+        if (cudaMalloc((void**)&d, ne * 2) != cudaSuccess) { std::printf("alloc FAIL %s\n", name); return nullptr; }
+        if (!dw_load_bf16(g, name, d, stage, STAGE)) { std::printf("load FAIL %s\n", name); return nullptr; }
+        return d;
+    };
+    uint16_t *pvw = dw("patchify_proj.weight", 4096 * 128), *pvb = dw("patchify_proj.bias", 4096),
+             *paw = dw("audio_patchify_proj.weight", 2048 * 128), *pab = dw("audio_patchify_proj.bias", 2048),
+             *prw = dw("proj_out.weight", 128 * 4096), *prb = dw("proj_out.bias", 128),
+             *parw = dw("audio_proj_out.weight", 128 * 2048), *parb = dw("audio_proj_out.bias", 128);
+    if (!pvw || !pvb || !paw || !pab || !prw || !prb || !parw || !parb) return 1;
+    std::vector<uint16_t> sst_v(2 * 4096), sst_a(2 * 2048);
+    { uint16_t* d = dw("scale_shift_table", 2 * 4096);
+      cudaMemcpy(sst_v.data(), d, 2 * 4096 * 2, cudaMemcpyDeviceToHost); cudaFree(d);
+      d = dw("audio_scale_shift_table", 2 * 2048);
+      cudaMemcpy(sst_a.data(), d, 2 * 2048 * 2, cudaMemcpyDeviceToHost); cudaFree(d); }
+
+    // ---- 8 embedders ----
+    const char* enames[8] = {"adaln_single", "audio_adaln_single", "prompt_adaln_single",
+                             "audio_prompt_adaln_single", "av_ca_video_scale_shift_adaln_single",
+                             "av_ca_audio_scale_shift_adaln_single", "av_ca_a2v_gate_adaln_single",
+                             "av_ca_v2a_gate_adaln_single"};
+    SingleW singles[8];
+    size_t edim[8] = {4096, 2048, 4096, 2048, 4096, 2048, 4096, 2048};
+    size_t ecoeff[8] = {9, 9, 2, 2, 4, 4, 1, 1};
+    for (int i = 0; i < 8; i++) {
+        size_t d = 0, c = 0;
+        if (resolve_single(g, enames[i], singles[i], d, c) != ErrorCode::OK) return 1;
+        if (d != edim[i] || c != ecoeff[i]) { std::printf("embedder %d shape mismatch\n", i); return 1; }
+    }
+    SchedScratch scs{};
+    const size_t wtile_n = 152u * 1024u * 1024u, btile_n = 40960, raw_n = 700u * 1024u * 1024u;
+    if (cudaMalloc(&scs.wtile, wtile_n * 2) != cudaSuccess ||
+        cudaMalloc(&scs.btile, btile_n * 2) != cudaSuccess ||
+        cudaMalloc(&scs.raw, raw_n) != cudaSuccess ||
+        cudaMalloc(&scs.proj, 64 * 256 * 2) != cudaSuccess ||
+        cudaMalloc(&scs.h1, 64 * 4096 * 2) != cudaSuccess) { std::printf("sched scratch FAIL\n"); return 1; }
+    scs.wtile_elems = wtile_n; scs.btile_elems = btile_n; scs.raw_bytes = raw_n;
+    scs.proj_elems = 64 * 256; scs.h1_elems = 64 * 4096;
+    uint16_t* eemb[8] = {}; uint16_t* eout[8] = {};
+    for (int i = 0; i < 8; i++) {
+        if (cudaMalloc((void**)&eemb[i], edim[i] * 2) != cudaSuccess ||
+            cudaMalloc((void**)&eout[i], ecoeff[i] * edim[i] * 2) != cudaSuccess) return 1;
+    }
+
+    // ---- model scratch + ctx H2D ----
+    DitModelScratch scm;
+    if (dit_model_scratch_alloc(Tv, Ta, Tp_v, Tp_a, scm) != ErrorCode::OK) { std::printf("model scratch FAIL\n"); return 1; }
+    auto dup = [&](const std::vector<uint16_t>& h) -> uint16_t* {
+        void* d = nullptr;
+        if (cudaMalloc(&d, h.size() * 2) != cudaSuccess ||
+            cudaMemcpy(d, h.data(), h.size() * 2, cudaMemcpyHostToDevice) != cudaSuccess) return nullptr;
+        return (uint16_t*)d;
+    };
+    uint16_t *d_vctx = dup(h_vctx), *d_actx = dup(h_actx), *d_vpe = dup(h_vpe), *d_ape = dup(h_ape),
+             *d_xvp = dup(h_xvp), *d_xap = dup(h_xap);
+    if (!d_vctx || !d_actx || !d_vpe || !d_ape || !d_xvp || !d_xap) { std::printf("ctx H2D FAIL\n"); return 1; }
+    // patchify/output buffers
+    uint16_t *tok_v = nullptr, *tok_a = nullptr, *stg = nullptr, *out_v = nullptr, *mod_v = nullptr,
+             *out_a = nullptr, *mod_a = nullptr;
+    cudaMalloc((void**)&tok_v, Tv * 4096 * 2); cudaMalloc((void**)&stg, Tv * 128 * 2);
+    cudaMalloc((void**)&tok_a, Ta * 2048 * 2);
+    cudaMalloc((void**)&out_v, Tv * 128 * 2); cudaMalloc((void**)&mod_v, Tv * 4096 * 2);
+    cudaMalloc((void**)&out_a, Ta * 128 * 2); cudaMalloc((void**)&mod_a, Ta * 2048 * 2);
+    // x / x0 / noise (device f32)
+    float *d_x = nullptr, *d_x0 = nullptr, *d_noise = nullptr;
+    cudaMalloc((void**)&d_x, NPACK * 4); cudaMalloc((void**)&d_x0, NPACK * 4); cudaMalloc((void**)&d_noise, NPACK * 4);
+    cudaMemcpy(d_x, x_init.data(), NPACK * 4, cudaMemcpyHostToDevice);
+
+    std::vector<float> x_h(NPACK), x0_h(NPACK);
+    std::vector<uint16_t> ev_h(4096), ea_h(2048);
+    std::vector<uint16_t> lat_v(NV), lat_a(NA), vpack(NPACK);
+    std::vector<uint16_t> ov_h(Tv * 128), oa_h(Ta * 128);
+    bool all_ok = (t0_bad == 0);
+    double final_rel = 0;
+    auto f32cmp = [&](const std::vector<float>& a, const std::vector<float>& b, const char* tag) -> double {
+        double num = 0, den = 0, mx = 0; size_t be = 0, nf = 0;
+        for (size_t i = 0; i < a.size(); i++) {
+            float x = a[i], y = b[i];
+            if (!std::isfinite(x) || !std::isfinite(y)) { ++nf; continue; }
+            double d = x - y; num += d * d; den += (double)y * y;
+            if (std::fabs(d) > mx) mx = std::fabs(d);
+            uint32_t ba, bb; std::memcpy(&ba, &x, 4); std::memcpy(&bb, &y, 4);
+            if (ba == bb) ++be;
+        }
+        double rel = den > 0 ? std::sqrt(num / den) : 0.0;
+        std::printf("%-22s relL2=%.4e maxabs=%.4g bitexact=%.2f%% nonfinite=%zu\n",
+                    tag, rel, mx, 100.0 * (double)be / (double)a.size(), nf);
+        return rel;
+    };
+
+    std::printf("replaying 8 base steps ...\n");
+    for (int i = 0; i < 8; i++) {
+        // (a) 8 embedders @ sigma_i * 1000
+        float t_scaled = sig_base[i] * 1000.0f;
+        for (int e = 0; e < 8; e++) {
+            if (adaln_single_run(singles[e], edim[e], ecoeff[e], &t_scaled, 1, eemb[e], eout[e], scs)
+                != ErrorCode::OK) { std::printf("embedder %d step %d FAIL\n", e, i); return 1; }
+        }
+        cudaMemcpy(ev_h.data(), eemb[0], 4096 * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(ea_h.data(), eemb[1], 2048 * 2, cudaMemcpyDeviceToHost);
+        // (b) x -> bf16 latents
+        cudaMemcpy(x_h.data(), d_x, NPACK * 4, cudaMemcpyDeviceToHost);
+        for (size_t k = 0; k < NV; k++) lat_v[k] = ltx::f32_to_bf16_rne(x_h[k]);
+        for (size_t k = 0; k < NA; k++) lat_a[k] = ltx::f32_to_bf16_rne(x_h[NV + k]);
+        // (c) patchify
+        scm.act.vx = tok_v; scm.act.ax = tok_a;
+        if (dit_patchify_video(lat_v.data(), F, H, W, pvw, pvb, 4096, tok_v, stg) != 0) return 1;
+        if (dit_patchify_audio(lat_a.data(), (int)Ta, paw, pab, 2048, tok_a, stg) != 0) return 1;
+        // (d) ctx + 48-block forward
+        DitModelCtx ctx;
+        ctx.vctx = d_vctx; ctx.actx = d_actx;
+        ctx.v_t = { eout[0], 9, Tv };
+        ctx.a_t = { eout[1], 9, Ta };
+        ctx.v_pt = { eout[2], 2, Tp_v };
+        ctx.a_pt = { eout[3], 2, Tp_a };
+        ctx.av_sv = { eout[4], 4, Tv };
+        ctx.av_a2v = { eout[6], 1, Tv };
+        ctx.av_ss = { eout[5], 4, Ta };
+        ctx.av_v2a = { eout[7], 1, Ta };
+        ctx.v_pe = d_vpe; ctx.a_pe = d_ape; ctx.v_cross_pe = d_xvp; ctx.a_cross_pe = d_xap;
+        scm.act.vctx = d_vctx; scm.act.actx = d_actx;
+        ErrorCode rc = dit_blocks_forward(g, ctx, scm, Tv, Ta, Tp_v, Tp_a);
+        if (rc != ErrorCode::OK) { std::printf("blocks step %d rc=%d\n", i, (int)rc); return 1; }
+        // (e) output path -> v latents (bf16)
+        dit_output_path(scm.act.vx, (int)Tv, 4096, ev_h.data(), sst_v.data(), prw, prb, 128, out_v, mod_v);
+        cudaMemcpy(ov_h.data(), out_v, Tv * 128 * 2, cudaMemcpyDeviceToHost);
+        dit_unpatchify_video(ov_h.data(), F, H, W, lat_v.data());
+        dit_output_path(scm.act.ax, (int)Ta, 2048, ea_h.data(), sst_a.data(), parw, parb, 128, out_a, mod_a);
+        cudaMemcpy(oa_h.data(), out_a, Ta * 128 * 2, cudaMemcpyDeviceToHost);
+        dit_unpatchify_audio(oa_h.data(), (int)Ta, lat_a.data());
+        for (size_t k = 0; k < NV; k++) vpack[k] = lat_v[k];
+        for (size_t k = 0; k < NA; k++) vpack[NV + k] = lat_a[k];
+        // (f) x0 = x - v*sigma (host f32)
+        ltx_denoise_f32(x_h.data(), vpack.data(), sig_base[i], x0_h.data(), NPACK);
+        cudaMemcpy(d_x0, x0_h.data(), NPACK * 4, cudaMemcpyHostToDevice);
+        // (g) noise draw i + RF step (device)
+        if (ltx_noise_cuda(d_noise, NPACK, 42, (uint64_t)i) != 0) return 1;
+        if (ltx_rf_step(d_x, d_x0, d_noise, sig_base[i], sig_base[i + 1], 1.0f, 1.0f, NPACK) != 0) return 1;
+        // (h) compare vs production traj_c0_x{i}
+        cudaMemcpy(x_h.data(), d_x, NPACK * 4, cudaMemcpyDeviceToHost);
+        char tag[64]; std::snprintf(tag, sizeof(tag), "step %d x vs prod", i);
+        double rel = f32cmp(x_h, ref_x[i], tag);
+        if (i == 7) final_rel = rel;
+        if (!(rel <= 5e-2)) all_ok = false;
+    }
+    std::printf("TRAJ (7c-3): %s (final relL2=%.4e, thr 5e-2)\n", all_ok ? "PASS" : "FAIL", final_rel);
+    // cleanup (best effort)
+    dit_model_scratch_free(scm);
+    lt_destroy_workspace();
+    return all_ok ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) return usage();
     std::string mode = argv[1];
@@ -2522,6 +2778,8 @@ int main(int argc, char** argv) {
         return ditwrap_test_cmd(argv[2], argv[3]);
     if (mode == "--sampler-test" && argc > 2)
         return sampler_test_cmd(argv[2]);
+    if (mode == "--traj-test" && argc > 4)
+        return traj_test_cmd(argv[2], argv[3], argv[4]);
     if (mode == "--kops-test" && argc > 2)
         return kops_test_cmd(argv[2]);
     if (mode == "--nvfp4-dequant" && argc > 4)

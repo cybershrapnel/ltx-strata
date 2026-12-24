@@ -59,6 +59,9 @@ static inline uint16_t f2bf_rne(float v) {
 }
 static inline float bf16_to_f32(uint16_t b) { uint32_t u = (uint32_t)b << 16; return b2f(u); }
 
+uint16_t f32_to_bf16_rne(float v) { return f2bf_rne(v); }
+float bf16_to_f32_bits(uint16_t b) { return bf16_to_f32(b); }
+
 // ------------------------------------------------- cephes log256 (avx_mathfun)
 static const float LP[9] = {
     7.0376836292E-2f,  -1.1514610310E-1f, 1.1676998740E-1f,  -1.2420140846E-1f,
@@ -192,9 +195,9 @@ void initial_noise_packed_f32(float* x_init, uint32_t seed) {
     mt_seed(s, seed);
     std::vector<float> buf(196608);
     torch_cpu_randn_f32(s, buf.data(), 196608);
-    for (size_t i = 0; i < 196608; i++) x_init[i] = bf16_to_f32(f2bf_rne(buf[i]));
+    std::memcpy(x_init, buf.data(), 196608 * 4);
     torch_cpu_randn_f32(s, buf.data(), 16128);
-    for (size_t i = 0; i < 16128; i++) x_init[196608 + i] = bf16_to_f32(f2bf_rne(buf[i]));
+    std::memcpy(x_init + 196608, buf.data(), 16128 * 4);
 }
 
 }  // namespace ltx

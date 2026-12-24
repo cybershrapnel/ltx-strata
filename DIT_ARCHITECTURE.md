@@ -319,8 +319,8 @@ from the 9-row block `v_timestep` (which is adaln_single.linear(silu(emb))). The
   (bf16 tokens -> f32 -> LN -> bf16). **RESOLVED at 7c-1 gate D: accumulation matches production (relL2 1.75e-5, 99.99% bitexact).**
 - Kernel map: patchify_proj/proj_out/linear_1/linear_2 = `gemm_bf16_bias_bf16out`(+`_bt`); SiLU = `silu_bf16_gpu`.
 
-**Sub-steps:** 7c-1 latent<->token wrapper (patchify + output adaLN/proj_out + unpatchify);
-7c-2 euler_ancestral sampler + flow + seeded noise — **DONE**; 7c-3 production dump (initial+final latent) + gate.
+**Sub-steps:** 7c-1 latent<->token wrapper — **DONE**; 7c-2 euler_ancestral sampler + flow + seeded noise — **DONE**;
+7c-3 production trajectory dump + replay gate — **DONE**.
 
 **7c-1 DONE (2026-12-24) — `dit_wrapper.hpp/cpp` + `--ditwrap-test`.** New production capture
 (`patch5d_v5.py`: hooks at forward entry + `_process_output` dump `lat_v/lat_a/v_ts/a_ts/v_emb/a_emb/
@@ -365,6 +365,25 @@ The central 7c risk (reproducing production's seeded RNG) is resolved on both st
 - Sampler constants: base sigmas `[1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0]`
   (8 steps; last step `sigmas[i+1]==0` -> `x = denoised`, no noise); eta=1.0; CFG=1.0 single forward
   (samplers.py `sampling_function` cfg1 optimization); noise_scale/audio_shift = defaults 1.0 for LTX.
+
+**7c-3 DONE (2026-12-24) — full base-stage sampler replay vs production: PASS (final relL2 2.92e-2, thr 5e-2).**
+- Capture: `patch6d.py` (scratch; apply|restore, backup `sampling.py.bak6d`) wraps
+  `sample_euler_ancestral_RF` to dump the f32 trajectory (`build/dump6d/traj_c{call}_{x_in,sigmas,x0..xN}.f32`);
+  `run6d.py` queues the dump5d prompt, waits for base+refine, interrupts. Base call 0 (8 steps, x = 212736 f32),
+  refine call 1 (3 steps, x = 802560 f32 = 4x video geometry 16x24 — captured for 8a). ComfyUI restored pristine.
+- **Key correction found by the gate**: the empty AV latent (`EmptyLTXVLatentVideo`/`LTXVEmptyLatentAudio`) is
+  **f32** (`torch.zeros` w/o dtype), so `prepare_noise`'s `.to(latent_image.dtype)` is a no-op — the sampler
+  carries **RAW f32 noise** (no bf16 rounding at sampler level; `initial_noise_packed_f32` fixed accordingly).
+  The bf16 cast happens at the model boundary (model input lat_v/lat_a are bf16 — confirmed via dtype-aware
+  5d dump). Model input per step = bf16(x); model output v = bf16; x0 = x - v*sigma in f32; RF in f32.
+- Replay (`--traj-test`, `traj_test_cmd`): per step = 8 embedders @ sigma*1000 (adaln_single_run, N=1) ->
+  ada tables; patchify bf16(x); `dit_blocks_forward`; output adaLN/proj_out -> v; x0; cuRAND noise draw i;
+  RF step. Results vs production per step:
+  T0 x_init **bit-exact** (0/212736) | sigmas bit-exact | step relL2: 4.3e-5, 7.0e-5, 8.8e-5, 1.1e-4,
+  6.9e-4, 3.7e-3, 1.4e-2, **2.9e-2** (final) — the slow growth is the expected accumulation of bf16
+  GEMM-ordering error (~7e-3/step on v, diluted early by ratio~1, entering harder as ratio shrinks).
+- **The entire base sampler chain (RNG -> patchify -> 48 blocks -> output -> x0 -> RF) is now validated
+  end-to-end against production.** Refine-stage geometry captured (dump6d traj_c1_*) for the 8a upscaler gate.
 
 ## 10. Engine mapping (ltx-strata)
 
