@@ -309,6 +309,16 @@ linear_1/2.{weight,bias}` + `audio_adaln_single.emb.timestep_embedder.linear_1/2
 from the 9-row block `v_timestep` (which is adaln_single.linear(silu(emb))). The timestep_embedder MLP
 (sinusoidal -> linear_1 -> act -> linear_2) must be stood up to produce it.
 
+**Timestep embedder structure (model.py:55-206, verified):**
+- Sinusoidal `get_timestep_embedding(t, dim=256, flip_sin_to_cos=True, downscale_freq_shift=0, scale=1, max_period=10000)`:
+  `half=128`; `exp_i = exp(-ln(10000)*i/(128-0))`; `e = t*exp_i`; `cat([sin(e),cos(e)])` then flip -> `[cos(e),sin(e)]` (256).
+- `Timesteps(num_channels=256, flip_sin_to_cos=True, downscale_freq_shift=0)` -> (N,256).
+- `TimestepEmbedding(in=256, time_embed_dim=dim)`: `linear_1` 256->dim -> SiLU -> `linear_2` dim->dim -> emb (N,dim).
+- Video dim=4096 (`adaln_single.emb.timestep_embedder.linear_1/2`), audio dim=2048 (`audio_adaln_single.emb...`).
+- `norm_out`/`audio_norm_out` = `torch.nn.functional.layer_norm` (no affine, eps 1e-6) — engine uses `layernorm_f32_gpu`
+  (bf16 tokens -> f32 -> LN -> bf16; confirm accumulation matches at the 7c-3 gate).
+- Kernel map: patchify_proj/proj_out/linear_1/linear_2 = `gemm_bf16_bias_bf16out`(+`_bt`); SiLU = `silu_bf16_gpu`.
+
 **Sub-steps:** 7c-1 latent<->token wrapper (patchify + output adaLN/proj_out + unpatchify);
 7c-2 euler_ancestral sampler + flow + seeded noise; 7c-3 production dump (initial+final latent) + gate.
 
