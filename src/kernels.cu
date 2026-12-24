@@ -1120,6 +1120,200 @@ void denorm_patch_pl_gpu(const uint16_t* lat, uint16_t* out, size_t T, size_t F,
     k_denorm_patch_pl<<<blocks < 65535 ? blocks : 65535, 256>>>(lat, out, T, F, stdm, meanm);
 }
 
+// ===================== BigVGAN vocoder kernels (channel-first [C,T], bf16, fp32 accum) ====
+// conv1d regular (dilated, symmetric zero pad, stride 1, bias): y[co,t]=b[co]+Σ_{ci,ki} x[ci,t+ki*d-pad]*w[co,ci,ki]
+// x [Ci,T], w [Co,Ci,k] flat (co*Ci*k+ci*k+ki), b [Co], y [Co,T] (same length).
+__global__ void k_conv1d_cf(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
+                            const uint16_t* __restrict__ b, uint16_t* __restrict__ y,
+                            int Co, int Ci, int T, int k, int d, int pad) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t total = (size_t)Co * T;
+    if (idx >= total) return;
+    const int co = (int)(idx / T), t = (int)(idx % T);
+    float acc = b ? d_bf2f(b[co]) : 0.f;
+    for (int ci = 0; ci < Ci; ++ci) {
+        const uint16_t* xr = x + (size_t)ci * T;
+        const uint16_t* wr = w + ((size_t)co * Ci + ci) * k;
+        for (int ki = 0; ki < k; ++ki) {
+            const int tt = t + ki * d - pad;
+            if (tt < 0 || tt >= T) continue;
+            acc += d_bf2f(xr[tt]) * d_bf2f(wr[ki]);
+        }
+    }
+    y[idx] = d_f2bf(acc);
+}
+void conv1d_cf_gpu(const uint16_t* x, const uint16_t* w, const uint16_t* b, uint16_t* y,
+                   int Co, int Ci, int T, int k, int d, int pad) {
+    const size_t total = (size_t)Co * T;
+    const int blocks = (int)((total + 255) / 256);
+    k_conv1d_cf<<<blocks < 65535 ? blocks : 65535, 256>>>(x, w, b, y, Co, Ci, T, k, d, pad);
+}
+
+// ConvTranspose1d regular (groups=1): w [Ci,Co,k] flat (ci*Co*k+co*k+ki), stride s, pad p, bias [Co].
+// Tout=(T-1)*s-2p+k. y[co,o]=b[co]+Σ_{ki: t=(o+p-ki), t%s==0, 0<=t/s<T} Σ_ci x[ci,t]*w[ci,co,ki].
+__global__ void k_convT_cf(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
+                           const uint16_t* __restrict__ b, uint16_t* __restrict__ y,
+                           int Ci, int Co, int T, int k, int s, int p) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int Tout = (T - 1) * s - 2 * p + k;
+    const size_t total = (size_t)Co * Tout;
+    if (idx >= total) return;
+    const int co = (int)(idx / Tout), o = (int)(idx % Tout);
+    float acc = b ? d_bf2f(b[co]) : 0.f;
+    for (int ki = 0; ki < k; ++ki) {
+        const int num = o + p - ki;
+        if (num < 0 || (num % s) != 0) continue;
+        const int t = num / s;
+        if (t < 0 || t >= T) continue;
+        for (int ci = 0; ci < Ci; ++ci)
+            acc += d_bf2f(x[(size_t)ci * T + t]) * d_bf2f(w[((size_t)ci * Co + co) * k + ki]);
+    }
+    y[idx] = d_f2bf(acc);
+}
+void convT_cf_gpu(const uint16_t* x, const uint16_t* w, const uint16_t* b, uint16_t* y,
+                  int Ci, int Co, int T, int k, int s, int p) {
+    const int Tout = (T - 1) * s - 2 * p + k;
+    const size_t total = (size_t)Co * Tout;
+    const int blocks = (int)((total + 255) / 256);
+    k_convT_cf<<<blocks < 65535 ? blocks : 65535, 256>>>(x, w, b, y, Ci, Co, T, k, s, p);
+}
+
+// Depthwise ConvT (groups=C, pad 0, scale): UpSample1d. filter [k] SHARED (1,1,k expanded to C).
+// y[c,o] = scale * Σ_{ki: t=(o-ki), 0<=t<T} x[c,t]*filter[ki].  Tout=(T-1)*s+k.
+__global__ void k_convT_dw(const uint16_t* __restrict__ x, const uint16_t* __restrict__ f,
+                           uint16_t* __restrict__ y, int C, int T, int k, int s, float scale) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int Tout = (T - 1) * s + k;
+    const size_t total = (size_t)C * Tout;
+    if (idx >= total) return;
+    const int c = (int)(idx / Tout), o = (int)(idx % Tout);
+    float acc = 0.f;
+    const uint16_t* xr = x + (size_t)c * T;
+    for (int ki = 0; ki < k; ++ki) {
+        const int t = o - ki;
+        if (t < 0 || (t % s) != 0) continue;
+        acc += d_bf2f(xr[t / s]) * d_bf2f(f[ki]);
+    }
+    y[idx] = d_f2bf(acc * scale);
+}
+void convT_dw_gpu(const uint16_t* x, const uint16_t* f, uint16_t* y, int C, int T, int k, int s, float scale) {
+    const int Tout = (T - 1) * s + k;
+    const size_t total = (size_t)C * Tout;
+    const int blocks = (int)((total + 255) / 256);
+    k_convT_dw<<<blocks < 65535 ? blocks : 65535, 256>>>(x, f, y, C, T, k, s, scale);
+}
+
+// Depthwise grouped conv1d (groups=C, pad 0, stride s): LowPassFilter1d. filter [k] SHARED.
+// y[c,o] = Σ_{ki} x[c, o*s+ki]*filter[ki].  Tout=(Tin-k)/s+1.
+__global__ void k_conv1d_dw(const uint16_t* __restrict__ x, const uint16_t* __restrict__ f,
+                            uint16_t* __restrict__ y, int C, int Tin, int k, int s) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int Tout = (Tin - k) / s + 1;
+    const size_t total = (size_t)C * Tout;
+    if (idx >= total) return;
+    const int c = (int)(idx / Tout), o = (int)(idx % Tout);
+    float acc = 0.f;
+    const uint16_t* xr = x + (size_t)c * Tin;
+    for (int ki = 0; ki < k; ++ki)
+        acc += d_bf2f(xr[o * s + ki]) * d_bf2f(f[ki]);
+    y[idx] = d_f2bf(acc);
+}
+void conv1d_dw_gpu(const uint16_t* x, const uint16_t* f, uint16_t* y, int C, int Tin, int k, int s) {
+    const int Tout = (Tin - k) / s + 1;
+    const size_t total = (size_t)C * Tout;
+    const int blocks = (int)((total + 255) / 256);
+    k_conv1d_dw<<<blocks < 65535 ? blocks : 65535, 256>>>(x, f, y, C, Tin, k, s);
+}
+
+// Replicate 1D pad (channel-first [C,T] -> [C, T+L+R]): edges replicate.
+__global__ void k_replicate_pad1d(const uint16_t* __restrict__ x, uint16_t* __restrict__ y,
+                                  int C, int T, int L, int R) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int Tp = T + L + R;
+    const size_t total = (size_t)C * Tp;
+    if (idx >= total) return;
+    const int c = (int)(idx / Tp), tp = (int)(idx % Tp);
+    int t = tp - L;
+    if (t < 0) t = 0; else if (t >= T) t = T - 1;
+    y[idx] = x[(size_t)c * T + t];
+}
+void replicate_pad1d_gpu(const uint16_t* x, uint16_t* y, int C, int T, int L, int R) {
+    const size_t total = (size_t)C * (T + L + R);
+    const int blocks = (int)((total + 255) / 256);
+    k_replicate_pad1d<<<blocks < 65535 ? blocks : 65535, 256>>>(x, y, C, T, L, R);
+}
+
+// SnakeBeta (channel-first [C,T]): y = x + sin(x*a)^2 / b, a=exp(alpha[c]), b=exp(beta[c]).
+__global__ void k_snake_beta(const uint16_t* __restrict__ x, const uint16_t* __restrict__ alpha,
+                             const uint16_t* __restrict__ beta, uint16_t* __restrict__ y,
+                             int C, int T) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t total = (size_t)C * T;
+    if (idx >= total) return;
+    const int c = (int)(idx / T);
+    const float xv = d_bf2f(x[idx]);
+    const float a = expf(d_bf2f(alpha[c]));
+    const float b = expf(d_bf2f(beta[c]));
+    const float sv = sinf(xv * a);
+    y[idx] = d_f2bf(xv + (sv * sv) / (b + 1e-9f));
+}
+void snake_beta_gpu(const uint16_t* x, const uint16_t* alpha, const uint16_t* beta, uint16_t* y, int C, int T) {
+    const size_t total = (size_t)C * T;
+    const int blocks = (int)((total + 255) / 256);
+    k_snake_beta<<<blocks < 65535 ? blocks : 65535, 256>>>(x, alpha, beta, y, C, T);
+}
+
+// clamp to [lo,hi] (bf16).
+__global__ void k_clamp_bf16(const uint16_t* __restrict__ x, uint16_t* __restrict__ y, size_t n, float lo, float hi) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float v = d_bf2f(x[i]);
+    v = v < lo ? lo : (v > hi ? hi : v);
+    y[i] = d_f2bf(v);
+}
+void clamp_bf16_gpu(const uint16_t* x, uint16_t* y, size_t n, float lo, float hi) {
+    const int blocks = (int)((n + 255) / 256);
+    k_clamp_bf16<<<blocks < 65535 ? blocks : 65535, 256>>>(x, y, n, lo, hi);
+}
+
+// Channel-first time crop: y[c,t] = x[c, t+start], t in [0,Tout). (UpSample1d crop.)
+__global__ void k_crop1d_cf(const uint16_t* __restrict__ x, uint16_t* __restrict__ y,
+                            int C, int Tin, int Tout, int start) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t total = (size_t)C * Tout;
+    if (idx >= total) return;
+    const int c = (int)(idx / Tout), t = (int)(idx % Tout);
+    y[idx] = x[(size_t)c * Tin + (t + start)];
+}
+void crop1d_cf_gpu(const uint16_t* x, uint16_t* y, int C, int Tin, int Tout, int start) {
+    const size_t total = (size_t)C * Tout;
+    const int blocks = (int)((total + 255) / 256);
+    k_crop1d_cf<<<blocks < 65535 ? blocks : 65535, 256>>>(x, y, C, Tin, Tout, start);
+}
+
+// out = a + b (bf16, elementwise). For resblock averaging accumulate.
+__global__ void k_add_bf16(const uint16_t* __restrict__ a, const uint16_t* __restrict__ b,
+                           uint16_t* __restrict__ out, size_t n) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    out[i] = d_f2bf(d_bf2f(a[i]) + d_bf2f(b[i]));
+}
+void add_bf16_gpu(const uint16_t* a, const uint16_t* b, uint16_t* out, size_t n) {
+    const int blocks = (int)((n + 255) / 256);
+    k_add_bf16<<<blocks < 65535 ? blocks : 65535, 256>>>(a, b, out, n);
+}
+
+// y = x * s (bf16). For resblock /num_kernels average.
+__global__ void k_scale_bf16(const uint16_t* __restrict__ x, uint16_t* __restrict__ y, size_t n, float s) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    y[i] = d_f2bf(d_bf2f(x[i]) * s);
+}
+void scale_bf16_gpu(const uint16_t* x, uint16_t* y, size_t n, float s) {
+    const int blocks = (int)((n + 255) / 256);
+    k_scale_bf16<<<blocks < 65535 ? blocks : 65535, 256>>>(x, y, n, s);
+}
+
 __global__ void k_d2s_shuffle(const uint16_t* __restrict__ x, uint16_t* __restrict__ out,
                               size_t T, size_t H, size_t W, size_t Ctot,
                               size_t p1, size_t p2, size_t p3, int drop) {

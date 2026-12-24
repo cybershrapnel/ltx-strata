@@ -158,6 +158,20 @@ void nearest_upsample2d_pl_gpu(const uint16_t* x, uint16_t* out, size_t T, size_
 void denorm_patch_pl_gpu(const uint16_t* lat, uint16_t* out, size_t T, size_t F,
                          const uint16_t* stdm, const uint16_t* meanm);
 
+// ---- BigVGAN vocoder kernels (channel-first [C,T], bf16, fp32 accumulate) ----
+void conv1d_cf_gpu(const uint16_t* x, const uint16_t* w, const uint16_t* b, uint16_t* y,
+                   int Co, int Ci, int T, int k, int d, int pad);
+void convT_cf_gpu(const uint16_t* x, const uint16_t* w, const uint16_t* b, uint16_t* y,
+                  int Ci, int Co, int T, int k, int s, int p);
+void convT_dw_gpu(const uint16_t* x, const uint16_t* f, uint16_t* y, int C, int T, int k, int s, float scale);
+void conv1d_dw_gpu(const uint16_t* x, const uint16_t* f, uint16_t* y, int C, int Tin, int k, int s);
+void replicate_pad1d_gpu(const uint16_t* x, uint16_t* y, int C, int T, int L, int R);
+void snake_beta_gpu(const uint16_t* x, const uint16_t* alpha, const uint16_t* beta, uint16_t* y, int C, int T);
+void clamp_bf16_gpu(const uint16_t* x, uint16_t* y, size_t n, float lo, float hi);
+void crop1d_cf_gpu(const uint16_t* x, uint16_t* y, int C, int Tin, int Tout, int start);
+void add_bf16_gpu(const uint16_t* a, const uint16_t* b, uint16_t* out, size_t n);
+void scale_bf16_gpu(const uint16_t* x, uint16_t* y, size_t n, float s);
+
 // Space-to-depth inverse (DepthToSpaceUpsample shuffle): x [T,H,W,Ctot] with
 // Ctot = C*p1*p2*p3; channel o = ((c*p1+dt)*p2+dh)*p3+dw -> out pos (t*p1+dt, h*p2+dh,
 // w*p3+dw) channel c. drop_first: p1==2 -> shuffled frame 0 dropped (out T = T*p1-1).

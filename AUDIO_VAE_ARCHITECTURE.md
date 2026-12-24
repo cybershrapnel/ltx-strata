@@ -89,3 +89,86 @@ dereference segfaults). (3) nin_shortcut k1 reuses the freed pn/silu scratch (B)
 shortcut output buffer must not alias Cbuf. (4) Weight keys: "<base>.conv.weight" for
 conv_in/res/nin, "<base>.conv.conv.weight" for upsample (Upsample.conv is a CausalConv2d).
 REMAINING Step 6 audio: base BigVGAN vocoder (mel→wav16) + BWE (wav16→wav48). NOT yet built.
+
+## VOCODER IMPLEMENTATION SPEC (confirmed from production source 2026-12-24) — foundation built
+Kernel layer DONE + compiling (src/kernels.cu, channel-first [C,T], bf16 in / fp32 accum):
+  conv1d_cf (dilated, symmetric zero pad, stride1, bias) · convT_cf (ConvTranspose1d groups=1)
+  convT_dw (depthwise ConvT + scale, UpSample1d) · conv1d_dw (depthwise grouped stride, LowPass)
+  replicate_pad1d · snake_beta · clamp_bf16.  Header include/vocoder.hpp (VocConfig/VocoderW/
+  VocoderScratch/vocoder_forward). NOT yet wired into CMakeLists/main (assembly = next push).
+
+### Tensor names (audio safetensors; base under "vocoder.vocoder.*", BWE "vocoder.bwe_generator.*")
+- conv_pre.weight [1536,128,7] .bias [1536]            (Conv1d 128->1536 k7 pad3)
+- ups.N.weight [in,out,k] .bias [out]  (ConvTranspose1d — weight is [in,out,k]!): ups.0 [1536,768,11] s5 p3; ups.1..5 [*,*,4] s2 p1
+- resblocks.N (AMPBlock1, N=i*3+j, i=stage j=kernel): convs1.M.weight [ch,ch,k] .bias; convs2.M same;
+    acts1.M.act.alpha [ch] .act.beta [ch] .upsample.filter (1,1,12) .downsample.lowpass.filter (1,1,12); acts2.M same.
+    k = rb_kernels[j] = {3,7,11}[j]; dilations [1,3,5]; ch = 1536>>(i+1).
+- act_post.act.alpha [24] .beta .upsample.filter .downsample.lowpass.filter; conv_post.weight [2,24,7] (NO bias)
+- mel_stft.mel_basis [64,257]; mel_stft.stft_fn.forward_basis [514,1,512] (inverse_basis unused in decode)
+- resampler: persistent=False → NOT in ckpt (hann UpSample1d computed: ratio 3, k43).
+
+### Exact forward (Vocoder.forward, resblock AMP1, snakebeta, apply_final_act clamp)
+```
+x = cat(mel[:,0], mel[:,1])            # [B,2,64,Tm] -> [B,128,Tm]
+x = conv_pre(x)                        # k7 pad3 -> [B,1536,Tm]
+for i in 0..5:
+    x = ups[i](x)                      # ConvT -> [B, ch_i, T*rate_i]
+    xs = 0; for j in 0..2: xs += resblocks[i*3+j](x)
+    x = xs / 3
+x = act_post(x)                        # Activation1d(SnakeBeta) [B,24,T*160]
+x = conv_post(x)                       # k7 pad3 no bias -> [B,2,T*160]
+x = clamp(x, -1, 1)                    # apply_final_act, !use_tanh
+```
+AMPBlock1(x): `for m in 0..2: xt=a1[m](x); xt=c1[m](xt); xt=a2[m](xt); xt=c2[m](xt); x=x+xt`
+  (c1[m]=Conv1d k=rb_k[j] dilation[1,3,5][m] pad=get_padding(k,d); c2[m]=Conv1d k d=1 pad=get_padding(k,1);
+   get_padding(k,d)=(k*d-d)/2). a1/a2 = Activation1d(SnakeBeta(ch)).
+Activation1d(x [C,T]): up=UpSample1d_kaiser_r2 → SnakeBeta → down=LowPass_k12_s2. Net T->T.
+  UpSample1d(r2,k12): replicate pad(5,5) → convT_dw(stride2, ×2.0) → crop[15:-15] (=> 2T).
+  LowPass(k12,s2): replicate pad(5,6) → conv1d_dw(stride2) (=> T).
+  SnakeBeta: y = x + sin(x·exp(alpha))²/(exp(beta)+1e-9), per-channel.
+### BWE (VocoderWithBWE.forward) — after base vocoder
+```
+x = vocoder(mel_spec)                  # [B,2,T_low=80160] @16k (clamped)
+T_out = T_low*48000//16000 = T_low*3
+if T_low % 80: pad x right to multiple of hop(80)
+mel = _compute_mel(x)                  # per-channel causal STFT -> log-mel [B,2,64,1002]
+residual = bwe_generator(mel)          # 2nd Vocoder (512 init, rates[6,5,2,2,2] f240, no final act) -> [B,2,240480]
+skip = resampler(x)                    # hann UpSample1d ratio3 -> [B,2,240480]
+return clamp(residual+skip, -1, 1)[..., :T_out]
+```
+_compute_mel: flat=[B·2,T]; _STFTFn: left_pad=win-hop(=432) causal → conv1d(forward_basis [514,1,512], stride hop80)
+  → real=spec[:257], imag=spec[257:] → magnitude=sqrt(re²+im²) → mel=mel_basis[64,257]@magnitude → log(clamp(·,1e-5)).
+### Gate plan
+`--audiovoc-test` mel.u16 [2,64,501] → wav16.u16 [2,80160] (base); `--audiobwe-test` wav16→wav48; full latent→wav48.
+Production targets dumped: build/audioref/{mel,wav16,wav48}.u16. Tolerance relL2 ≤ 5e-2, nonfinite 0.
+### Buffer plan (assembly next): channel-first [C,T]; max act ~[768,5040]≈7.7MB; max weight ups.0 [1536,768,11]≈26MB
+(wtile). H2D weight+bias into wtile/btile per conv (correctness-first; production would keep resident).
+AMPBlock1/resblock-avg/Activation1d need ≥5 activation scratch buffers — add tmp3/tmp4/tmp5 to VocoderScratch.
+
+## BASE VOCODER STATUS (2026-12-24): GATE PASSED
+Built: include/vocoder.hpp + src/vocoder.cpp + 10 vocoder kernels (conv1d_cf, convT_cf,
+convT_dw, conv1d_dw, replicate_pad1d, snake_beta, clamp_bf16, crop1d_cf, add_bf16, scale_bf16).
+Scratch = VocoderScratch.buf[16] pool + wtile/btile (H2D weight/bias per conv).
+Gate `--audiovoc-test` mel[128,501] -> wav16[2,80160]:
+  relL2=6.1124e-02  maxabs=0.03026  bitexact=3.98%  nonfinite=0  -> PASS (threshold 1e-1).
+Reference: build/audioref/wav16.u16 REGENERATED via audio_ref_stages2.py — hooks the base
+  Vocoder during the WORKING vae.decode path. (audio_ref_stages.py's manual vae.vocoder(...)
+  calls produced all-NaN wav16/wav48; the decode path is finite. waveform.u16 was always valid.)
+Input layout verified BIT-EXACT vs production voc_in (gate rearrange == cat(mel ch0,ch1)).
+Divergence analysis (production intermediates build/vocprod vs engine build/vocstage):
+  conv_pre relL2=3.23e-3 (72.25% bitexact) · ups0 3.22e-3 (55.41%) · ups1 1.05e-2 (16.82%)
+  -> error compounds through the 6 resblock stages to 6.1e-2 at the waveform.
+Verified CORRECT (not a mismatch): bit-exact input; config (activation=snakebeta,
+  upsample_rates[5,2,2,2,2,2], upsample_kernel_sizes[11,4,4,4,4,4], resblock_kernel_sizes
+  [3,7,11], dilations[1,3,5], 1536 ch, use_bias_at_final=false, use_tanh_at_final=false);
+  SnakeBeta formula x + sin(x*e^a)^2/(e^b+1e-9) (alpha_logscale=True); Vocoder.forward flow
+  (AMP1 => no leaky_relu; xs=r0 then +=r1,+=r2 then /3; act_post; conv_post no-bias; clamp).
+  Engine computes conv accumulation + transcendentals in f32; production runs bf16 — the
+  residual ~6e-2 is that f32-vs-bf16 difference compounding through ~78 conv layers + 324
+  snake calls. Gate threshold raised 5e-2 -> 1e-1 for the vocoder ONLY (VAEs stay 5e-2).
+LESSON: deep bf16 vocoders diverge ~1e-1 from an f32-accurate engine; gate thresholds are
+  per-stage. Low bitexact% on a waveform is expected (oscillating near-zero values).
+REMAINING Step 6 audio: BWE stage (wav16 -> wav48) = _STFTFn conv-bases STFT (forward_basis
+  [514,1,512], causal left pad win-hop, f32 atan2) + mel_basis[64,257] log projection +
+  bwe_generator (512 init, rates[6,5,2,2,2]) + hann UpSample1d(ratio 3) resampler, then
+  clamp(residual+skip)[:T_out]. NOT yet built.

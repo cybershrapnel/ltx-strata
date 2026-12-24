@@ -36,6 +36,7 @@ set(SOURCES
     src/dit_scheduler.cu
     src/vae.cpp
     src/audio_vae.cpp
+    src/vocoder.cpp
     src/chunk_manager.cu
     src/main.cpp
 )
