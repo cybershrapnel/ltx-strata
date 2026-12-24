@@ -249,6 +249,51 @@ PROCESS_OUTPUT (av_model.py:1035 / model.py:1423):
 - Chunking: ref = 16 latent frames < max_pos[0]=20 -> SINGLE window; temporal sliding-window chunking is a
   later feature for longer videos (chunk_manager.cu is currently a 3-line stub).
 
+### 9.3 Step 7c sampler + flow blueprint (traced 2026-12-24)
+
+LTX uses `ModelType.FLOW_AV` -> `class ModelSampling(ModelSamplingAV, CONST)` (model_base.py:158-163).
+
+**Flow math** (comfy/model_sampling.py):
+- **CONST** (86): model predicts VELOCITY v.
+  - `calculate_input(sigma, noise) = noise` (identity).
+  - `calculate_denoised(sigma, v, x) = x - v*sigma`  =>  x0 = x - v*sigma.
+  - `noise_scaling(sigma, noise, x0) = sigma*noise + (1-sigma)*x0`  (forward process; initial latent; x0=0 for t2v).
+  - `inverse_noise_scaling(sigma, latent) = latent/(1-sigma)`.
+- **ModelSamplingDiscreteFlow** (294): `timestep(sigma) = sigma*multiplier` (multiplier=1000);
+  `sigma(timestep) = time_snr_shift(shift, timestep/multiplier)`.
+- **time_snr_shift(alpha, t)** (289): `alpha*t/(1+(alpha-1)*t)` (returns t if alpha==1).
+- **ModelSamplingAV** (338): audio rides the video schedule scaled by `audio_scale = shift/audio_shift`.
+
+**Sampler** = `comfy/k_diffusion/sampling.py:217 sample_euler_ancestral` (KSampler dispatches
+`getattr(k_diffusion_sampling, "sample_"+name)`, samplers.py:1044; LTX sigma is NOT CONST so the generic
+path runs, NOT sample_euler_ancestral_RF):
+```
+for i in range(len(sigmas)-1):
+    v        = model(x, sigmas[i])          # DiT forward -> velocity (latent<->latent wrapper)
+    denoised = x - v*sigmas[i]              # CONST.calculate_denoised
+    sigma_down, sigma_up = get_ancestral_step(sigmas[i], sigmas[i+1], eta=1)
+    if sigma_down == 0:
+        x = denoised
+    else:
+        d  = (x - denoised)/sigmas[i]       # to_d == v
+        dt = sigma_down - sigmas[i]
+        x  = x + d*dt + noise_sampler(sigmas[i], sigmas[i+1])*s_noise*sigma_up
+```
+- `to_d(x,sigma,denoised) = (x-denoised)/sigma` (sampling.py:63).
+- `get_ancestral_step(sf, st, eta)` (68): `sigma_up = min(st, eta*sqrt(st^2*(sf^2-st^2)/sf^2))`,
+  `sigma_down = sqrt(st^2 - sigma_up^2)`; eta=0 -> (st, 0).
+- `default_noise_sampler(x, seed)` (78): seeded `torch.randn(x.size(), generator=generator)`;
+  **bit-exactness hinges on reproducing torch's seeded RNG** (the crux of 7c-2/7c-3).
+- Model call: `model(x, sigma)` = CFGGuider(cfg=1.0) -> predict_noise -> calculate_denoised -> x0.
+
+**Output path** (per step, after the 48-block loop): video `model.py:1423 _process_output` =
+`scale_shift_table + embedded_timestep` -> shift/scale -> `norm_out` LayerNorm -> `x*(1+scale)+shift`
+-> `proj_out` Linear(4096->128) -> unpatchify. Audio mirrors (`audio_norm_out`/`audio_proj_out`, 2048->128).
+The DiT output is the VELOCITY; the sampler converts to x0 via CONST.
+
+**Sub-steps:** 7c-1 latent<->token wrapper (patchify + output adaLN/proj_out + unpatchify);
+7c-2 euler_ancestral sampler + flow + seeded noise; 7c-3 production dump (initial+final latent) + gate.
+
 ## 10. Engine mapping (ltx-strata)
 
 - Stream blocks N+1 dequant (slot_prefetch) while block N computes (slot_compute) — Q5_K/Q6_K/Q4_K dequant kernels DONE.
