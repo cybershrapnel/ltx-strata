@@ -257,6 +257,14 @@ PROCESS_OUTPUT (av_model.py:1035 / model.py:1423):
     rebuild differs from dump5d v_pe by only 1 bf16 ULP, maxabs 0.0039, 0 structural) + the refine noise
     indexing (fresh per-sampler generator, draw_index = step). See "8c-1 DONE" below.
   - 8c-2. Full latent pipeline: engine base sampler -> upscale -> concat base audio -> engine refine.
+    **Handoff root-caused + noise verified (2026-12-24).** The refine sampler's input `x` is NOT the clean
+    upscaled latent: comfy `KSAMPLER.sample` builds it via `noise_scaling(sigmas[0], noise, latent_image)`
+    (samplers.py:1004->1016) and LTXV uses the CONST model_sampling, `noise_scaling(s,n,lat) = s*n + (1-s)*lat`
+    (model_sampling.py:94). So refine `x_in = 0.8025*noise + 0.1975*concat(normalize(up_out), base_audio)` —
+    verified in Python vs dump6d `traj_c1_x_in` (relL2 3.2e-4; audio 3.2e-8 bit-exact, video 3.3e-4 from bf16
+    up_out). `initial_noise_packed_f32_sz` generalized to the refine AV shape (video 786432 + audio 16128, one
+    shared MT generator, video first); `--rng-refine-test` gate PASS bit-exact (0/802560). Remaining: wire
+    un_normalize -> upscale -> normalize -> concat -> noise_scaling -> refine into one command.
   - 8c-3. Decode-chain wiring (video VAE + audio VAE/vocoder/BWE) to frames/wav.
 - Chunking: ref = 16 latent frames < max_pos[0]=20 -> SINGLE window; temporal sliding-window chunking is a
   later feature for longer videos (chunk_manager.cu is currently a 3-line stub).
