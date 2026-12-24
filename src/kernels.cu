@@ -1314,6 +1314,88 @@ void scale_bf16_gpu(const uint16_t* x, uint16_t* y, size_t n, float s) {
     k_scale_bf16<<<blocks < 65535 ? blocks : 65535, 256>>>(x, y, n, s);
 }
 
+// ---------------- BWE kernels ----------------
+
+// Causal STFT as strided conv with loaded DFT×Hann bases (in=1, out=n_out, groups=1).
+// x [C,T]; basis [n_out, nfft] row-major; y [C, n_out, n_frames]:
+//   y[c,f,o] = Σ_k basis[f,k] · xp[c, o*hop+k], xp = zero LEFT pad (left_pad). f32 accum.
+__global__ void k_stft_conv(const uint16_t* __restrict__ x, const uint16_t* __restrict__ basis,
+                            uint16_t* __restrict__ y, int C, int T, int n_frames,
+                            int hop, int nfft, int left_pad, int n_out) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t total = (size_t)C * n_out * n_frames;
+    if (idx >= total) return;
+    const int o = (int)(idx % n_frames);
+    const int f = (int)((idx / n_frames) % n_out);
+    const int c = (int)(idx / ((size_t)n_frames * n_out));
+    float acc = 0.f;
+    const uint16_t* xr = x + (size_t)c * T;
+    const uint16_t* br = basis + (size_t)f * nfft;
+    const int base = o * hop;
+    for (int k = 0; k < nfft; ++k) {
+        const int t = base + k;
+        if (t < left_pad) continue;                 // causal zero left pad
+        acc += d_bf2f(br[k]) * d_bf2f(xr[t - left_pad]);
+    }
+    y[idx] = d_f2bf(acc);
+}
+void stft_conv_gpu(const uint16_t* x, const uint16_t* basis, uint16_t* y,
+                   int C, int T, int n_frames, int hop, int nfft, int left_pad, int n_out) {
+    const size_t total = (size_t)C * n_out * n_frames;
+    const int blocks = (int)((total + 255) / 256);
+    k_stft_conv<<<blocks < 65535 ? blocks : 65535, 256>>>(x, basis, y, C, T, n_frames, hop, nfft, left_pad, n_out);
+}
+
+// mag[c,f,o] = sqrt(re²+im²); re=spec[c,f,o], im=spec[c,f+n_freqs,o] (layout [C, 2*n_freqs, F]).
+// Per-op bf16 rounding to match torch bf16 elementwise semantics (round after mul/add/sqrt).
+__global__ void k_magnitude(const uint16_t* __restrict__ spec, uint16_t* __restrict__ mag,
+                            int C, int n_freqs, int n_frames) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t total = (size_t)C * n_freqs * n_frames;
+    if (idx >= total) return;
+    const int o = (int)(idx % n_frames);
+    const int f = (int)((idx / n_frames) % n_freqs);
+    const int c = (int)(idx / ((size_t)n_frames * n_freqs));
+    const size_t row = (size_t)c * (2 * n_freqs) * n_frames;
+    const float re = d_bf2f(spec[row + (size_t)f * n_frames + o]);
+    const float im = d_bf2f(spec[row + (size_t)(f + n_freqs) * n_frames + o]);
+    const float r2 = d_bf2f(d_f2bf(re * re));
+    const float i2 = d_bf2f(d_f2bf(im * im));
+    const float s  = d_bf2f(d_f2bf(r2 + i2));
+    mag[idx] = d_f2bf(sqrtf(s));
+}
+void magnitude_gpu(const uint16_t* spec, uint16_t* mag, int C, int n_freqs, int n_frames) {
+    const size_t total = (size_t)C * n_freqs * n_frames;
+    const int blocks = (int)((total + 255) / 256);
+    k_magnitude<<<blocks < 65535 ? blocks : 65535, 256>>>(spec, mag, C, n_freqs, n_frames);
+}
+
+// out[c,m,o] = log(max(mel, 1e-5)); mel = Σ_f mel_basis[m,f]·mag[c,f,o] (f32 accum -> bf16).
+// mag [C, n_freqs, F]; mel_basis [n_mel, n_freqs]; out [C, n_mel, F].
+__global__ void k_mel_proj_log(const uint16_t* __restrict__ mag, const uint16_t* __restrict__ basis,
+                               uint16_t* __restrict__ out, int C, int n_mel, int n_freqs, int n_frames) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t total = (size_t)C * n_mel * n_frames;
+    if (idx >= total) return;
+    const int o = (int)(idx % n_frames);
+    const int m = (int)((idx / n_frames) % n_mel);
+    const int c = (int)(idx / ((size_t)n_frames * n_mel));
+    float acc = 0.f;
+    const uint16_t* mr = mag + (size_t)c * n_freqs * n_frames;
+    const uint16_t* br = basis + (size_t)m * n_freqs;
+    for (int f = 0; f < n_freqs; ++f)
+        acc += d_bf2f(br[f]) * d_bf2f(mr[(size_t)f * n_frames + o]);
+    float mel = d_bf2f(d_f2bf(acc));               // matmul output rounds to bf16
+    if (mel < 1e-5f) mel = 1e-5f;                  // clamp(min=1e-5)
+    out[idx] = d_f2bf(logf(mel));
+}
+void mel_proj_log_gpu(const uint16_t* mag, const uint16_t* mel_basis, uint16_t* out,
+                      int C, int n_mel, int n_freqs, int n_frames) {
+    const size_t total = (size_t)C * n_mel * n_frames;
+    const int blocks = (int)((total + 255) / 256);
+    k_mel_proj_log<<<blocks < 65535 ? blocks : 65535, 256>>>(mag, mel_basis, out, C, n_mel, n_freqs, n_frames);
+}
+
 __global__ void k_d2s_shuffle(const uint16_t* __restrict__ x, uint16_t* __restrict__ out,
                               size_t T, size_t H, size_t W, size_t Ctot,
                               size_t p1, size_t p2, size_t p3, int drop) {

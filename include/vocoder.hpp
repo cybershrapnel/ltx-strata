@@ -44,14 +44,14 @@ struct VocoderW {
     // BWE-only (empty for base):
     VaeRef stft_fwd_basis;                   // (n_freqs*2, 1, n_fft)
     VaeRef mel_basis;                        // (n_mels, n_freqs)
-    VaeRef resample_filter;                  // hann UpSample1d (1,1,k)
+    std::vector<uint16_t> resample_filter;   // hann UpSample1d(ratio) bf16 — host-computed (persistent=False)
     int stft_hop = 0, stft_nfft = 0, stft_nfreqs = 0, stft_nmel = 0;
     int bwe_ratio = 0;                       // out_rate / in_rate
     bool is_bwe = false;
 
-    // Load base vocoder (prefix "vocoder."). Returns OK or ERR_INVALID_SHAPE.
+    // Load base vocoder (prefix "vocoder.vocoder."). Returns OK or ERR_INVALID_SHAPE.
     ErrorCode load(const SafetensorsFile& st);
-    // Load BWE generator + mel_stft + resampler (same file, vocoder.* keys).
+    // Load BWE generator (prefix "vocoder.bwe_generator.") + mel_stft bases + hann resampler.
     ErrorCode load_bwe(const SafetensorsFile& st);
 };
 
@@ -72,5 +72,15 @@ ErrorCode vocoder_forward(const VocoderW& w, VocoderScratch& sc,
 
 // Output wav time for a base-vocoder forward.
 inline size_t vocoder_out_len(const VocConfig& c, size_t Tm) { return Tm * (size_t)c.upsample_factor; }
+
+// ---------------- BWE stages (channel-first [C,T] bf16) ----------------
+// Causal log-mel from waveform: wav16 [C,T] -> mel_out [C, n_mel, F],
+//   F = (T - hop)/hop + 1  (left pad = nfft - hop, conv stride hop, kernel nfft).
+ErrorCode bwe_mel_forward(const VocoderW& w, VocoderScratch& sc,
+                          const uint16_t* wav16, int C, int T, uint16_t* mel_out);
+// Hann UpSample1d resampler: wav16 [C,T] -> skip_out [C, T*bwe_ratio].
+//   replicate pad(w) -> convT_dw(k, stride=ratio, scale=ratio) -> crop[pad_left:-pad_right].
+ErrorCode bwe_resampler_forward(const VocoderW& w, VocoderScratch& sc,
+                                const uint16_t* wav16, int C, int T, uint16_t* skip_out);
 
 } // namespace ltx_strata

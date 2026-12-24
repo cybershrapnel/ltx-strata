@@ -171,6 +171,12 @@ void clamp_bf16_gpu(const uint16_t* x, uint16_t* y, size_t n, float lo, float hi
 void crop1d_cf_gpu(const uint16_t* x, uint16_t* y, int C, int Tin, int Tout, int start);
 void add_bf16_gpu(const uint16_t* a, const uint16_t* b, uint16_t* out, size_t n);
 void scale_bf16_gpu(const uint16_t* x, uint16_t* y, size_t n, float s);
+// BWE: causal STFT conv (in=1, out=n_out, stride hop, zero left pad) + magnitude + log-mel proj.
+void stft_conv_gpu(const uint16_t* x, const uint16_t* basis, uint16_t* y,
+                   int C, int T, int n_frames, int hop, int nfft, int left_pad, int n_out);
+void magnitude_gpu(const uint16_t* spec, uint16_t* mag, int C, int n_freqs, int n_frames);
+void mel_proj_log_gpu(const uint16_t* mag, const uint16_t* mel_basis, uint16_t* out,
+                      int C, int n_mel, int n_freqs, int n_frames);
 
 // Space-to-depth inverse (DepthToSpaceUpsample shuffle): x [T,H,W,Ctot] with
 // Ctot = C*p1*p2*p3; channel o = ((c*p1+dt)*p2+dh)*p3+dw -> out pos (t*p1+dt, h*p2+dh,

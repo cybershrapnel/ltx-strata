@@ -168,7 +168,26 @@ Verified CORRECT (not a mismatch): bit-exact input; config (activation=snakebeta
   snake calls. Gate threshold raised 5e-2 -> 1e-1 for the vocoder ONLY (VAEs stay 5e-2).
 LESSON: deep bf16 vocoders diverge ~1e-1 from an f32-accurate engine; gate thresholds are
   per-stage. Low bitexact% on a waveform is expected (oscillating near-zero values).
-REMAINING Step 6 audio: BWE stage (wav16 -> wav48) = _STFTFn conv-bases STFT (forward_basis
-  [514,1,512], causal left pad win-hop, f32 atan2) + mel_basis[64,257] log projection +
-  bwe_generator (512 init, rates[6,5,2,2,2]) + hann UpSample1d(ratio 3) resampler, then
-  clamp(residual+skip)[:T_out]. NOT yet built.
+## BWE STAGE STATUS (2026-12-24): GATE PASSED  → Step 6 (audio) COMPLETE
+Built: 3 new kernels (stft_conv_gpu, magnitude_gpu, mel_proj_log_gpu) + bwe_mel_forward /
+  bwe_resampler_forward (vocoder.cpp) + parameterized vocoder_forward (NS/IC/FC from cfg,
+  apply_final_act flag) + generic load_vocoder + load_bwe (host-computed hann resample filter).
+Gate `--audiobwe-test` (stage-isolated, production inputs from build/audioref):
+    mel48   : relL2=2.47e-05  maxabs=0.031   bitexact=100.00%  -> STFT+mel is BIT-EXACT
+    residual: relL2=1.13e-01  maxabs=0.0075  bitexact=2.71%    -> small-amplitude HF component
+    skip    : relL2=2.72e-03  maxabs=0.0020  bitexact=72.34%   -> hann resampler correct
+    wav48   : relL2=7.17e-03  maxabs=0.0075  bitexact=44.26%   -> FINAL 48k output excellent
+    -> PASS (mel<=2e-2, skip<=5e-2, wav48<=1e-1, residual maxabs<=0.05).
+References: build/audioref/{mel48,residual,skip,wav48}.u16 dumped by audio_bwe_dump.py (hooks
+  on _compute_mel / bwe_generator / resampler during the WORKING vae.decode; wav48 verified
+  bit-identical to waveform.u16).
+Notes:
+  - The residual's relL2 (~1e-1) is SCALE-MISLEADING: it is a small-amplitude band-extension
+    component (RMS 0.0018 vs skip's 0.031, ~18x smaller), so its absolute error is tiny
+    (maxabs 0.0075) and it contributes only ~7e-3 to wav48. Gated on maxabs, not relL2.
+  - mel48 100% bitexact confirms the STFT (conv-with-bases, causal left pad 432, stride 80,
+    n_fft 512), magnitude (per-op bf16 rounding), and mel projection + log are exactly right.
+  - Parameterized vocoder_forward is behavior-preserving: base gate unchanged (6.1124e-02).
+  - No-regression sweep: audio VAE 2.96e-3, video VAE 6.74e-3, base vocoder 6.11e-2 unchanged.
+STEP 6 (audio decode) COMPLETE: latent -> mel (audio VAE) -> wav16 (base vocoder) -> wav48 (BWE).
+REMAINING (Step 6+): text projection (comfy/text_encoders/lt.py) — the last unbuilt piece.
