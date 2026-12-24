@@ -249,8 +249,15 @@ PROCESS_OUTPUT (av_model.py:1035 / model.py:1423):
   safetensors unreadable by kernels) + conv3d ZERO temporal padding (torch Conv3d parity, not the VAE's
   replicate-edge). See "8a DONE" below.
 - **8b.** ffmpeg mux (VideoVAE frames + BWE wav48 -> mp4).
-- **8c.** End-to-end: text -> base sample -> upscale -> refine sample -> video/audio VAE -> vocoder/BWE ->
+- **8c. IN PROGRESS** — End-to-end: text -> base sample -> upscale -> refine sample -> video/audio VAE -> vocoder/BWE ->
   mux; validate vs ref_ltx23_121f.mp4 (same seed => near-bit-exact latent; decode chain already gated).
+  - **8c-1. DONE** (`--refine-test` in main.cpp): refine-stage replay — 3 steps at the upscaled geometry
+    (Tv=6144, F16 H16 W24), freshly-built rope PE, dumped refine input (dump6d traj_c1_x_in) — PASS vs
+    production traj_c1 (final relL2 **8.68e-3**, thr 5e-2). Also proves the PE-build H/W convention (base-PE
+    rebuild differs from dump5d v_pe by only 1 bf16 ULP, maxabs 0.0039, 0 structural) + the refine noise
+    indexing (fresh per-sampler generator, draw_index = step). See "8c-1 DONE" below.
+  - 8c-2. Full latent pipeline: engine base sampler -> upscale -> concat base audio -> engine refine.
+  - 8c-3. Decode-chain wiring (video VAE + audio VAE/vocoder/BWE) to frames/wav.
 - Chunking: ref = 16 latent frames < max_pos[0]=20 -> SINGLE window; temporal sliding-window chunking is a
   later feature for longer videos (chunk_manager.cu is currently a 3-line stub).
 
@@ -438,6 +445,29 @@ The central 7c risk (reproducing production's seeded RNG) is resolved on both st
 - **Gate (`--ups-test`)**: engine vs up_out **relL2 2.53e-2** (maxabs 0.047, no non-finite; thr 5e-2).
   Intermediate stages accumulate bf16/GroupNorm error (pre-res 8e-2, post-res 1.15e-1) but the final output
   lands at 2.53e-2 — under threshold, consistent with the sampler's 2.92e-2.
+
+**8c-1 DONE (2026-12-24) — refine-stage replay (`--refine-test`): PASS (final relL2 8.68e-3, thr 5e-2).**
+- **What**: replays the production refine sampler (call 1) — 3 steps, sigmas [0.8025, 0.6332, 0.3425, 0.0],
+  upscaled geometry Tv=6144 (F=16, H=16, W=24), NPACK=802560 (video 786432 + audio 16128) — starting from the
+  dumped refine input (dump6d `traj_c1_x_in`) and comparing each step vs `traj_c1_x0/x1/x2`.
+- **Result**: step0 2.47e-3 -> step1 6.71e-3 -> step2 **8.68e-3** (maxabs 0.085, no non-finite). sigma schedule
+  bit-exact. The refine stage is fully reproduced from the dumped input.
+- **PE-build convention PROVEN**: the gate first rebuilds the BASE video PE (`pe_build_video` F16 H8 W12) and
+  diffs it vs the dumped dump5d `v_pe`. Mismatch is 4.85% of elements but **maxabs 0.0039 = 1 bf16 ULP, 0 values
+  > 0.02** => pure bf16 rounding (the dump was captured on a different GPU's cosf/sinf), NOT a geometry error.
+  This pins the convention: SchedGeometry H/W == latent H/W (refine uses H=16, W=24), and the rope is built
+  correctly for arbitrary geometry. (The 5c sched gate only dumped the PE; this is the first production diff.)
+- **Refine noise indexing CONFIRMED**: each SamplerCustomAdvanced gets a FRESH generator (comfy `prepare_noise`
+  re-seeds per call), so the refine uses `ltx_noise_cuda(802560, seed=42, draw_index=step)` with step=0..2 —
+  not a continuation of the base's 0..7. Verified by the matching trajectory.
+- **Contexts reused unchanged**: dump5d `v_context`/`a_context` (Tp=1024) feed the refine DiT as-is (text
+  conditioning is geometry-independent); no separate refine conditioning dump needed.
+- **Refine PE built, not dumped**: `pe_build_video/audio/cross_video(SchedGeometry{F16,H16,W24,Ta126,fps24})`;
+  AV cross-a aliases the audio-self buffer. DiT scratch at Tv=6144 is ~1.3 GB (scores=Tv^2 fp32, ada_v 14*Tv*4096)
+  — fits the 12 GB card with weights streamed per-GEMM.
+- **Gate (`--refine-test <dump5d> <dump6d> <gguf>`)**: PASS (final relL2 8.68e-3). This de-risks 8c-2: the two
+  sampler stages (base 7c-3 @ 2.92e-2, refine 8c-1 @ 8.68e-3) + the upscaler (8a @ 2.53e-2) are all validated;
+  8c-2 only has to chain them (base -> upscale -> concat audio -> refine) and 8c-3 wire the decode chain.
 
 ## 10. Engine mapping (ltx-strata)
 
