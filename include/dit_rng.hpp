@@ -59,4 +59,11 @@ void initial_noise_bf16(uint16_t* out_v, uint16_t* out_a, uint32_t seed);
 //                                       the production traj_c0_x_in dump)
 void initial_noise_packed_f32(float* x_init, uint32_t seed);
 
+// Generalized: draw nv video randn values then na audio randn values from ONE
+// shared MT generator (seed), packing [video|audio] f32 into x_init. Used for
+// the refine stage, whose nested AV latent is video 786432 + audio 16128
+// (base is 196608 + 16128). Mirrors comfy prepare_noise's per-stream draw on a
+// single torch.manual_seed(seed) generator, video stream first.
+void initial_noise_packed_f32_sz(float* x_init, size_t nv, size_t na, uint32_t seed);
+
 } // namespace ltx

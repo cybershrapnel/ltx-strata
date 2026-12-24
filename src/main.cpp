@@ -3196,6 +3196,42 @@ int refine_test_cmd(const std::string& d5, const std::string& d6, const std::str
     return all_ok ? 0 : 1;
 }
 
+// ---------------------------------------------------------------- 8c-2 ------
+// rng_refine_test_cmd — validate that the engine's refine-stage initial noise is
+// bit-exact vs production comfy prepare_noise for the refine AV shape.
+//
+// Production: refine SamplerCustomAdvanced calls prepare_noise(refine_latent, 42)
+// which draws video randn (786432) then audio randn (16128) from ONE shared
+// torch.manual_seed(42) CPU generator. The engine must reproduce this exactly
+// (MT19937 + NormalFill16), then the sampler's x is built via the CONST
+// noise_scaling: x = sigma0*noise + (1-sigma0)*latent_image (sigma0=0.8025).
+// This gate checks the noise half bit-exact against a torch-dumped reference.
+//
+// argv[2] = path to ref_refine_noise.f32 (802560 f32, torch-dumped).
+int rng_refine_test_cmd(const std::string& ref_noise_path) {
+    const size_t NV = 786432, NA = 16128, N = NV + NA;
+    std::vector<float> noise(N), ref(N);
+    ltx::initial_noise_packed_f32_sz(noise.data(), NV, NA, 42);
+    FILE* f = std::fopen(ref_noise_path.c_str(), "rb");
+    if (!f) { std::printf("rng-refine-test: cannot open %s\n", ref_noise_path.c_str()); return 1; }
+    size_t rd = std::fread(ref.data(), sizeof(float), N, f);
+    std::fclose(f);
+    if (rd != N) { std::printf("rng-refine-test: ref read %zu != %zu elems\n", rd, N); return 1; }
+    size_t mism = 0; double maxabs = 0;
+    for (size_t i = 0; i < N; i++) {
+        if (noise[i] != ref[i]) {
+            mism++;
+            double d = std::fabs((double)noise[i] - (double)ref[i]);
+            if (d > maxabs) maxabs = d;
+        }
+    }
+    std::printf("refine initial noise (engine vs torch prepare_noise, seed 42): mismatches=%zu/%zu maxabs=%.4e\n",
+                mism, N, maxabs);
+    bool ok = (mism == 0);
+    std::printf("RNG-REFINE (8c-2 noise): %s\n", ok ? "PASS (bit-exact)" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) return usage();
     std::string mode = argv[1];
@@ -3243,6 +3279,8 @@ int main(int argc, char** argv) {
         return ups_test_cmd(argv[2], argv[3]);
     if (mode == "--refine-test" && argc > 4)
         return refine_test_cmd(argv[2], argv[3], argv[4]);
+    if (mode == "--rng-refine-test" && argc > 2)
+        return rng_refine_test_cmd(argv[2]);
     if (mode == "--kops-test" && argc > 2)
         return kops_test_cmd(argv[2]);
     if (mode == "--nvfp4-dequant" && argc > 4)

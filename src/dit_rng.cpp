@@ -190,14 +190,18 @@ void initial_noise_bf16(uint16_t* out_v, uint16_t* out_a, uint32_t seed) {
     for (size_t i = 0; i < 16128; i++) out_a[i] = f2bf_rne(buf[i]);
 }
 
-void initial_noise_packed_f32(float* x_init, uint32_t seed) {
+void initial_noise_packed_f32_sz(float* x_init, size_t nv, size_t na, uint32_t seed) {
     MtState s;
     mt_seed(s, seed);
-    std::vector<float> buf(196608);
-    torch_cpu_randn_f32(s, buf.data(), 196608);
-    std::memcpy(x_init, buf.data(), 196608 * 4);
-    torch_cpu_randn_f32(s, buf.data(), 16128);
-    std::memcpy(x_init + 196608, buf.data(), 16128 * 4);
+    std::vector<float> buf(nv > na ? nv : na);
+    torch_cpu_randn_f32(s, buf.data(), nv);
+    std::memcpy(x_init, buf.data(), nv * 4);
+    torch_cpu_randn_f32(s, buf.data(), na);
+    std::memcpy(x_init + nv, buf.data(), na * 4);
+}
+
+void initial_noise_packed_f32(float* x_init, uint32_t seed) {
+    initial_noise_packed_f32_sz(x_init, 196608, 16128, seed);
 }
 
 }  // namespace ltx
