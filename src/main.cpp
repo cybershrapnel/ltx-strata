@@ -8,6 +8,7 @@
 #include "kernels.hpp"
 #include "nvfp4.hpp"
 #include "dit_block.hpp"
+#include "connector.hpp"
 #include "scheduler.hpp"
 #include "vae.hpp"
 #include "audio_vae.hpp"
@@ -2739,6 +2740,142 @@ int traj_test_cmd(const std::string& d5, const std::string& d6, const std::strin
     return all_ok ? 0 : 1;
 }
 
+// ============================================================================
+// --conn-test: 7d embeddings-connector gate. Loads the production conditioning
+// (build/dump7d/cond_in.u16 [1,350,6144] bf16), register-pads to 1024 host-side,
+// runs connector_forward, and compares vs the dumped connector output
+// (build/dump7d/cond_out.u16 [1,1024,6144]) + cross-checks vs the dump5d
+// v_context/a_context (the DiT inputs). Usage: --conn-test <gguf> <dump7d> <dump5d>
+// ============================================================================
+int conn_test_cmd(const std::string& gguf, const std::string& d7, const std::string& d5) {
+    using namespace ltx_strata;
+    const int S_in = 350, S_out = 1024, CV = 4096, CA = 2048, CP = CV + CA;  // 6144
+    auto load_u16 = [&](const std::string& path, std::vector<uint16_t>& out) -> bool {
+        FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) { std::printf("load FAIL %s\n", path.c_str()); return false; }
+        std::fseek(f, 0, SEEK_END); long sz = std::ftell(f); std::fseek(f, 0, SEEK_SET);
+        out.resize((size_t)sz / 2);
+        size_t rd = std::fread(out.data(), 2, out.size(), f); std::fclose(f);
+        return rd == out.size();
+    };
+    std::vector<uint16_t> cond_in, cond_out;
+    if (!load_u16(d7 + "/cond_in.u16", cond_in)) return 1;
+    if (!load_u16(d7 + "/cond_out.u16", cond_out)) return 1;
+    if (cond_in.size() != (size_t)S_in * CP || cond_out.size() != (size_t)S_out * CP) {
+        std::printf("cond size mismatch: in %zu out %zu\n", cond_in.size(), cond_out.size());
+        return 1;
+    }
+    std::printf("cond_in [%d,%d]  cond_out [%d,%d]  (bf16)\n", S_in, CP, S_out, CP);
+
+    // ---- GGUF + connector weights ----
+    GGUFFile g;
+    if (g.open(gguf) != GgufStatus::OK) { std::printf("gguf open FAIL\n"); return 1; }
+    ConnectorW cw;
+    if (resolve_connector_weights(g, cw) != ErrorCode::OK) return 1;
+    std::printf("connector weights resolved (8+8 blocks + registers)\n");
+
+    // ---- registers (f32 [128, inner]) -> bf16 ----
+    auto load_reg = [&](const char* name, size_t inner, std::vector<uint16_t>& reg) -> bool {
+        const GGUFTensorInfo* t = g.find_tensor(name);
+        if (!t || t->type != GGUF_F32) { std::printf("register %s missing/not-f32\n", name); return false; }
+        const float* src = (const float*)g.tensor_data(*t);
+        size_t ne = (size_t)128 * inner;
+        reg.resize(ne);
+        for (size_t i = 0; i < ne; i++) reg[i] = ltx::f32_to_bf16_rne(src[i]);
+        return true;
+    };
+    std::vector<uint16_t> reg_v, reg_a;
+    if (!load_reg("video_embeddings_connector.learnable_registers", CV, reg_v)) return 1;
+    if (!load_reg("audio_embeddings_connector.learnable_registers", CA, reg_a)) return 1;
+
+    // ---- host-side split + register pad ----
+    std::vector<uint16_t> vid_pad((size_t)S_out * CV), aud_pad((size_t)S_out * CA);
+    for (int s = 0; s < S_in; s++) {
+        for (int d = 0; d < CV; d++) vid_pad[(size_t)s * CV + d] = cond_in[(size_t)s * CP + d];
+        for (int d = 0; d < CA; d++) aud_pad[(size_t)s * CA + d] = cond_in[(size_t)s * CP + CV + d];
+    }
+    for (int s = S_in; s < S_out; s++) {
+        for (int d = 0; d < CV; d++) vid_pad[(size_t)s * CV + d] = reg_v[(size_t)(s % 128) * CV + d];
+        for (int d = 0; d < CA; d++) aud_pad[(size_t)s * CA + d] = reg_a[(size_t)(s % 128) * CA + d];
+    }
+    std::printf("register-padded: vid [%d,%d] aud [%d,%d]\n", S_out, CV, S_out, CA);
+
+    // ---- rope ----
+    uint16_t *rope_v = nullptr, *rope_a = nullptr;
+    if (build_connector_rope(S_out, &rope_v, &rope_a) != ErrorCode::OK) { std::printf("rope FAIL\n"); return 1; }
+
+    // ---- scratch (DitBlockAct sized for T=1024) ----
+    if (lt_init_workspace(64ull * 1024 * 1024) != KernelStatus::OK) { std::printf("lt ws FAIL\n"); return 1; }
+    DitBlockAct act{};
+    const size_t work_n = (size_t)S_out * 32768, scores_n = (size_t)S_out * S_out;
+    const size_t raw_n = 64u * 1024 * 1024, wtile_n = (size_t)16384 * CV, btile_n = 32768;
+    if (cudaMalloc((void**)&act.work, work_n * 2) || cudaMalloc((void**)&act.scores, scores_n * 4) ||
+        cudaMalloc((void**)&act.probs, scores_n * 2) || cudaMalloc(&act.raw, raw_n) ||
+        cudaMalloc((void**)&act.wtile, wtile_n * 2) || cudaMalloc((void**)&act.btile, btile_n * 2)) {
+        std::printf("scratch alloc FAIL\n"); return 1;
+    }
+    act.work_elems = work_n; act.scores_elems = scores_n; act.probs_elems = scores_n;
+    act.raw_bytes = raw_n; act.wtile_elems = wtile_n; act.btile_elems = btile_n;
+
+    // ---- H2D + run ----
+    uint16_t *d_vid = nullptr, *d_aud = nullptr;
+    cudaMalloc((void**)&d_vid, (size_t)S_out * CV * 2);
+    cudaMalloc((void**)&d_aud, (size_t)S_out * CA * 2);
+    cudaMemcpy(d_vid, vid_pad.data(), (size_t)S_out * CV * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_aud, aud_pad.data(), (size_t)S_out * CA * 2, cudaMemcpyHostToDevice);
+    std::printf("running connector (8+8 blocks) ...\n");
+    ErrorCode rc = connector_forward(cw, d_vid, d_aud, S_out, rope_v, rope_a, act);
+    std::printf("connector_forward: %d (%s)\n", (int)rc, rc == ErrorCode::OK ? "OK" : "FAIL");
+    if (rc != ErrorCode::OK) return 1;
+
+    std::vector<uint16_t> out_v((size_t)S_out * CV), out_a((size_t)S_out * CA);
+    cudaMemcpy(out_v.data(), d_vid, (size_t)S_out * CV * 2, cudaMemcpyDeviceToHost);
+    cudaMemcpy(out_a.data(), d_aud, (size_t)S_out * CA * 2, cudaMemcpyDeviceToHost);
+
+    // ---- compare vs cond_out (cat of engine out_v|out_a) ----
+    auto f32of = [](uint16_t b) -> float { uint32_t u = (uint32_t)b << 16; float v; std::memcpy(&v, &u, 4); return v; };
+    auto cmp = [&](const char* tag, const std::vector<uint16_t>& mine, const std::vector<uint16_t>& ref) -> double {
+        double num = 0, den = 0, mx = 0; size_t be = 0, nf = 0;
+        for (size_t i = 0; i < mine.size(); i++) {
+            float x = f32of(mine[i]), y = f32of(ref[i]);
+            if (!std::isfinite(x) || !std::isfinite(y)) { ++nf; continue; }
+            double d = x - y; num += d * d; den += (double)y * y;
+            if (std::fabs(d) > mx) mx = std::fabs(d);
+            if (mine[i] == ref[i]) ++be;
+        }
+        double rel = den > 0 ? std::sqrt(num / den) : 0.0;
+        std::printf("%-26s relL2=%.4e maxabs=%.4g bitexact=%.2f%% nonfinite=%zu\n",
+                    tag, rel, mx, 100.0 * (double)be / (double)mine.size(), nf);
+        return rel;
+    };
+    // engine cat [S_out, 6144]
+    std::vector<uint16_t> eng_cat((size_t)S_out * CP);
+    for (int s = 0; s < S_out; s++) {
+        for (int d = 0; d < CV; d++) eng_cat[(size_t)s * CP + d] = out_v[(size_t)s * CV + d];
+        for (int d = 0; d < CA; d++) eng_cat[(size_t)s * CP + CV + d] = out_a[(size_t)s * CA + d];
+    }
+    double rel_main = cmp("connector vs cond_out", eng_cat, cond_out);
+    // cross-check: cond_out halves vs dump5d v_context/a_context
+    std::vector<uint16_t> vctx, actx;
+    bool have5d = load_u16(d5 + "/v_context.u16", vctx) && load_u16(d5 + "/a_context.u16", actx);
+    double rel_x = 0;
+    if (have5d && vctx.size() == (size_t)S_out * CV && actx.size() == (size_t)S_out * CA) {
+        std::vector<uint16_t> ref_v((size_t)S_out * CV), ref_a((size_t)S_out * CA);
+        for (int s = 0; s < S_out; s++) {
+            for (int d = 0; d < CV; d++) ref_v[(size_t)s * CV + d] = cond_out[(size_t)s * CP + d];
+            for (int d = 0; d < CA; d++) ref_a[(size_t)s * CA + d] = cond_out[(size_t)s * CP + CV + d];
+        }
+        double r1 = cmp("cond_out vs v_context(5d)", ref_v, vctx);
+        double r2 = cmp("cond_out vs a_context(5d)", ref_a, actx);
+        rel_x = std::max(r1, r2);
+    } else {
+        std::printf("(dump5d v_context/a_context not available for cross-check)\n");
+    }
+    bool ok = (rel_main <= 5e-2);
+    std::printf("CONN (7d): %s (relL2=%.4e, thr 5e-2)\n", ok ? "PASS" : "FAIL", rel_main);
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) return usage();
     std::string mode = argv[1];
@@ -2780,6 +2917,8 @@ int main(int argc, char** argv) {
         return sampler_test_cmd(argv[2]);
     if (mode == "--traj-test" && argc > 4)
         return traj_test_cmd(argv[2], argv[3], argv[4]);
+    if (mode == "--conn-test" && argc > 4)
+        return conn_test_cmd(argv[2], argv[3], argv[4]);
     if (mode == "--kops-test" && argc > 2)
         return kops_test_cmd(argv[2]);
     if (mode == "--nvfp4-dequant" && argc > 4)

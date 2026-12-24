@@ -37,14 +37,17 @@
 
 #include "dit_block.hpp"
 
+#include "connector.hpp"
 #include "gguf.hpp"
 #include "kernels.hpp"
+#include "scheduler.hpp"  // freq_indices + pe_finalize (connector 1D rope)
 
 #include <cuda_runtime.h>
 
 #include <cmath>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 namespace ltx_strata {
 
@@ -405,6 +408,122 @@ ErrorCode dit_block_forward(const DitBlockW& w, DitBlockAct& act, const DitAda& 
         stage_dump("e_ax_ff", act.ax, Ta * AD);
     }
 
+    return ErrorCode::OK;
+}
+
+// ============================================================================
+// Step 7d — embeddings connectors (text conditioning -> DiT context).
+// The connector attention == the DiT block's gated self-attention (cross_attention
+// above); differences: plain rms pre-norm (eps 1e-6 == EPS_ADALN), plain residual
+// (residual_add_bf16_gpu, no ada gate), 1D split rope, register padding (caller).
+// ============================================================================
+
+ErrorCode resolve_connector_weights(GGUFFile& g, ConnectorW& w) {
+    int missing = 0;
+    auto load_half = [&](const char* root, ConnectorHalf& h) {
+        auto get = [&](const std::string& full, WRef& r) {
+            const GGUFTensorInfo* t = g.find_tensor(full);
+            if (!t) { ++missing; return; }
+            r.data = g.tensor_data(*t);
+            r.type = t->type;
+            r.ndim = (int)t->dims.size();
+            r.d0 = (int64_t)t->dims[0];
+            r.d1 = r.ndim > 1 ? (int64_t)t->dims[1] : 1;
+        };
+        for (int i = 0; i < w.n_layers; ++i) {
+            const std::string p = std::string(root) + ".transformer_1d_blocks." +
+                                  std::to_string(i) + ".";
+            AttnW& a = h.attn[i];
+            get(p + "attn1.to_q.weight", a.q);       get(p + "attn1.to_q.bias", a.qb);
+            get(p + "attn1.to_k.weight", a.k);       get(p + "attn1.to_k.bias", a.kb);
+            get(p + "attn1.to_v.weight", a.v);       get(p + "attn1.to_v.bias", a.vb);
+            get(p + "attn1.to_out.0.weight", a.out); get(p + "attn1.to_out.0.bias", a.outb);
+            get(p + "attn1.q_norm.weight", a.qn);
+            get(p + "attn1.k_norm.weight", a.kn);
+            get(p + "attn1.to_gate_logits.weight", a.gw); get(p + "attn1.to_gate_logits.bias", a.gb);
+            FFW& f = h.ff[i];
+            get(p + "ff.net.0.proj.weight", f.p1);   get(p + "ff.net.0.proj.bias", f.b1);
+            get(p + "ff.net.2.weight", f.p2);        get(p + "ff.net.2.bias", f.b2);
+        }
+        get(std::string(root) + ".learnable_registers", h.registers);
+    };
+    load_half("video_embeddings_connector", w.v);
+    load_half("audio_embeddings_connector", w.a);
+    if (missing > 0) {
+        std::printf("resolve_connector_weights: %d tensor(s) missing\n", missing);
+        return ErrorCode::ERR_IO_FAILED;
+    }
+    return ErrorCode::OK;
+}
+
+ErrorCode build_connector_rope(size_t S, uint16_t** rope_v, uint16_t** rope_a) {
+    // video: inner 4096 -> I = 2048, p = 64; audio: inner 2048 -> I = 1024, p = 32.
+    // freqs[s, j] = idx[j] * (2*s/4096 - 1); idx = numpy-f64 freq_indices.
+    std::vector<float> idx, freqs;
+    freq_indices(2048, idx);
+    freqs.assign(S * 2048, 0.0f);
+    for (size_t s = 0; s < S; ++s) {
+        const float a = 2.0f * ((float)s / 4096.0f) - 1.0f;
+        for (size_t j = 0; j < 2048; ++j) freqs[s * 2048 + j] = idx[j] * a;
+    }
+    if (pe_finalize(freqs.data(), S, 2048, 0, 32, rope_v) != ErrorCode::OK)
+        return ErrorCode::ERR_CUDA_OOM;
+    freq_indices(1024, idx);
+    freqs.assign(S * 1024, 0.0f);
+    for (size_t s = 0; s < S; ++s) {
+        const float a = 2.0f * ((float)s / 4096.0f) - 1.0f;
+        for (size_t j = 0; j < 1024; ++j) freqs[s * 1024 + j] = idx[j] * a;
+    }
+    if (pe_finalize(freqs.data(), S, 1024, 0, 32, rope_a) != ErrorCode::OK)
+        return ErrorCode::ERR_CUDA_OOM;
+    return ErrorCode::OK;
+}
+
+ErrorCode connector_forward(const ConnectorW& w, uint16_t* vid, uint16_t* aud, size_t S,
+                            const uint16_t* rope_v, const uint16_t* rope_a, DitBlockAct& act) {
+    auto run_stream = [&](uint16_t* stream, size_t dim, size_t H, size_t D, size_t FF,
+                          const uint16_t* rope, const AttnW* attn, const FFW* ff) -> ErrorCode {
+        for (int i = 0; i < w.n_layers; ++i) {
+            size_t woff = 0;
+            auto take = [&](size_t n) -> uint16_t* {
+                if (woff + n > act.work_elems) return nullptr;
+                uint16_t* p = act.work + woff; woff += n; return p;
+            };
+            // --- gated self-attention (plain rms pre-norm) ---
+            uint16_t* norm = take(S * dim);
+            uint16_t* q = take(S * dim); uint16_t* k = take(S * dim); uint16_t* v = take(S * dim);
+            uint16_t* qh = take(S * D); uint16_t* kh = take(S * D); uint16_t* vh = take(S * D);
+            uint16_t* gl = take(S * H); uint16_t* aout = take(S * dim); uint16_t* y = norm;
+            if (!norm || !q || !k || !v || !qh || !kh || !vh || !gl || !aout)
+                return ErrorCode::ERR_ARENA_EXHAUSTED;
+            rms_norm_bf16_gpu(stream, norm, S, dim, EPS_ADALN);
+            if (cross_attention(attn[i], norm, norm, S, S, dim, dim, H, D,
+                                rope, rope, q, k, v, qh, kh, vh, gl, aout, y, act)
+                != ErrorCode::OK)
+                return ErrorCode::ERR_CUDA_OOM;
+            residual_add_bf16_gpu(stream, y, S * dim);
+            // --- gelu_tanh MLP (plain rms pre-norm) ---
+            woff = 0;
+            uint16_t* n = take(S * dim); uint16_t* p1 = take(S * FF); y = n;
+            if (!n || !p1) return ErrorCode::ERR_ARENA_EXHAUSTED;
+            rms_norm_bf16_gpu(stream, n, S, dim, EPS_ADALN);
+            if (linear(ff[i].p1, ff[i].b1, n, p1, (int)S, (int)dim, (int)FF, act) != ErrorCode::OK)
+                return ErrorCode::ERR_CUDA_OOM;
+            gelu_tanh_bf16_gpu(p1, p1, S * FF);
+            if (linear(ff[i].p2, ff[i].b2, p1, y, (int)S, (int)FF, (int)dim, act) != ErrorCode::OK)
+                return ErrorCode::ERR_CUDA_OOM;
+            residual_add_bf16_gpu(stream, y, S * dim);
+        }
+        // --- final output rms_norm (connector_norm_output; tmp + copy back) ---
+        rms_norm_bf16_gpu(stream, act.work, S, dim, EPS_ADALN);
+        if (cudaMemcpy(stream, act.work, S * dim * 2, cudaMemcpyDeviceToDevice) != cudaSuccess)
+            return ErrorCode::ERR_CUDA_OOM;
+        return ErrorCode::OK;
+    };
+    if (run_stream(vid, VD, VH, VDH, VFF, rope_v, w.v.attn, w.v.ff) != ErrorCode::OK)
+        return ErrorCode::ERR_CUDA_OOM;
+    if (run_stream(aud, AD, AH, ADH, AFF, rope_a, w.a.attn, w.a.ff) != ErrorCode::OK)
+        return ErrorCode::ERR_CUDA_OOM;
     return ErrorCode::OK;
 }
 

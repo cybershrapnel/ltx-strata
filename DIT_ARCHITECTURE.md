@@ -238,10 +238,12 @@ PROCESS_OUTPUT (av_model.py:1035 / model.py:1423):
   the full forward; re-ran the ref prompt on :8189. `--ditmodel-test` full-forward gate PASS vs production
   post-48-block: vx relL2=4.04e-3, ax relL2=4.03e-3 (thr 5e-2); block-0 2.5e-3 -> full 4.0e-3 (minimal
   accumulation). av_model.py restored pristine; server stopped.
-- **7c.** euler_ancestral sampling loop (base 8 + refine 3 sigmas, CFG=1.0 distilled) + seeded noise;
-  gate vs production final latent.
-- **7d.** Text->context: resolve the connector question; implement caption_projection + connectors OR
-  projection->split. Input = gemma3 hidden states (dumped for now; engine gemma3 later).
+- **7c. DONE** (`5eb3d16` wrapper, `ffb4d84` sampler/RNG, `bb5060b` replay): euler_ancestral_RF loop
+  (base 8 + refine 3 sigmas, CFG=1.0) + seeded noise (CPU MT19937+cephes / CUDA Philox, bit-exact);
+  `--traj-test` full base replay vs production PASS (final relL2 2.92e-2, thr 5e-2).
+- **7d. DONE** (`connector.hpp` + dit_block.cpp): caption_projection is the IDENTITY (config-verified);
+  embeddings connectors (8+8 gated blocks, 1D split rope, register pad) reproduce the production
+  contexts; `--conn-test` PASS (relL2 4.16e-3; cond_out halves bit-exact vs dump5d v/a_context).
 - **8a.** LatentUpsampler (x2) stage: DiT latent 8x12 -> 16x24 (72 tensors). Gate vs production.
 - **8b.** ffmpeg mux (VideoVAE frames + BWE wav48 -> mp4).
 - **8c.** End-to-end: text -> base sample -> upscale -> refine sample -> video/audio VAE -> vocoder/BWE ->
@@ -384,6 +386,33 @@ The central 7c risk (reproducing production's seeded RNG) is resolved on both st
   GEMM-ordering error (~7e-3/step on v, diluted early by ratio~1, entering harder as ratio shrinks).
 - **The entire base sampler chain (RNG -> patchify -> 48 blocks -> output -> x0 -> RF) is now validated
   end-to-end against production.** Refine-stage geometry captured (dump6d traj_c1_*) for the 8a upscaler gate.
+
+**7d DONE (2026-12-24) — embeddings connectors (text conditioning -> DiT context): PASS (relL2 4.16e-3, thr 5e-2).**
+- **Config (GGUF kv `config`)**: video connector inner 32x128=4096, audio 32x64=2048, 8 layers each,
+  split rope (float64), 128 learnable registers, gated attention ON, `connector_positional_embedding_
+  max_pos=[4096]`, `connector_norm_output=true`. **`caption_projection_first_linear=false` +
+  `second_linear=false` + `input_norm=false` -> caption_projection is the IDENTITY** (0 caption weights
+  in the GGUF — confirmed via tensor census).
+- **Chain**: conditioning [B,S,6144] (DualLinearProjection output, step 6) -> split [4096|2048] ->
+  (identity projection) -> connector (register-pad S->1024 -> 8x [rms_norm(eps 1e-6) -> gated self-attn
+  (full-dim qk rms eps 1e-5 + 1D split rope + 2*sigmoid per-head gate from the attn INPUT) -> plain
+  residual -> rms_norm -> gelu_tanh MLP (inner 4*dim) -> plain residual] -> final rms_norm) ->
+  cat [B,1024,6144] -> re-split -> v_context [1,1024,4096] + a_context [1,1024,2048].
+- **Capture**: `patch7d.py` hooks `preprocess_text_embeds` (dumps cond_in + cond_out); the ref prompt's
+  conditioning is [1,350,6144] (350 tokens) -> connector pads to 1024 (674 register tokens). av_model.py
+  restored pristine.
+- **Engine**: `connector.hpp` + impl in `dit_block.cpp` (reuses the in-TU `cross_attention`/`linear`/
+  `tile`). The connector attention == the DiT gated self-attention; differences: plain rms pre-norm
+  (eps 1e-6 == EPS_ADALN), plain residual (no ada gate), 1D rope (`build_connector_rope` via the
+  scheduler's `freq_indices`+`pe_finalize`: freqs[s,j]=idx[j]*(2s/4096-1), video I=2048->p=64,
+  audio I=1024->p=32), register padding (host-side in the gate; reg data f32 [128,inner] row-major).
+- **GGUF orientation**: ALL 2D weights stored [in, out] (converter mislabel; verified patchify_proj
+  [128,4096], proj_out [4096,128], to_gate_logits [2048,32]) — the engine's `gemm_..._bt` convention
+  applies unchanged.
+- **Gate (`--conn-test`)**: engine(cond_in) vs cond_out: **relL2 4.16e-3** (57.7% bitexact, maxabs 0.75
+  outlier — bf16 GEMM ordering). Cross-check: cond_out halves vs dump5d v_context/a_context (a SEPARATE
+  run): **100% bit-exact** (confirms run-to-run determinism + the chain). **Text->context chain VALIDATED.**
+  The gemma3 forward itself is deferred ("engine gemma3 later"); 8c consumes the dumped conditioning.
 
 ## 10. Engine mapping (ltx-strata)
 
