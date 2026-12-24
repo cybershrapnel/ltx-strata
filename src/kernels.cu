@@ -1194,6 +1194,46 @@ void unnormalize_ct_gpu(const uint16_t* x, uint16_t* out, size_t n, size_t C, si
     k_unnormalize_ct<<<blocks < 65535 ? blocks : 65535, 256>>>(x, out, n, C, THW, std_means, mean_means);
 }
 
+// ---------------------------------------------------------------------------
+// 8c-3: tiled video-VAE decode blend (comfy.utils.tiled_scale_multidim). Two
+// W-overlapping decoded tiles -> one f32 output. For output column w:
+//   w <  seam        : out = t1[w]                       (mask1=1, mask2=0)
+//   seam <= w < W1   : overlap; mask1=(W1-w)/feather, mask2=(w-seam+1)/feather
+//   w >= W1          : out = t2[w-seam]                  (mask1=0, mask2=1)
+// where seam = W1 - feather. f32 accumulate with IEEE mul/add/div to mirror the
+// production tiler (its output tensor is f32; tiles are bf16).
+// ---------------------------------------------------------------------------
+__global__ void k_tile_blend_w(const uint16_t* __restrict__ t1, const uint16_t* __restrict__ t2,
+                               float* __restrict__ out, size_t total, size_t Wout, size_t W1,
+                               size_t W2, size_t seam, int feather) {
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += stride) {
+        const size_t w = i % Wout;
+        const size_t rest = i / Wout;
+        float v;
+        if (w < seam) {
+            v = d_bf2f(t1[rest * W1 + w]);
+        } else if (w < W1) {
+            const size_t w2 = w - seam;
+            const float m1 = __fdiv_rn((float)(W1 - w), (float)feather);
+            const float m2 = __fdiv_rn((float)(w2 + 1), (float)feather);
+            const float a = d_bf2f(t1[rest * W1 + w]);
+            const float b = d_bf2f(t2[rest * W2 + w2]);
+            v = __fdiv_rn(__fadd_rn(__fmul_rn(a, m1), __fmul_rn(b, m2)), __fadd_rn(m1, m2));
+        } else {
+            v = d_bf2f(t2[rest * W2 + (w - seam)]);
+        }
+        out[i] = v;
+    }
+}
+
+void tile_blend_w_gpu(const uint16_t* t1, const uint16_t* t2, float* out,
+                      size_t total, size_t Wout, size_t W1, size_t W2,
+                      size_t seam, int feather) {
+    const int blocks = (int)((total + 255) / 256);
+    k_tile_blend_w<<<blocks < 65535 ? blocks : 65535, 256>>>(t1, t2, out, total, Wout, W1, W2, seam, feather);
+}
+
 __global__ void k_pixel_norm(const uint16_t* __restrict__ x, uint16_t* __restrict__ out,
                              size_t N, size_t C, float eps) {
     const size_t warp = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;

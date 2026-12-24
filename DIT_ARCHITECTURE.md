@@ -275,8 +275,20 @@ PROCESS_OUTPUT (av_model.py:1035 / model.py:1423):
     conditioning tracks production at every boundary: gate1 base x7 relL2=**2.92e-2** (thr 5e-2, same as
     7c-3), gate2 engine-built x_in **9.21e-3** (thr 1e-1 — the 0.1975x latent blend shrinks the propagated
     base error), gate3 refine final x2 **3.13e-2** (thr 2.5e-1; per-step 1.02e-2 / 2.27e-2 / 3.13e-2,
-    no divergence). 8c-2 COMPLETE — remaining for 8c: 8c-3 decode/mux.
-  - 8c-3. Decode-chain wiring (video VAE + audio VAE/vocoder/BWE) to frames/wav.
+    no divergence). 8c-2 COMPLETE.
+  - **8c-3. DONE** (`--decode-test`): decode-chain wiring on the REAL production refine latent
+    (dump6d traj_c1_x2 -> build/dump8d via decode_ref.py/decode_ref_aud.py). Video: production
+    VAEDecodeTiled != whole decode (5.13e-2 relL2 in production itself — visible seams), so the engine
+    replicates the tiler: 2 W-tiles [0:16)+[14:24) (tile=(256,16,16), overlap=(1,2,2) after
+    temporal/spatial compression 8/32) + `tile_blend_w_gpu` linear-feather blend (f32 accumulate).
+    Gate: whole 3.34e-2, **tiled 3.36e-2** (thr 5e-2). Audio: full chain (audio VAE -> vocoder ->
+    BWE) vs production on the real latent = 2.73e-1 (thr 3.5e-1) — root-caused: engine mel is 3.1e-3
+    off (f32-vs-bf16 audio VAE), the high-gain vocoder amplifies ~85x on structured audio
+    (isolation: engine vocoder on PRODUCTION mel = 5.5e-2, same as synthetic gate); diff is
+    noise-like (corr 0.963, no gain error, 74% broadband). Engine audio = higher-precision
+    rendering of the same latent; bf16-emulation remains an option if exact-reference parity is
+    ever required. Process note: raw decode output is ~[-1.7,1.7] — the node's process_output
+    ((x+1)/2 clamp) belongs to the mux step (8b), not the decode gate.
 - Chunking: ref = 16 latent frames < max_pos[0]=20 -> SINGLE window; temporal sliding-window chunking is a
   later feature for longer videos (chunk_manager.cu is currently a 3-line stub).
 
@@ -504,9 +516,9 @@ The central 7c risk (reproducing production's seeded RNG) is resolved on both st
   gate1 base x7 **2.92e-2** (thr 5e-2, identical to 7c-3), gate2 x_in **9.21e-3** (thr 1e-1; the 0.1975x
   latent blend shrinks the propagated base error), gate3 refine x2 **3.13e-2** (thr 2.5e-1; per-step
   1.02e-2 / 2.27e-2 / 3.13e-2, no divergence). Entire latent pipeline validated end-to-end.
-- **Remaining for 8c**: 8c-3 decode chain (video VAE tiled-decode parity, audio VAE/vocoder/BWE -> frames/wav)
-  + 8b ffmpeg mux. LoRA (distilled, strength 1) still unimplemented — gates passing without it suggest it is
-  numerically inert within tolerance, but end-to-end verification is pending.
+- **Remaining for 8c**: ~~8c-3 decode chain~~ DONE (see "8c-3" above) -> 8b ffmpeg mux + end-to-end
+  validation vs ref_ltx23_121f.mp4. LoRA (distilled, strength 1) still unimplemented — gates passing
+  without it suggest it is numerically inert within tolerance, but end-to-end verification is pending.
 
 ## 10. Engine mapping (ltx-strata)
 

@@ -157,6 +157,16 @@ void normalize_ct_gpu(const uint16_t* x, uint16_t* out, size_t n, size_t C, size
 void unnormalize_ct_gpu(const uint16_t* x, uint16_t* out, size_t n, size_t C, size_t THW,
                         const uint16_t* std_means, const uint16_t* mean_means);
 
+// 8c-3: tiled video-VAE decode blend. Two W-overlapping decoded tiles t1 [C,T,H,W1],
+// t2 [C,T,H,W2] (bf16) -> one f32 output [C,T,H,Wout], Wout = W1+W2-feather. Mirrors
+// comfy.utils.tiled_scale_multidim's linear feather masks:
+//   mask1(w)=1 (w<seam), (W1-w)/feather (seam<=w<W1);  mask2(w)=(w-seam+1)/feather
+//   (seam<=w<W1), 1 (w>=W1);  out=(t1*m1 + t2*m2)/(m1+m2),  seam = W1-feather.
+// f32 accumulate with IEEE mul/add/div (production tiler output is f32).
+void tile_blend_w_gpu(const uint16_t* t1, const uint16_t* t2, float* out,
+                      size_t total, size_t Wout, size_t W1, size_t W2,
+                      size_t seam, int feather);
+
 // unpatchify (production LTX rearrange, p=1 q=4 r=4): x [T,H,W,48] -> out [T,4H,4W,3];
 // out(to,ho,wo,c) = x(to, ho/4, wo/4, 16c + 4*(wo%4) + (ho%4)). NOTE: transposed vs the
 // generic d2s shuffle (h gets the o%4 factor, w gets the (o/4)%4 factor).
