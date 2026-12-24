@@ -256,7 +256,8 @@ PROCESS_OUTPUT (av_model.py:1035 / model.py:1423):
     production traj_c1 (final relL2 **8.68e-3**, thr 5e-2). Also proves the PE-build H/W convention (base-PE
     rebuild differs from dump5d v_pe by only 1 bf16 ULP, maxabs 0.0039, 0 structural) + the refine noise
     indexing (fresh per-sampler generator, draw_index = step). See "8c-1 DONE" below.
-  - 8c-2. Full latent pipeline: engine base sampler -> upscale -> concat base audio -> engine refine.
+  - **8c-2. DONE** (`--handoff-test` + `--pipe-test`): full latent pipeline: engine base sampler ->
+    un_normalize -> upscale -> normalize -> concat base audio -> CONST noise_scaling -> engine refine.
     **Handoff root-caused + noise verified (2026-12-24).** The refine sampler's input `x` is NOT the clean
     upscaled latent: comfy `KSAMPLER.sample` builds it via `noise_scaling(sigmas[0], noise, latent_image)`
     (samplers.py:1004->1016) and LTXV uses the CONST model_sampling, `noise_scaling(s,n,lat) = s*n + (1-s)*lat`
@@ -268,9 +269,13 @@ PROCESS_OUTPUT (av_model.py:1035 / model.py:1423):
     `unnormalize_ct_gpu` (bf16 two-rounding per-channel stats; `__fdiv_rn` keeps the division IEEE under
     kernels.cu fast math) + the CONST f32 blend reproduce the FULL refine input bit-exactly:
     un_normalize(bf16 base video) == dump8a `up_in` (0/196608 mismatches) and x_in == dump6d
-    `traj_c1_x_in` at **100.00% bit-exact** (video + audio). Remaining: wire base sampler ->
-    un_normalize -> upscale -> normalize -> concat -> noise_scaling -> refine into one command
-    (every piece individually gated).
+    `traj_c1_x_in` at **100.00% bit-exact** (video + audio).
+    **Full-chain gate DONE** (`--pipe-test`): the engine's own pipeline (base sampler -> un_normalize ->
+    upscaler -> normalize_ct -> concat -> noise_scaling -> refine sampler) from seed 42 + dumped
+    conditioning tracks production at every boundary: gate1 base x7 relL2=**2.92e-2** (thr 5e-2, same as
+    7c-3), gate2 engine-built x_in **9.21e-3** (thr 1e-1 — the 0.1975x latent blend shrinks the propagated
+    base error), gate3 refine final x2 **3.13e-2** (thr 2.5e-1; per-step 1.02e-2 / 2.27e-2 / 3.13e-2,
+    no divergence). 8c-2 COMPLETE — remaining for 8c: 8c-3 decode/mux.
   - 8c-3. Decode-chain wiring (video VAE + audio VAE/vocoder/BWE) to frames/wav.
 - Chunking: ref = 16 latent frames < max_pos[0]=20 -> SINGLE window; temporal sliding-window chunking is a
   later feature for longer videos (chunk_manager.cu is currently a 3-line stub).
@@ -482,6 +487,26 @@ The central 7c risk (reproducing production's seeded RNG) is resolved on both st
 - **Gate (`--refine-test <dump5d> <dump6d> <gguf>`)**: PASS (final relL2 8.68e-3). This de-risks 8c-2: the two
   sampler stages (base 7c-3 @ 2.92e-2, refine 8c-1 @ 8.68e-3) + the upscaler (8a @ 2.53e-2) are all validated;
   8c-2 only has to chain them (base -> upscale -> concat audio -> refine) and 8c-3 wire the decode chain.
+
+**8c-2 DONE (2026-12-24) — full latent chain (`--handoff-test` + `--pipe-test`).**
+- **Refine-input root cause** (the big one): the refine sampler's `x` is NOT the clean upscaled latent. Comfy
+  `KSAMPLER.sample` applies `noise_scaling(sigmas[0], noise, latent_image)` before entering the sampler function
+  (samplers.py:1004->1016); LTXV's `CONST.noise_scaling(s,n,lat) = s*n + (1-s)*lat` (model_sampling.py:94).
+  So `x_in = 0.8025*noise + 0.1975*concat(normalize(up_out), base_audio)` — refine starts 80% fresh noise.
+- **New kernels** (`normalize_ct_gpu`/`unnormalize_ct_gpu`): per-channel stats on [C,T,H,W] flat layout with
+  bf16 two-rounding (`bf16(x*std)+mean` / `(x-mean)/std` in f32); `__fdiv_rn` keeps division IEEE RN despite
+  kernels.cu `--use_fast_math`.
+- **`--rng-refine-test`**: `initial_noise_packed_f32_sz(noise, 786432, 16128, 42)` bit-exact vs torch
+  `prepare_noise` (0/802560 mismatches) — one shared MT generator, video first, re-seeded per sampler call.
+- **`--handoff-test`**: un_normalize(bf16 base video) == dump8a `up_in` (0/196608 mismatches) and the
+  engine-built `x_in` == dump6d `traj_c1_x_in` at **100.00% bit-exact** (video + audio, relL2 0.0).
+- **`--pipe-test` (full chain)**: the engine's own pipeline from seed 42 + dumped conditioning —
+  gate1 base x7 **2.92e-2** (thr 5e-2, identical to 7c-3), gate2 x_in **9.21e-3** (thr 1e-1; the 0.1975x
+  latent blend shrinks the propagated base error), gate3 refine x2 **3.13e-2** (thr 2.5e-1; per-step
+  1.02e-2 / 2.27e-2 / 3.13e-2, no divergence). Entire latent pipeline validated end-to-end.
+- **Remaining for 8c**: 8c-3 decode chain (video VAE tiled-decode parity, audio VAE/vocoder/BWE -> frames/wav)
+  + 8b ffmpeg mux. LoRA (distilled, strength 1) still unimplemented — gates passing without it suggest it is
+  numerically inert within tolerance, but end-to-end verification is pending.
 
 ## 10. Engine mapping (ltx-strata)
 
