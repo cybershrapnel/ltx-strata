@@ -979,6 +979,136 @@ void im2col_conv3d_k3_pl_gpu(const uint16_t* x, uint16_t* col, size_t T, size_t 
     k_im2col_k3<<<blocks < 65535 ? blocks : 65535, 256>>>(x, col, T, H, W, C, t0, tcount);
 }
 
+// ------------------------------------------------- Step 8a: upscaler ops -------
+
+// Block reduction of TWO values at once (one barrier pair; avoids the d_block_sum
+// reuse race when a kernel needs both sum and sum-of-squares, e.g. GroupNorm).
+__device__ __forceinline__ void d_block_sum2(float& a, float& b) {
+    __shared__ float ra[32], rb[32];
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    for (int o = 16; o > 0; o >>= 1) {
+        a += __shfl_down_sync(0xffffffffu, a, o);
+        b += __shfl_down_sync(0xffffffffu, b, o);
+    }
+    if (lane == 0) { ra[wid] = a; rb[wid] = b; }
+    __syncthreads();
+    const int nw = ((int)blockDim.x + 31) >> 5;
+    if (wid == 0) {
+        a = (lane < nw) ? ra[lane] : 0.f;
+        b = (lane < nw) ? rb[lane] : 0.f;
+        for (int o = 16; o > 0; o >>= 1) {
+            a += __shfl_down_sync(0xffffffffu, a, o);
+            b += __shfl_down_sync(0xffffffffu, b, o);
+        }
+        if (lane == 0) { ra[0] = a; rb[0] = b; }
+    }
+    __syncthreads();
+    a = ra[0]; b = rb[0];
+}
+
+// GroupNorm (affine) on position-last x [N, C] (N = T*H*W positions), G groups of
+// C/G channels; one block per group. torch F.group_norm parity: biased variance,
+// eps inside rsqrt, f32-through, single bf16 rounding at the store.
+__global__ void k_groupnorm(const uint16_t* __restrict__ x, const uint16_t* __restrict__ weight,
+                            const uint16_t* __restrict__ bias, uint16_t* __restrict__ out,
+                            size_t N, size_t C, int G, float eps) {
+    const int g = blockIdx.x;
+    const size_t Cg = C / (size_t)G;
+    const size_t base_c = (size_t)g * Cg;
+    const size_t count = Cg * N;
+    float s = 0.f, ss = 0.f;
+    for (size_t e = threadIdx.x; e < count; e += blockDim.x) {
+        const size_t pos = e / Cg, ci = e % Cg;
+        const float v = d_bf2f(x[pos * C + base_c + ci]);
+        s += v;
+        ss = fmaf(v, v, ss);
+    }
+    d_block_sum2(s, ss);
+    const float mean = s / (float)count;
+    const float var = fmaxf(ss / (float)count - mean * mean, 0.f);
+    const float rstd = rsqrtf(var + eps);
+    for (size_t e = threadIdx.x; e < count; e += blockDim.x) {
+        const size_t pos = e / Cg, ci = e % Cg;
+        const size_t gi = pos * C + base_c + ci;
+        const float v = d_bf2f(x[gi]);
+        const float w = d_bf2f(weight[base_c + ci]);
+        const float b = d_bf2f(bias[base_c + ci]);
+        out[gi] = d_f2bf(w * ((v - mean) * rstd) + b);
+    }
+}
+
+void groupnorm_bf16_gpu(const uint16_t* x, const uint16_t* weight, const uint16_t* bias,
+                        uint16_t* out, size_t N, size_t C, int G, float eps) {
+    k_groupnorm<<<(unsigned)G, 256>>>(x, weight, bias, out, N, C, G, eps);
+}
+
+// im2col for Conv2d k3 pad1 on position-last x [T,H,W,C] (per-frame, spatial zero pad):
+// col [T*H*W, 9*C], k = c*9 + (kh*3+kw) — matches the (out,in,kh,kw) row-major weight.
+__global__ void k_im2col2d_k3(const uint16_t* __restrict__ x, uint16_t* __restrict__ col,
+                              size_t T, size_t H, size_t W, size_t C) {
+    const size_t K9C = 9 * C;
+    const size_t total = T * H * W * K9C;
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        const size_t k = idx % K9C;
+        const size_t m = idx / K9C;              // m = t*(H*W) + h*W + w
+        const size_t hw = m % (H * W);
+        const size_t t = m / (H * W);
+        const size_t h = hw / W;
+        const size_t w = hw % W;
+        const size_t c = k / 9;
+        const size_t r = k % 9;                  // r = kh*3 + kw
+        const int kh = (int)(r / 3), kw = (int)(r % 3);
+        const int hh = (int)h + kh - 1;          // zero pad
+        const int ww = (int)w + kw - 1;
+        uint16_t v = 0;
+        if (hh >= 0 && hh < (int)H && ww >= 0 && ww < (int)W)
+            v = x[((t * H + hh) * W + ww) * C + c];
+        col[m * K9C + k] = v;
+    }
+}
+
+void im2col2d_k3_pl_gpu(const uint16_t* x, uint16_t* col, size_t T, size_t H, size_t W, size_t C) {
+    const size_t total = T * H * W * 9 * C;
+    const int blocks = (int)((total + 255) / 256);
+    k_im2col2d_k3<<<blocks < 65535 ? blocks : 65535, 256>>>(x, col, T, H, W, C);
+}
+
+// Conv3d k3 im2col with ZERO temporal padding (torch Conv3d(padding=1) parity). The VAE's
+// im2col_conv3d_k3_pl_gpu uses temporal replicate-edge (causal); the latent upscaler's plain
+// Conv3d needs zero padding on all dims. Same k = c*27 + (dt*9+dh*3+dw) layout.
+__global__ void k_im2col_k3_zt(const uint16_t* __restrict__ x, uint16_t* __restrict__ col,
+                               size_t T, size_t H, size_t W, size_t C, size_t t0, size_t tcount) {
+    const size_t K27C = 27 * C;
+    const size_t total = tcount * H * W * K27C;
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        const size_t k = idx % K27C;
+        const size_t m = idx / K27C;
+        const size_t hw = m % (H * W);
+        const size_t t = t0 + m / (H * W);
+        const size_t h = hw / W;
+        const size_t w = hw % W;
+        const size_t c = k / 27;
+        const size_t r = k % 27;           // r = dt*9 + dh*3 + dw
+        const int dt = (int)(r / 9), dh = (int)((r / 3) % 3), dw = (int)(r % 3);
+        const int tt = (int)t + dt - 1;    // temporal: ZERO pad
+        const int hh = (int)h + dh - 1;    // spatial: zero pad
+        const int ww = (int)w + dw - 1;
+        uint16_t v = 0;
+        if (tt >= 0 && tt < (int)T && hh >= 0 && hh < (int)H && ww >= 0 && ww < (int)W)
+            v = x[((tt * H + hh) * W + ww) * C + c];
+        col[m * K27C + k] = v;
+    }
+}
+
+void im2col_conv3d_k3_zt_pl_gpu(const uint16_t* x, uint16_t* col, size_t T, size_t H, size_t W, size_t C,
+                                size_t t0, size_t tcount) {
+    const size_t total = tcount * H * W * 27 * C;
+    const int blocks = (int)((total + 255) / 256);
+    k_im2col_k3_zt<<<blocks < 65535 ? blocks : 65535, 256>>>(x, col, T, H, W, C, t0, tcount);
+}
+
 __global__ void k_unpatchify4(const uint16_t* __restrict__ x, uint16_t* __restrict__ out,
                               size_t T, size_t H, size_t W) {
     // production unpatchify (p=1,q=4,r=4): out(to,ho,wo,c) = x(to, ho/4, wo/4, 16c+4*(wo%4)+(ho%4))

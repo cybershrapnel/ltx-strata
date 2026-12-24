@@ -136,6 +136,13 @@ void pe_build_bf16_gpu(const float* freqs, uint16_t* out, size_t N, size_t F_rea
 //   spatial: zero pad). Matches conv weight flat (Cout, Cin*27) k-layout.
 void im2col_conv3d_k3_pl_gpu(const uint16_t* x, uint16_t* col, size_t T, size_t H, size_t W, size_t C,
                              size_t t0, size_t tcount);
+// Step 8a (latent upscaler): GroupNorm (affine) on PL [N,C], G groups; Conv2d k3 im2col.
+void groupnorm_bf16_gpu(const uint16_t* x, const uint16_t* weight, const uint16_t* bias,
+                        uint16_t* out, size_t N, size_t C, int G, float eps);
+void im2col2d_k3_pl_gpu(const uint16_t* x, uint16_t* col, size_t T, size_t H, size_t W, size_t C);
+// Conv3d k3 im2col with ZERO temporal padding (torch Conv3d parity; upscaler).
+void im2col_conv3d_k3_zt_pl_gpu(const uint16_t* x, uint16_t* col, size_t T, size_t H, size_t W, size_t C,
+                                size_t t0, size_t tcount);
 
 // un_normalize (per_channel_statistics): out[i] = bf16(f32(bf16(f32(x[i])*f32(std[i%C])))
 // + f32(mean[i%C])) — two single roundings, matching production (x*std)+mean in bf16.

@@ -9,6 +9,7 @@
 #include "nvfp4.hpp"
 #include "dit_block.hpp"
 #include "connector.hpp"
+#include "latent_upsampler.hpp"
 #include "scheduler.hpp"
 #include "vae.hpp"
 #include "audio_vae.hpp"
@@ -2876,6 +2877,81 @@ int conn_test_cmd(const std::string& gguf, const std::string& d7, const std::str
     return ok ? 0 : 1;
 }
 
+// ============================================================================
+// --ups-test: 8a latent-upscaler gate. Loads the production model input/output
+// (build/dump8a/up_in.u16 [1,128,16,8,12], up_out.u16 [1,128,16,16,24], bf16 CT),
+// runs latent_upsampler_forward, compares. Usage: --ups-test <safetensors> <dump8a>
+// ============================================================================
+int ups_test_cmd(const std::string& st_path, const std::string& d8) {
+    using namespace ltx_strata;
+    const size_t T = 16, H = 8, W = 12, T2 = 16, H2 = 16, W2 = 24, C = 128;
+    auto load_u16 = [&](const std::string& path, std::vector<uint16_t>& out) -> bool {
+        FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) { std::printf("load FAIL %s\n", path.c_str()); return false; }
+        std::fseek(f, 0, SEEK_END); long sz = std::ftell(f); std::fseek(f, 0, SEEK_SET);
+        out.resize((size_t)sz / 2);
+        size_t rd = std::fread(out.data(), 2, out.size(), f); std::fclose(f);
+        return rd == out.size();
+    };
+    std::vector<uint16_t> up_in, up_out;
+    if (!load_u16(d8 + "/up_in.u16", up_in)) return 1;
+    if (!load_u16(d8 + "/up_out.u16", up_out)) return 1;
+    if (up_in.size() != C * T * H * W || up_out.size() != C * T2 * H2 * W2) {
+        std::printf("size mismatch: in %zu (want %zu) out %zu (want %zu)\n",
+                    up_in.size(), C * T * H * W, up_out.size(), C * T2 * H2 * W2);
+        return 1;
+    }
+    std::printf("up_in [1,%zu,%zu,%zu]  up_out [1,%zu,%zu,%zu]  (bf16 CT)\n", T, H, W, T2, H2, W2);
+
+    SafetensorsFile st;
+    if (st.open(st_path) != ErrorCode::OK) { std::printf("safetensors open FAIL\n"); return 1; }
+    UpsW w;
+    if (w.load(st) != ErrorCode::OK) return 1;
+    std::printf("upscaler weights loaded (72 tensors)\n");
+
+    if (lt_init_workspace(64ull * 1024 * 1024) != KernelStatus::OK) { std::printf("lt ws FAIL\n"); return 1; }
+    const size_t actn = 8u * 1024 * 1024, coln = 16u * 1024 * 1024,
+                 wtn = 40u * 1024 * 1024, btn = 65536;
+    if (ups_max_act_numel(T, H, W) > actn) { std::printf("actn too small\n"); return 1; }
+    VaeScratch sc;
+    uint16_t *d_act = nullptr, *d_act2 = nullptr, *d_act3 = nullptr,
+             *d_col = nullptr, *d_wt = nullptr, *d_bt = nullptr;
+    if (cudaMalloc((void**)&d_act, actn * 2) || cudaMalloc((void**)&d_act2, actn * 2) ||
+        cudaMalloc((void**)&d_act3, actn * 2) || cudaMalloc((void**)&d_col, coln * 2) ||
+        cudaMalloc((void**)&d_wt, wtn * 2) || cudaMalloc((void**)&d_bt, btn * 2)) {
+        std::printf("scratch alloc FAIL\n"); return 1;
+    }
+    sc.bind(d_act, actn, d_act2, actn, d_act3, actn, d_col, coln, d_wt, wtn, d_bt, btn);
+
+    uint16_t *d_in = nullptr, *d_out = nullptr;
+    cudaMalloc((void**)&d_in, up_in.size() * 2);
+    cudaMalloc((void**)&d_out, up_out.size() * 2);
+    cudaMemcpy(d_in, up_in.data(), up_in.size() * 2, cudaMemcpyHostToDevice);
+    std::printf("running upscaler forward ...\n");
+    ErrorCode rc = latent_upsampler_forward(w, sc, d_in, T, H, W, d_out);
+    std::printf("latent_upsampler_forward: %d (%s)\n", (int)rc, rc == ErrorCode::OK ? "OK" : "FAIL");
+    if (rc != ErrorCode::OK) return 1;
+
+    std::vector<uint16_t> eng(up_out.size());
+    cudaMemcpy(eng.data(), d_out, up_out.size() * 2, cudaMemcpyDeviceToHost);
+
+    auto f32of = [](uint16_t b) -> float { uint32_t u = (uint32_t)b << 16; float v; std::memcpy(&v, &u, 4); return v; };
+    double num = 0, den = 0, mx = 0; size_t be = 0, nf = 0;
+    for (size_t i = 0; i < eng.size(); i++) {
+        float x = f32of(eng[i]), y = f32of(up_out[i]);
+        if (!std::isfinite(x) || !std::isfinite(y)) { ++nf; continue; }
+        double d = x - y; num += d * d; den += (double)y * y;
+        if (std::fabs(d) > mx) mx = std::fabs(d);
+        if (eng[i] == up_out[i]) ++be;
+    }
+    double rel = den > 0 ? std::sqrt(num / den) : 0.0;
+    std::printf("upscaler vs up_out: relL2=%.4e maxabs=%.4g bitexact=%.2f%% nonfinite=%zu\n",
+                rel, mx, 100.0 * (double)be / (double)eng.size(), nf);
+    bool ok = (rel <= 5e-2);
+    std::printf("UPS (8a): %s (relL2=%.4e, thr 5e-2)\n", ok ? "PASS" : "FAIL", rel);
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) return usage();
     std::string mode = argv[1];
@@ -2919,6 +2995,8 @@ int main(int argc, char** argv) {
         return traj_test_cmd(argv[2], argv[3], argv[4]);
     if (mode == "--conn-test" && argc > 4)
         return conn_test_cmd(argv[2], argv[3], argv[4]);
+    if (mode == "--ups-test" && argc > 3)
+        return ups_test_cmd(argv[2], argv[3]);
     if (mode == "--kops-test" && argc > 2)
         return kops_test_cmd(argv[2]);
     if (mode == "--nvfp4-dequant" && argc > 4)

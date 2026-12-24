@@ -244,7 +244,10 @@ PROCESS_OUTPUT (av_model.py:1035 / model.py:1423):
 - **7d. DONE** (`connector.hpp` + dit_block.cpp): caption_projection is the IDENTITY (config-verified);
   embeddings connectors (8+8 gated blocks, 1D split rope, register pad) reproduce the production
   contexts; `--conn-test` PASS (relL2 4.16e-3; cond_out halves bit-exact vs dump5d v/a_context).
-- **8a.** LatentUpsampler (x2) stage: DiT latent 8x12 -> 16x24 (72 tensors). Gate vs production.
+- **8a. DONE** (`latent_upsampler.hpp/cpp` + kernels): LatentUpsampler (x2) 8x12 -> 16x24 (72 tensors);
+  `--ups-test` PASS (relL2 2.53e-2, thr 5e-2). Two fixes: GroupNorm affine staged to device (host-mapped
+  safetensors unreadable by kernels) + conv3d ZERO temporal padding (torch Conv3d parity, not the VAE's
+  replicate-edge). See "8a DONE" below.
 - **8b.** ffmpeg mux (VideoVAE frames + BWE wav48 -> mp4).
 - **8c.** End-to-end: text -> base sample -> upscale -> refine sample -> video/audio VAE -> vocoder/BWE ->
   mux; validate vs ref_ltx23_121f.mp4 (same seed => near-bit-exact latent; decode chain already gated).
@@ -413,6 +416,28 @@ The central 7c risk (reproducing production's seeded RNG) is resolved on both st
   outlier — bf16 GEMM ordering). Cross-check: cond_out halves vs dump5d v_context/a_context (a SEPARATE
   run): **100% bit-exact** (confirms run-to-run determinism + the chain). **Text->context chain VALIDATED.**
   The gemma3 forward itself is deferred ("engine gemma3 later"); 8c consumes the dumped conditioning.
+
+**8a DONE (2026-12-24) — LTX-2.3 spatial latent upscaler (x2): PASS (relL2 2.53e-2, thr 5e-2).**
+- **Architecture** (`latent_upsampler.hpp/cpp`, 72 bf16 tensors): initial_conv Conv3d(128->1024,k3,p1) ->
+  GroupNorm(32,1024,eps 1e-5,affine) -> SiLU -> 4x ResBlock(1024) [conv1->GN->SiLU->conv2->GN->SiLU(+res)]
+  -> per-frame Conv2d(1024->4096,k3,p1) + PixelShuffle x2 (d2s_shuffle p1=1,p2=2,p3=2) -> 4x ResBlock(1024)
+  -> final_conv Conv3d(1024->128). Geometry [1,128,16,8,12] -> [1,128,16,16,24] (T=16 untouched).
+- **New kernels** (kernels.cu/hpp): `groupnorm_bf16_gpu` (affine GroupNorm, biased var, f32-through single
+  rounding; `d_block_sum2` two-value block reduce), `im2col2d_k3_pl_gpu` (k=c*9+kh*3+kw), and
+  `im2col_conv3d_k3_zt_pl_gpu` (Conv3d im2col with ZERO temporal padding).
+- **Fix 1 — GroupNorm affine on host**: the norm weight/bias live in the host-mapped safetensors file; CUDA
+  kernels cannot read host memory (illegal address). Staged into the device bias tile before each kernel
+  (`gn_stage`: weight->btile, bias->btile+C). (Conv weights were already H2D-copied per call.)
+- **Fix 2 — conv3d temporal padding**: vae.cpp's im2col uses temporal REPLICATE-edge (causal VAE), but the
+  upscaler's plain torch Conv3d(padding=1) uses ZERO padding on all dims. The mismatch corrupted exactly the
+  temporal-boundary frames (t=0/15: relL2 ~0.2, ~99% of values) while interior frames matched to bf16 noise.
+  Fixed with the zero-temporal im2col; s0_convin dropped 5.8e-2 -> 2.8e-3 and the gate went 1.24 -> 2.53e-2.
+- **Capture**: `patch8a.py` hooks `LatentUpsampler.forward` (dumps up_in [1,128,16,8,12] + up_out
+  [1,128,16,16,24], bf16); latent_upsampler.py restored pristine. Torch reference (`ref_ups.py`) reproduces
+  up_out BIT-EXACT (relL2 0) — ground truth. Engine stage dumps via env `LTX_UPS_DUMP`.
+- **Gate (`--ups-test`)**: engine vs up_out **relL2 2.53e-2** (maxabs 0.047, no non-finite; thr 5e-2).
+  Intermediate stages accumulate bf16/GroupNorm error (pre-res 8e-2, post-res 1.15e-1) but the final output
+  lands at 2.53e-2 — under threshold, consistent with the sampler's 2.92e-2.
 
 ## 10. Engine mapping (ltx-strata)
 

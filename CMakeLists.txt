@@ -43,6 +43,7 @@ set(SOURCES
     src/vae.cpp
     src/audio_vae.cpp
     src/vocoder.cpp
+    src/latent_upsampler.cpp
     src/text_projection.cpp
     src/dit_model.cpp
     src/dit_wrapper.cpp
