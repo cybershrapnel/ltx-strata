@@ -299,6 +299,16 @@ Output adaLN weight `scale_shift_table` (2,dim)[video] / `audio_scale_shift_tabl
 splits x=(vx,ax) + emb=(v_emb,a_emb): video via `super()._process_output`, audio via `audio_norm_out` ->
 `ax*(1+a_scale)+a_shift` -> `audio_proj_out` -> `a_patchifier.unpatchify(channels, freq)`.
 
+**7c-1 GGUF tensor map (all confirmed present):** patchify `patchify_proj.{weight,bias}` (128->4096),
+`audio_patchify_proj.{weight,bias}` (128->2048); output adaLN `scale_shift_table` (2,4096),
+`audio_scale_shift_table` (2,2048); output proj `proj_out.{weight,bias}` (4096->128),
+`audio_proj_out.{weight,bias}` (2048->128); timestep embedders `adaln_single.emb.timestep_embedder.
+linear_1/2.{weight,bias}` + `audio_adaln_single.emb.timestep_embedder.linear_1/2.{weight,bias}`.
+`norm_out`/`audio_norm_out` = LayerNorm(elementwise_affine=False, eps 1e-6) — NO weights.
+**Output adaLN emb = the RAW `adaln_single.emb` output (B,4096) = timestep_embedder(timestep)** — distinct
+from the 9-row block `v_timestep` (which is adaln_single.linear(silu(emb))). The timestep_embedder MLP
+(sinusoidal -> linear_1 -> act -> linear_2) must be stood up to produce it.
+
 **Sub-steps:** 7c-1 latent<->token wrapper (patchify + output adaLN/proj_out + unpatchify);
 7c-2 euler_ancestral sampler + flow + seeded noise; 7c-3 production dump (initial+final latent) + gate.
 
