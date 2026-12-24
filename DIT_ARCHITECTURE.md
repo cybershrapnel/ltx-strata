@@ -316,11 +316,23 @@ from the 9-row block `v_timestep` (which is adaln_single.linear(silu(emb))). The
 - `TimestepEmbedding(in=256, time_embed_dim=dim)`: `linear_1` 256->dim -> SiLU -> `linear_2` dim->dim -> emb (N,dim).
 - Video dim=4096 (`adaln_single.emb.timestep_embedder.linear_1/2`), audio dim=2048 (`audio_adaln_single.emb...`).
 - `norm_out`/`audio_norm_out` = `torch.nn.functional.layer_norm` (no affine, eps 1e-6) — engine uses `layernorm_f32_gpu`
-  (bf16 tokens -> f32 -> LN -> bf16; confirm accumulation matches at the 7c-3 gate).
+  (bf16 tokens -> f32 -> LN -> bf16). **RESOLVED at 7c-1 gate D: accumulation matches production (relL2 1.75e-5, 99.99% bitexact).**
 - Kernel map: patchify_proj/proj_out/linear_1/linear_2 = `gemm_bf16_bias_bf16out`(+`_bt`); SiLU = `silu_bf16_gpu`.
 
 **Sub-steps:** 7c-1 latent<->token wrapper (patchify + output adaLN/proj_out + unpatchify);
 7c-2 euler_ancestral sampler + flow + seeded noise; 7c-3 production dump (initial+final latent) + gate.
+
+**7c-1 DONE (2026-12-24) — `dit_wrapper.hpp/cpp` + `--ditwrap-test`.** New production capture
+(`patch5d_v5.py`: hooks at forward entry + `_process_output` dump `lat_v/lat_a/v_ts/a_ts/v_emb/a_emb/
+out_v_lat/out_a_lat`; v_ts=a_ts=1.0 f32; ts_input = 1.0*1000). GGUF facts (probe7c): Linear weights
+BF16 (type 30), biases + sst tables F32 (type 0); **GGUF offsets are relative to the data-region start**
+(`data_offset_` in gguf.cpp) — the two top-level `scale_shift_table`s carry offsets 0/16384, engine reads
+them correctly via `tensor_data()`. Gate results vs production (thr: A/B 1e-2, C 5e-3, D 1e-2, E 5e-2):
+- A  v_temb vs v_emb      relL2=1.39e-4 (67% bitexact)   A2 vs v_timestep 2.99e-4 (98%)
+- B  a_temb vs a_emb      relL2=3.90e-5 (75%)            B2 vs a_timestep 1.63e-5 (99.5%)
+- C  patchify_v 2.67e-3;  patchify_a **bit-exact**
+- D  output_v 1.75e-5 (99.99%); output_a **bit-exact**  -> output adaLN path CONFIRMED
+- E  FULL wrapper (patchify->48 blocks->output): v 6.91e-3, a 6.81e-3  -> **PASS**
 
 ## 10. Engine mapping (ltx-strata)
 
