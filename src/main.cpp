@@ -15,6 +15,8 @@
 #include "text_projection.hpp"
 #include "dit_model.hpp"
 #include "dit_wrapper.hpp"
+#include "dit_rng.hpp"
+#include "dit_sampler.hpp"
 #include <array>
 #include <random>
 #include "safetensors.hpp"
@@ -2387,6 +2389,100 @@ int ditwrap_test_cmd(const std::string& dir, const std::string& gguf) {
     return all_ok ? 0 : 1;
 }
 
+// ============================================================================
+// --sampler-test: 7c-2 RNG + RF-step gate (vs torch reference dumps in rngref).
+//   R1: CPU initial noise (MT19937 + NormalFill16 cephes) bit-exact.
+//   R2: CUDA per-step noise (cuRAND Philox4_32_10) bit-exact, draws 0 and 1.
+//   R3: RF euler-ancestral step kernel bit-exact vs embedded numpy-f32 ref.
+// ============================================================================
+int sampler_test_cmd(const std::string& dir) {
+    using namespace ltx_strata;
+    bool all_ok = true;
+    auto load_file = [&](const std::string& path, void* dst, size_t bytes) -> bool {
+        FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) { std::printf("  load FAIL: %s\n", path.c_str()); return false; }
+        size_t rd = std::fread(dst, 1, bytes, f);
+        std::fclose(f);
+        if (rd != bytes) { std::printf("  short read: %s\n", path.c_str()); return false; }
+        return true;
+    };
+    auto cmp_bits = [](const void* a, const void* b, size_t n, size_t es) -> size_t {
+        const char *pa = (const char*)a, *pb = (const char*)b;
+        size_t bad = 0;
+        for (size_t i = 0; i < n; i++)
+            if (std::memcmp(pa + i * es, pb + i * es, es) != 0) bad++;
+        return bad;
+    };
+
+    // ---- R1: CPU initial noise (video 196608 + audio 16128, seed 42) ----
+    {
+        std::vector<uint16_t> ev(196608), ea(16128), rv(196608), ra(16128);
+        if (!load_file(dir + "/cpu_v196608.u16", rv.data(), rv.size() * 2) ||
+            !load_file(dir + "/cpu_a16128.u16", ra.data(), ra.size() * 2))
+            return 1;
+        ltx::initial_noise_bf16(ev.data(), ea.data(), 42);
+        size_t bv = cmp_bits(ev.data(), rv.data(), ev.size(), 2);
+        size_t ba = cmp_bits(ea.data(), ra.data(), ea.size(), 2);
+        std::printf("R1 cpu initial noise: video %s (%zu/%zu mismatch)  audio %s (%zu/%zu)\n",
+                    bv ? "FAIL" : "bitexact", bv, ev.size(), ba ? "FAIL" : "bitexact", ba, ea.size());
+        if (bv || ba) all_ok = false;
+    }
+
+    // ---- R2: CUDA per-step noise (212736 f32, seed 42, draws 0+1) ----
+    {
+        const size_t N = 212736;
+        std::vector<float> r1(N), r2(N), got(N);
+        if (!load_file(dir + "/cuda_s1_212736.f32", r1.data(), N * 4) ||
+            !load_file(dir + "/cuda_s2_212736.f32", r2.data(), N * 4))
+            return 1;
+        float* dx = nullptr;
+        if (cudaMalloc(&dx, N * 4) != cudaSuccess) { std::printf("  cudaMalloc FAIL\n"); return 1; }
+        if (ltx_noise_cuda(dx, N, 42, 0)) { std::printf("  R2 draw0 launch FAIL\n"); return 1; }
+        cudaMemcpy(got.data(), dx, N * 4, cudaMemcpyDeviceToHost);
+        size_t b0 = cmp_bits(got.data(), r1.data(), N, 4);
+        if (ltx_noise_cuda(dx, N, 42, 1)) { std::printf("  R2 draw1 launch FAIL\n"); return 1; }
+        cudaMemcpy(got.data(), dx, N * 4, cudaMemcpyDeviceToHost);
+        size_t b1 = cmp_bits(got.data(), r2.data(), N, 4);
+        std::printf("R2 cuda per-step noise: draw0 %s (%zu/%zu)  draw1 %s (%zu/%zu)\n",
+                    b0 ? "FAIL" : "bitexact", b0, N, b1 ? "FAIL" : "bitexact", b1, N);
+        if (b0 || b1) all_ok = false;
+        cudaFree(dx);
+    }
+
+    // ---- R3: RF step kernel vs numpy-f32 reference (first base step) ----
+    {
+        const int N = 8;
+        float x[8]     = {1.5f, -2.25f, 0.75f, 3.0f, -1.125f, 0.5f, 2.75f, -0.375f};
+        float x0[8]    = {0.25f, -1.5f, 1.25f, 2.5f, -0.75f, 0.125f, 2.0f, -0.5f};
+        float noise[8] = {0.5f, -0.25f, 1.0f, 0.125f, -0.75f, 0.375f, -0.125f, 0.625f};
+        // expected bits: numpy f32, torch op order (rf_ref.py, 2026-12-24)
+        const uint32_t exp_bits[8] = {0x3f966ffd, 0xbfab6b64, 0x3f9ed2e1, 0x3fcdfc57,
+                                      0xbf9aa16e, 0x3f124e37, 0x3fa22ad2, 0x3eb2fb8e};
+        float *dx = nullptr, *d0 = nullptr, *dn = nullptr;
+        cudaMalloc(&dx, N * 4); cudaMalloc(&d0, N * 4); cudaMalloc(&dn, N * 4);
+        cudaMemcpy(dx, x, N * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d0, x0, N * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dn, noise, N * 4, cudaMemcpyHostToDevice);
+        int rc = ltx_rf_step(dx, d0, dn, 1.0f, 0.99375f, 1.0f, 1.0f, N);
+        float out[8];
+        cudaMemcpy(out, dx, N * 4, cudaMemcpyDeviceToHost);
+        size_t bad = 0;
+        for (int i = 0; i < N; i++) {
+            uint32_t b; std::memcpy(&b, &out[i], 4);
+            if (b != exp_bits[i]) {
+                bad++;
+                std::printf("  [%d] got 0x%08x want 0x%08x\n", i, b, exp_bits[i]);
+            }
+        }
+        std::printf("R3 RF step kernel (sig 1.0->0.99375 eta=1): %s\n", bad ? "FAIL" : "bitexact");
+        if (rc || bad) all_ok = false;
+        cudaFree(dx); cudaFree(d0); cudaFree(dn);
+    }
+
+    std::printf("SAMPLER (7c-2): %s\n", all_ok ? "PASS" : "FAIL");
+    return all_ok ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) return usage();
     std::string mode = argv[1];
@@ -2424,6 +2520,8 @@ int main(int argc, char** argv) {
         return ditmodel_test_cmd(argv[2], argv[3]);
     if (mode == "--ditwrap-test" && argc > 3)
         return ditwrap_test_cmd(argv[2], argv[3]);
+    if (mode == "--sampler-test" && argc > 2)
+        return sampler_test_cmd(argv[2]);
     if (mode == "--kops-test" && argc > 2)
         return kops_test_cmd(argv[2]);
     if (mode == "--nvfp4-dequant" && argc > 4)

@@ -320,7 +320,7 @@ from the 9-row block `v_timestep` (which is adaln_single.linear(silu(emb))). The
 - Kernel map: patchify_proj/proj_out/linear_1/linear_2 = `gemm_bf16_bias_bf16out`(+`_bt`); SiLU = `silu_bf16_gpu`.
 
 **Sub-steps:** 7c-1 latent<->token wrapper (patchify + output adaLN/proj_out + unpatchify);
-7c-2 euler_ancestral sampler + flow + seeded noise; 7c-3 production dump (initial+final latent) + gate.
+7c-2 euler_ancestral sampler + flow + seeded noise — **DONE**; 7c-3 production dump (initial+final latent) + gate.
 
 **7c-1 DONE (2026-12-24) — `dit_wrapper.hpp/cpp` + `--ditwrap-test`.** New production capture
 (`patch5d_v5.py`: hooks at forward entry + `_process_output` dump `lat_v/lat_a/v_ts/a_ts/v_emb/a_emb/
@@ -333,6 +333,38 @@ them correctly via `tensor_data()`. Gate results vs production (thr: A/B 1e-2, C
 - C  patchify_v 2.67e-3;  patchify_a **bit-exact**
 - D  output_v 1.75e-5 (99.99%); output_a **bit-exact**  -> output adaLN path CONFIRMED
 - E  FULL wrapper (patchify->48 blocks->output): v 6.91e-3, a 6.81e-3  -> **PASS**
+
+**7c-2 DONE (2026-12-24) — `dit_rng.{hpp,cpp}` + `dit_sampler.{hpp,cu}` + `--sampler-test`: ALL BIT-EXACT, PASS.**
+The central 7c risk (reproducing production's seeded RNG) is resolved on both streams:
+- **CPU initial noise** (`prepare_noise` -> `torch.manual_seed(42)` -> `randn(f32, device="cpu")` ->
+  `.to(bf16)`; video 196608 drawn first, then audio 16128, SAME generator): MT19937 `init_genrand` +
+  standard twist/temper; uniform = `(temper(w) & 0xFFFFFF) * 2^-24` (torch `uniform_real_distribution<float>`
+  low-24 bits — verified vs `torch.rand`); `NormalFill16` (size>=16 path, AVX2 cephes variant):
+  `u1=1-u[j]; u2=u[j+8]; r=sqrtf(-2*log256(u1)); theta=f32(2pi)*u2; out[j]=r*cos(theta); out[j+8]=r*sin(theta)`
+  with cephes `log256_ps`/`sincos256_ps` ported scalar-f32 from avx_mathfun.h (v2.5.0; per-lane IEEE ops
+  make the scalar port identical to the AVX2 lanes). sizes %16==0 -> no tail redraw.
+  **Gate R1: video 0/196608 + audio 0/16128 BIT-EXACT vs torch dumps** (315+ twists across the stream).
+- **CUDA per-step noise** (`default_noise_sampler` -> `Generator(cuda).manual_seed(42)`; per step
+  `randn(212736, f32)`): torch CUDA path = cuRAND Philox4_32_10 — per thread `curand_init(seed,
+  subseq=gtid, offset)` + `curand_normal4` (Box-Muller: `u=x*2^-32+2^-33`, `v=y*(2^-32*2pi)+…`,
+  `s=sqrtf(-2*logf(u))`, `__sincosf`); grid-stride unroll=4 block=256,
+  `grid=min(SMs*(maxThr/256), ceil(numel/256))`; `counter_offset=((numel-1)/(256*grid*4)+1)*4`;
+  draw k uses `offset = k*counter_offset`. Engine kernel replicates exactly (curand headers from pip
+  `nvidia-curand-cu12` 10.3.10.19 copied into `C:\cuda129\Library\include`; CUDA 12.9 curand ==
+  torch cu130 curand — algorithm frozen across versions).
+  **Gate R2: draw0 + draw1 each 0/212736 BIT-EXACT vs torch dumps (offset advance confirmed).**
+- **RF step** (`sample_euler_ancestral_RF` — the RF variant RUNS because LTX `model_sampling` is a
+  CONST subclass; `s_noise = 1.0*noise_scale = 1.0`; `**0.5` dispatches to `sqrt_kernel_cuda`,
+  `**2` -> `base*base`): torch runs each op as a SEPARATE kernel (one rounding each) — the engine
+  kernel uses explicit `__fdiv_rn/__fsqrt_rn/__fmul_rn/__fadd_rn` throughout (no FMA contraction).
+  **Gate R3: BIT-EXACT vs independent numpy-f32 reference (rf_ref.py) on the first base step.**
+- **Fast-math finding:** `--use_fast_math` shifts `logf` by 1 ulp (`logf(0.5)`: 0xBF317217 vs IEEE
+  0xBF317218) and `-prec-*` restore flags do NOT fix it (probe_fm2 verified) — removed from the global
+  CUDA flags; the four pre-7c-2 `.cu` files keep it via per-source `COMPILE_OPTIONS` (their gated
+  numerics are unchanged); `dit_sampler.cu` compiles IEEE-precise.
+- Sampler constants: base sigmas `[1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0]`
+  (8 steps; last step `sigmas[i+1]==0` -> `x = denoised`, no noise); eta=1.0; CFG=1.0 single forward
+  (samplers.py `sampling_function` cfg1 optimization); noise_scale/audio_shift = defaults 1.0 for LTX.
 
 ## 10. Engine mapping (ltx-strata)
 
