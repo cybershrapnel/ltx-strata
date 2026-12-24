@@ -12,6 +12,7 @@
 #include "vae.hpp"
 #include "audio_vae.hpp"
 #include "vocoder.hpp"
+#include "text_projection.hpp"
 #include <array>
 #include <random>
 #include "safetensors.hpp"
@@ -1792,6 +1793,89 @@ int audiobwe_test_cmd(const std::string& st_path, const std::string& dir) {
     return pass ? 0 : 1;
 }
 
+// Text projection gate: hidden [1,49,S,3840] -> RMS-norm+flatten(d*L+l)+scale -> 2 GEMMs.
+// Compared against the REAL production DualLinearProjection output (build/textref, dumped
+// by text_ref.py on synthetic hidden states incl. an all-zero padding token).
+int textproj_test_cmd(const std::string& st_path, const std::string& dir) {
+    auto load_u16 = [&](const std::string& path, std::vector<uint16_t>& out) -> bool {
+        FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) { std::printf("%s missing\n", path.c_str()); return false; }
+        std::fseek(f, 0, SEEK_END); long sz = std::ftell(f); std::fseek(f, 0, SEEK_SET);
+        out.resize((size_t)sz / 2);
+        size_t rd = std::fread(out.data(), 2, out.size(), f);
+        std::fclose(f);
+        return rd == out.size();
+    };
+    std::vector<uint16_t> h_hidden, h_proj;
+    if (!load_u16(dir + "/hidden.u16", h_hidden)) return 1;
+    if (!load_u16(dir + "/proj.u16", h_proj)) return 1;
+    const int B = 1, L = 49, D = 3840, S = 256, OV = 4096, OA = 2048;
+    if (h_hidden.size() != (size_t)B * L * S * D) { std::printf("hidden size %zu != %zu\n", h_hidden.size(), (size_t)B * L * S * D); return 1; }
+    if (h_proj.size() != (size_t)B * S * (OV + OA)) { std::printf("proj size %zu != %zu\n", h_proj.size(), (size_t)B * S * (OV + OA)); return 1; }
+
+    SafetensorsFile st;
+    if (st.open(st_path) != ErrorCode::OK) { std::printf("safetensors open FAIL\n"); return 1; }
+    TextProjW w;
+    if (text_projection_load(st, w) != ErrorCode::OK) { std::printf("textproj load FAIL\n"); return 1; }
+    std::printf("weights loaded: L=%d D=%d out_v=%d out_a=%d\n", w.L, w.D, w.out_v, w.out_a);
+    if (w.out_v != OV || w.out_a != OA) { std::printf("out dims mismatch\n"); return 1; }
+
+    const size_t M = (size_t)B * S, K = (size_t)L * D;
+    uint16_t *d_hidden = nullptr, *d_wv = nullptr, *d_bv = nullptr, *d_wa = nullptr, *d_ba = nullptr,
+             *d_video = nullptr, *d_audio = nullptr, *d_aggv = nullptr, *d_agga = nullptr;
+    float* d_rstd = nullptr;
+    if (cudaMalloc(&d_hidden, h_hidden.size() * 2) ||
+        cudaMalloc(&d_wv, w.wv.numel * 2) || cudaMalloc(&d_bv, w.bv.numel * 2) ||
+        cudaMalloc(&d_wa, w.wa.numel * 2) || cudaMalloc(&d_ba, w.ba.numel * 2) ||
+        cudaMalloc(&d_video, M * OV * 2) || cudaMalloc(&d_audio, M * OA * 2) ||
+        cudaMalloc(&d_aggv, M * K * 2) || cudaMalloc(&d_agga, M * K * 2) ||
+        cudaMalloc(&d_rstd, M * L * 4)) { std::printf("alloc FAIL\n"); return 1; }
+    cudaMemcpy(d_hidden, h_hidden.data(), h_hidden.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_wv, w.wv.data, w.wv.numel * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_bv, w.bv.data, w.bv.numel * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_wa, w.wa.data, w.wa.numel * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_ba, w.ba.data, w.ba.numel * 2, cudaMemcpyHostToDevice);
+    if (lt_init_workspace(64ull * 1024 * 1024) != KernelStatus::OK) { std::printf("lt ws FAIL\n"); return 1; }
+
+    std::printf("running text projection hidden [%d,%d,%d,%d] ...\n", B, L, S, D);
+    ErrorCode rc = text_projection_forward(w, d_hidden, B, S, d_wv, d_bv, d_wa, d_ba,
+                                           d_video, d_audio, d_aggv, d_agga, d_rstd);
+    std::printf("text_projection_forward: %d (%s)\n", (int)rc, rc == ErrorCode::OK ? "OK" : "FAIL");
+    if (rc != ErrorCode::OK) return 1;
+
+    std::vector<uint16_t> video(M * OV), audio(M * OA);
+    cudaMemcpy(video.data(), d_video, M * OV * 2, cudaMemcpyDeviceToHost);
+    cudaMemcpy(audio.data(), d_audio, M * OA * 2, cudaMemcpyDeviceToHost);
+
+    // production proj [B,S,6144] (B=1): video = proj[s, 0:4096], audio = proj[s, 4096:6144].
+    auto f32of = [](uint16_t b) -> float { uint32_t u = (uint32_t)b << 16; float v; std::memcpy(&v, &u, 4); return v; };
+    auto cmp_half = [&](const char* name, const std::vector<uint16_t>& mine, int off, int width) -> double {
+        double se = 0, sr = 0, mx = 0; size_t be = 0, nf = 0;
+        for (size_t s = 0; s < M; ++s)
+            for (int j = 0; j < width; ++j) {
+                uint16_t a = mine[s * width + j];
+                uint16_t r = h_proj[s * (OV + OA) + off + j];
+                float fa = f32of(a), fr = f32of(r);
+                if (!std::isfinite(fa) || !std::isfinite(fr)) { ++nf; continue; }
+                double d = std::fabs((double)fa - fr);
+                se += d * d; sr += (double)fr * fr;
+                if (d > mx) mx = d;
+                be += (a == r);
+            }
+        double rel = std::sqrt(se / std::max(sr, 1e-30));
+        std::printf("%-6s: relL2=%.4e maxabs=%.4g bitexact=%.2f%% nonfinite=%zu\n",
+                    name, rel, mx, 100.0 * (double)be / (double)(M * width), nf);
+        return rel;
+    };
+    double rel_v = cmp_half("video", video, 0, OV);
+    double rel_a = cmp_half("audio", audio, OV, OA);
+    // Projection is shallow (RMS norm + one GEMM): expect ~1e-3 f32-vs-bf16 divergence.
+    const bool pass = rel_v <= 2e-2 && rel_a <= 2e-2;
+    std::printf("TEXT PROJ TEST: %s\n", pass ? "PASS" : "FAIL");
+    lt_destroy_workspace();
+    return pass ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) return usage();
     std::string mode = argv[1];
@@ -1823,6 +1907,8 @@ int main(int argc, char** argv) {
         return audiovoc_test_cmd(argv[2], argv[3]);
     if (mode == "--audiobwe-test" && argc > 3)
         return audiobwe_test_cmd(argv[2], argv[3]);
+    if (mode == "--textproj-test" && argc > 3)
+        return textproj_test_cmd(argv[2], argv[3]);
     if (mode == "--kops-test" && argc > 2)
         return kops_test_cmd(argv[2]);
     if (mode == "--nvfp4-dequant" && argc > 4)

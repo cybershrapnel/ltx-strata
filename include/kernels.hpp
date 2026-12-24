@@ -177,6 +177,10 @@ void stft_conv_gpu(const uint16_t* x, const uint16_t* basis, uint16_t* y,
 void magnitude_gpu(const uint16_t* spec, uint16_t* mag, int C, int n_freqs, int n_frames);
 void mel_proj_log_gpu(const uint16_t* mag, const uint16_t* mel_basis, uint16_t* out,
                       int C, int n_mel, int n_freqs, int n_frames);
+// Text projection: per-(token,tap) RMS stats + aggregate scatter (movedim+flatten d*L+l + scale).
+void text_rstd_gpu(const uint16_t* hidden, float* rstd, int B, int L, int S, int D);
+void text_agg_scatter_gpu(const uint16_t* hidden, const float* rstd, uint16_t* agg_v, uint16_t* agg_a,
+                          int B, int L, int S, int D, float scale_v, float scale_a);
 
 // Space-to-depth inverse (DepthToSpaceUpsample shuffle): x [T,H,W,Ctot] with
 // Ctot = C*p1*p2*p3; channel o = ((c*p1+dt)*p2+dh)*p3+dw -> out pos (t*p1+dt, h*p2+dh,

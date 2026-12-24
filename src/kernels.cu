@@ -1396,6 +1396,68 @@ void mel_proj_log_gpu(const uint16_t* mag, const uint16_t* mel_basis, uint16_t* 
     k_mel_proj_log<<<blocks < 65535 ? blocks : 65535, 256>>>(mag, mel_basis, out, C, n_mel, n_freqs, n_frames);
 }
 
+// ---------------- text projection kernels ----------------
+
+// rstd[(b*S+s)*L + l] = rsqrt(mean_d(hidden[b,l,s,d]^2) + 1e-6); mean rounded to bf16
+// (torch bf16 mean semantics), rsqrt result rounded to bf16 then held as f32.
+// hidden [B, L, S, D] layer-major (L=49 taps). One thread per (b,s,l), serial D-reduction.
+__global__ void k_text_rstd(const uint16_t* __restrict__ hidden, float* __restrict__ rstd,
+                            int B, int L, int S, int D) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t total = (size_t)B * S * L;
+    if (idx >= total) return;
+    const int l = (int)(idx % L);
+    const int s = (int)((idx / L) % S);
+    const int b = (int)(idx / ((size_t)L * S));
+    const size_t base = (((size_t)b * L + l) * S + s) * D;
+    float sum = 0.f;
+    for (int d = 0; d < D; ++d) {
+        const float v = d_bf2f(hidden[base + d]);
+        const float sq = d_bf2f(d_f2bf(v * v));   // x**2 -> bf16 (torch opmath semantics)
+        sum += sq;
+    }
+    const float mean = sum / (float)D;
+    const float mean_bf = d_bf2f(d_f2bf(mean));
+    rstd[idx] = d_bf2f(d_f2bf(rsqrtf(mean_bf + 1e-6f)));
+}
+void text_rstd_gpu(const uint16_t* hidden, float* rstd, int B, int L, int S, int D) {
+    const size_t total = (size_t)B * S * L;
+    const int blocks = (int)((total + 255) / 256);
+    k_text_rstd<<<blocks < 65535 ? blocks : 65535, 256>>>(hidden, rstd, B, L, S, D);
+}
+
+// Aggregate scatter: agg[bs, p] with p = d*L + l (flatten of [D, L] after movedim).
+//   nv  = bf16(hidden[b,l,s,d] * rstd[bs,l])            (per-token-per-tap RMS norm)
+//   agg_v[bs,p] = bf16(nv * scale_v);  agg_a[bs,p] = bf16(nv * scale_a)
+// hidden [B,L,S,D]; rstd [B*S, L] f32; agg_v/agg_a [B*S, D*L]. Grid-stride.
+__global__ void k_text_agg_scatter(const uint16_t* __restrict__ hidden, const float* __restrict__ rstd,
+                                   uint16_t* __restrict__ agg_v, uint16_t* __restrict__ agg_a,
+                                   int B, int L, int S, int D, float scale_v, float scale_a) {
+    const size_t DL = (size_t)D * L;
+    const size_t total = (size_t)B * S * DL;
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t q = (size_t)blockIdx.x * blockDim.x + threadIdx.x; q < total; q += stride) {
+        const size_t bs = q / DL;
+        const size_t p = q % DL;
+        const int s = (int)(bs % (size_t)S);
+        const int b = (int)(bs / (size_t)S);
+        const int l = (int)(p % (size_t)L);
+        const int d = (int)(p / (size_t)L);
+        const size_t hidx = (((size_t)b * L + l) * S + s) * D + d;
+        const float r = rstd[bs * L + l];
+        const float nv = d_bf2f(d_f2bf(d_bf2f(hidden[hidx]) * r));   // round 1: normalize
+        agg_v[q] = d_f2bf(nv * scale_v);                              // round 2: scale
+        agg_a[q] = d_f2bf(nv * scale_a);
+    }
+}
+void text_agg_scatter_gpu(const uint16_t* hidden, const float* rstd, uint16_t* agg_v, uint16_t* agg_a,
+                          int B, int L, int S, int D, float scale_v, float scale_a) {
+    const size_t total = (size_t)B * S * D * L;
+    int blocks = (int)((total + 255) / 256);
+    if (blocks > 65535) blocks = 65535;
+    k_text_agg_scatter<<<blocks, 256>>>(hidden, rstd, agg_v, agg_a, B, L, S, D, scale_v, scale_a);
+}
+
 __global__ void k_d2s_shuffle(const uint16_t* __restrict__ x, uint16_t* __restrict__ out,
                               size_t T, size_t H, size_t W, size_t Ctot,
                               size_t p1, size_t p2, size_t p3, int drop) {
