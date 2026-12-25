@@ -23,18 +23,23 @@
 //     (prod loader reshapes raw, no transpose)
 //     -> logical row r = contiguous dim slice at data[r*dim .. r*dim+dim)
 //  5. Sub-op order per block (av_model.py forward, inference path):
-//     video: rms_adaln(msa) -> self-attn(rope q/k, gate) -> gated residual
-//            -> text x-attn (adaLN Q rows 6-8, ctx modulated by prompt tables) -> residual
-//     audio: mirror
-//     AV-CA: ax_norm3 = rms_norm(ax) plain; a2v (q=video rms_adaln'd, kv=audio modulated)
-//            -> gated residual (video gate row 4); v2a mirror (audio gate row 4)
-//     FF: rms_adaln(mlp rows 3-4) -> net.0.proj(+bias) -> gelu_tanh -> net.2(+bias)
-//         -> gated residual (row 5). [LTX FeedForward = plain MLP, tanh-approx gelu]
-//     NOTE audio-side plain-rms paths use per-op bf16 rounding EXCEPT video rms_adaln
-//     which uses the ck DISPATCH fused chain (kernels.cu k_rms_adaln).
+//       video: rms_adaln(msa) -> self-attn(rope q/k, gate) -> gated residual
+//              -> text x-attn (adaLN Q rows 6-8, ctx modulated by prompt tables) -> residual
+//       audio: mirror
+//       AV-CA: ax_norm3 = rms_norm(ax) plain; a2v (q=video rms_adaln'd, kv=audio modulated)
+//              -> gated residual (video gate row 4); v2a mirror (audio gate row 4)
+//       FF: rms_adaln(mlp rows 3-4) -> net.0.proj(+bias) -> gelu_tanh -> net.2(+bias)
+//           -> gated residual (row 5). [LTX FeedForward = plain MLP, tanh-approx gelu]
+//       NOTE audio-side plain-rms paths use per-op bf16 rounding EXCEPT video rms_adaln
+//       which uses the ck DISPATCH fused chain (kernels.cu k_rms_adaln).
+//  6. LoRA (Step 8d): every linear may carry a LoraLayer (resolved by engine name in
+//     resolve_block_weights). When present, linear() merges delta = scale * B@A into the
+//     dequantized wt ile tile (gemm_bf16_lora_merge, beta=1, one bf16 rounding) BEFORE the
+//     main GEMM — ComfyUI calculate_weight semantics. nullptr => no LoRA (default paths).
 
 #include "arena.hpp"
 #include "gguf.hpp"
+#include "lora.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -57,10 +62,13 @@ struct AttnW {
     WRef qb, kb, vb, outb;    // biases [out]
     WRef qn, kn;              // q_norm/k_norm [inner] F32 (FULL-dim rms, eps 1e-5)
     WRef gw, gb;              // to_gate_logits stored (in, heads) + bias [heads]
+    // Step 8d LoRA deltas (keyed by engine name; nullptr = layer carries no LoRA).
+    const LoraLayer *lq = nullptr, *lk = nullptr, *lv = nullptr, *lout = nullptr, *lgw = nullptr;
 };
 
 struct FFW {                  // LTX MLP (model.py:316): net.0.proj stored (in, 4*dim);
     WRef p1, b1, p2, b2;      // net.2 stored (4*dim, out); gelu_tanh between; biases [out]
+    const LoraLayer *lp1 = nullptr, *lp2 = nullptr;  // Step 8d LoRA (net.0.proj / net.2)
 };
 
 struct DitBlockW {
@@ -115,12 +123,17 @@ struct DitBlockAct {
     void* raw = nullptr;      // raw quantized weight staging (H2D copy before GPU dequant)
     uint16_t* wtile = nullptr; // dequantized bf16 weight tile for the current GEMM
     uint16_t* btile = nullptr; // dequantized bf16 bias tile [N] (reuses raw staging)
+    uint16_t* lora_a = nullptr; // Step 8d: bf16 staging lora_A tile (rank, in) for the merge
+    uint16_t* lora_b = nullptr; // Step 8d: bf16 staging lora_B tile (out, rank)
     size_t work_elems = 0, scores_elems = 0, probs_elems = 0;
     size_t raw_bytes = 0, wtile_elems = 0, btile_elems = 0;
+    size_t lora_a_elems = 0, lora_b_elems = 0;
 };
 
 // Resolve the 86 tensors of transformer block `block` from an open GGUF by name.
-ErrorCode resolve_block_weights(GGUFFile& g, int block, DitBlockW& w);
+// `lora` (optional, Step 8d): when non-null, each linear's LoraLayer is attached by
+// engine name (nullptr stays for layers the LoRA does not target).
+ErrorCode resolve_block_weights(GGUFFile& g, int block, DitBlockW& w, const LoraModel* lora = nullptr);
 
 // Execute one transformer block in-place. Returns ErrorCode (OK / ERR_ARENA_EXHAUSTED /
 // ERR_CUDA_OOM / ERR_ARG...). Gate: 5d compares per-substep dumps vs patched ComfyUI.

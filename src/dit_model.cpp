@@ -55,8 +55,13 @@ ErrorCode dit_model_scratch_alloc(size_t Tv, size_t Ta, size_t Tp_v, size_t Tp_a
     if (!dm(&act.raw, raw_n)) return ErrorCode::ERR_CUDA_OOM;
     if (!dm((void**)&act.wtile, wtile_n * 2)) return ErrorCode::ERR_CUDA_OOM;
     if (!dm((void**)&act.btile, btile_n * 2)) return ErrorCode::ERR_CUDA_OOM;
+    // 8d LoRA merge staging: largest block LoRA tile is 115x4096 = 471k elems; 1M headroom.
+    const size_t lora_n = 1u << 20;
+    if (!dm((void**)&act.lora_a, lora_n * 2)) return ErrorCode::ERR_CUDA_OOM;
+    if (!dm((void**)&act.lora_b, lora_n * 2)) return ErrorCode::ERR_CUDA_OOM;
     act.work_elems = work_n; act.scores_elems = scores_n; act.probs_elems = scores_n;
     act.raw_bytes = raw_n; act.wtile_elems = wtile_n; act.btile_elems = btile_n;
+    act.lora_a_elems = lora_n; act.lora_b_elems = lora_n;
     return ErrorCode::OK;
 }
 
@@ -66,16 +71,18 @@ void dit_model_scratch_free(DitModelScratch& sc) {
     fr(sc.t_vav); fr(sc.t_aav); fr(sc.raw_stage);
     DitBlockAct& act = sc.act;
     fr(act.work); fr(act.scores); fr(act.probs); fr(act.raw); fr(act.wtile); fr(act.btile);
+    fr(act.lora_a); fr(act.lora_b);
     sc = DitModelScratch{};
 }
 
 ErrorCode dit_blocks_forward(GGUFFile& g, const DitModelCtx& ctx, DitModelScratch& sc,
-                             size_t Tv, size_t Ta, size_t Tp_v, size_t Tp_a, int n_blocks) {
+                             size_t Tv, size_t Ta, size_t Tp_v, size_t Tp_a, int n_blocks,
+                             const LoraModel* lora) {
     DitBlockAct& act = sc.act;
     const size_t sv = Tv * VD, sa = Ta * AD, scv = Tp_v * VD, sca = Tp_a * AD;
     for (int i = 0; i < n_blocks; ++i) {
         DitBlockW w;
-        if (resolve_block_weights(g, i, w) != ErrorCode::OK) {
+        if (resolve_block_weights(g, i, w, lora) != ErrorCode::OK) {
             std::fprintf(stderr, "dit_model: resolve_block_weights(%d) FAIL\n", i);
             return ErrorCode::ERR_IO_FAILED;
         }

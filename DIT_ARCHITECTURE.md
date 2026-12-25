@@ -537,6 +537,30 @@ The central 7c risk (reproducing production's seeded RNG) is resolved on both st
   **Decision: implement the distilled LoRA** (acceptance target is the reference = the LoRA model). ChunkFF
   (chunks=4, dim_threshold=4096) to be verified as numerically transparent (likely a memory-only chunking) or
   implemented if it changes the output.
+- **ChunkFF RESOLVED (2026-12-26): numerically transparent — engine does NOT need it.** Source: kjnodes
+  `nodes/ltxv_nodes.py ffn_chunked_forward` (node pack comfyui-kjnodes, "model optimization" file). It patches
+  `block.ff` and chunks **dimension 1 = the token/sequence dim** (`x[:, a:b] = self.net(x[:, a:b])`, disjoint
+  slices, in-place). The LTX FFN is a per-token MLP (net.0.proj -> gelu_tanh -> net.2, no cross-token mixing),
+  so token-dim chunking is mathematically identical; the only effect is bf16 GEMM-rounding from the changed
+  batch shape (the node's "EXPERIMENTAL — MAY CHANGE THE MODEL OUTPUT!!" banner refers to that + its
+  experimental status). Magnitude is within the existing ~3e-2 engine-vs-production noise. **Scope confirmed:
+  only the distilled LoRA is a real model difference.**
+- [x] **8d-1 LoRA loading — GATE PASSED (2026-12-26, commit 9cf2637):** `lora.hpp/cpp` zero-copy safetensors
+  loader; key map `diffusion_model.<X>.lora_{A,B}.weight` -> engine GGUF name `<X>.weight`; stores A(rank,in)/
+  B(out,rank)/scale = strength*alpha/rank (alpha absent -> 1.0). `--lora-test`: **1660/1660 layers load, all
+  resolve to real GGUF tensors, scale range [1.0, 1.0]** (alpha == rank everywhere, as derived from
+  comfy/weight_adapter/lora.py).
+- [x] **8d-2 LoRA merge at block linears — GATE PASSED (2026-12-26):** new `gemm_bf16_lora_merge` (cuBLASLt NN
+  bf16, f32 acc, **beta=1 accumulate**, one bf16 rounding) merges `wtile += scale * lora_B @ lora_A` into the
+  dequantized weight tile before the main GEMM — ComfyUI `calculate_weight` semantics. `AttnW`/`FFW` carry
+  `const LoraLayer*` (resolved by engine name in `resolve_block_weights`, optional `lora` param through
+  `dit_blocks_forward`); `linear()` applies the merge when non-null (nullptr = old path, byte-identical).
+  `--lora-merge-test` vs host f32 reference: real attn1.to_q (4096², r52) **100% bit-exact**, real ff.net.2
+  (4096x16384, r18) **100% bit-exact**, synth 64x96 r7 a=0.7 99.98% bit-exact (relL2 5.9e-8). Regressions
+  unchanged: `--ditblock-test` PASS (resolver 86/86), `--ditmodel-test` PASS (4.04e-3, thr 5e-2).
+  Remaining for full LoRA coverage: **8d-3** the 28 single-shot layers (patchify_proj/proj_out + audio
+  mirrors, adaln_single/prompt_adaln_single/audio_adaln_single + av-ca adaln timestep embedders — scheduler +
+  wrapper GEMM sites), then **8d-4** re-capture LoRA-workflow reference dumps + re-gate + e2e vs ref mp4.
 
 ## 10. Engine mapping (ltx-strata)
 

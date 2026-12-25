@@ -502,6 +502,54 @@ KernelStatus gemm_bf16_bias_bf16out(const __nv_bfloat16* A, const __nv_bfloat16*
     return result;
 }
 
+// C[N,K] += alpha * lora_B[N,r] @ lora_A[r,K] — Step 8d LoRA merge (see kernels.hpp).
+// Row-major trick mirrored from gemm_bf16_bf16out with M=N_out, K=r, N=K_in:
+//   operand1 (la) = lora_A (r,K_in) row-major == col-major [K_in, r], la = (K, r, K)
+//   operand2 (lb) = lora_B (N_out,r) row-major == col-major [r, N_out], lb = (r, N, r)
+//   D_col[K_in, N_out] (lc = (K, N, K)) == C_row[N_out, K_in]; alpha=scale, beta=1.
+KernelStatus gemm_bf16_lora_merge(const __nv_bfloat16* lora_B, const __nv_bfloat16* lora_A,
+                                  uint16_t* C, int N, int r, int K, float alpha,
+                                  cudaStream_t stream) {
+    if (!g_lt || !lora_B || !lora_A || !C || N <= 0 || r <= 0 || K <= 0) return KernelStatus::ERR_ARG;
+    cublasLtMatmulDesc_t op = nullptr;
+    cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
+    cublasLtMatmulPreference_t pref = nullptr;
+    cublasLtMatmulHeuristicResult_t heur{};
+    int nres = 0;
+    KernelStatus result = KernelStatus::OK;
+    do {
+        cublasStatus_t st = cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+        if (st != CUBLAS_STATUS_SUCCESS) { result = KernelStatus::ERR_CUBLASLT; break; }
+        cublasOperation_t tN = CUBLAS_OP_N;
+        cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &tN, sizeof(tN));
+        cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &tN, sizeof(tN));
+        st = cublasLtMatrixLayoutCreate(&la, CUDA_R_16BF, K, r, K);   // operand1 = lora_A
+        if (st == CUBLAS_STATUS_SUCCESS)
+            st = cublasLtMatrixLayoutCreate(&lb, CUDA_R_16BF, r, N, r); // operand2 = lora_B
+        if (st == CUBLAS_STATUS_SUCCESS)
+            st = cublasLtMatrixLayoutCreate(&lc, CUDA_R_16BF, K, N, K); // D = C (N,K) row-major
+        if (st != CUBLAS_STATUS_SUCCESS) { result = KernelStatus::ERR_CUBLASLT; break; }
+        cublasLtMatmulPreferenceCreate(&pref);
+        size_t ws = g_ws_size;
+        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                             &ws, sizeof(ws));
+        st = cublasLtMatmulAlgoGetHeuristic(g_lt, op, la, lb, lc, lc, pref, 1, &heur, &nres);
+        if (st != CUBLAS_STATUS_SUCCESS || nres < 1) { result = KernelStatus::ERR_CUBLASLT; break; }
+        float beta = 1.0f;
+        st = cublasLtMatmul(g_lt, op, &alpha, (const void*)lora_A, la,
+                            (const void*)lora_B, lb, &beta,
+                            (const void*)C, lc, (void*)C, lc,
+                            &heur.algo, g_ws, g_ws_size, stream);
+        if (st != CUBLAS_STATUS_SUCCESS) result = KernelStatus::ERR_CUBLASLT;
+    } while (0);
+    if (pref) cublasLtMatmulPreferenceDestroy(pref);
+    if (la) cublasLtMatrixLayoutDestroy(la);
+    if (lb) cublasLtMatrixLayoutDestroy(lb);
+    if (lc) cublasLtMatrixLayoutDestroy(lc);
+    if (op) cublasLtMatmulDescDestroy(op);
+    return result;
+}
+
 // C(M,N) = A(M,K).B(N,K)^T + bias[N] — B = GGUF flat buffer in the ORIGINAL (out,in)
 // row-major order (declared (in,out) shape is a converter mislabel; verified 2026-12-23
 // against production ca_* dumps: prod F.linear(x, flat_as_(out,in)) = x @ flat.T).

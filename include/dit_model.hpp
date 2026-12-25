@@ -62,8 +62,11 @@ void dit_model_scratch_free(DitModelScratch& sc);
 
 // Run `n_blocks` (default 48) transformer blocks in-place on act.vx/act.ax. The caller must have
 // H2D'd ctx + the act residual/context buffers and filled sc (via dit_model_scratch_alloc) +
-// called lt_init_workspace. Returns ErrorCode (OK / ERR_ARENA_EXHAUSTED / ERR_CUDA_OOM / ERR_ARG).
+// called lt_init_workspace. `lora` (optional, Step 8d): when non-null the per-block linears
+// carry their distilled-LoRA deltas (merged into the dequantized wt ile tiles).
+// Returns ErrorCode (OK / ERR_ARENA_EXHAUSTED / ERR_CUDA_OOM / ERR_ARG).
 ErrorCode dit_blocks_forward(GGUFFile& g, const DitModelCtx& ctx, DitModelScratch& sc,
-                             size_t Tv, size_t Ta, size_t Tp_v, size_t Tp_a, int n_blocks = 48);
+                             size_t Tv, size_t Ta, size_t Tp_v, size_t Tp_a, int n_blocks = 48,
+                             const LoraModel* lora = nullptr);
 
 } // namespace ltx_strata

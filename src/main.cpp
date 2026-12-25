@@ -4043,6 +4043,99 @@ static int lora_test_cmd(const std::string& lora_path, const std::string& gguf_p
     return ok ? 0 : 1;
 }
 
+// ---- Step 8d-2 gate: gemm_bf16_lora_merge vs host f32 reference ----
+// Real distilled-LoRA A/B tensors (block 0: attn1.to_q 4096x4096 r52, ff.net.2
+// 4096x16384 r18) + synthetic odd shapes (incl. alpha != 1). Reference:
+// C' = bf16(f32(C) + alpha * f32(B@A)); the kernel accumulates f32 + rounds once,
+// so agreement should be ~bit-exact (only accumulation order may differ).
+static float lm_bf16_to_f32(uint16_t v) { uint32_t u = (uint32_t)v << 16; float f; std::memcpy(&f, &u, 4); return f; }
+static uint16_t lm_f32_to_bf16(float f) {
+    uint32_t u; std::memcpy(&u, &f, 4);
+    u += 0x7FFFu + ((u >> 16) & 1u);  // RNE
+    return (uint16_t)(u >> 16);
+}
+
+static int lora_merge_case(const char* name, int N, int K, int r, float alpha,
+                           const uint16_t* hA, const uint16_t* hB, const uint16_t* hCin) {
+    const size_t nC = (size_t)N * K, nA = (size_t)r * K, nB = (size_t)N * r;
+    std::vector<uint16_t> hRef(nC), hGot(nC);
+    for (int n = 0; n < N; ++n) {
+        for (int k = 0; k < K; ++k) {
+            float d = 0.0f;
+            for (int j = 0; j < r; ++j)
+                d += lm_bf16_to_f32(hB[(size_t)n * r + j]) * lm_bf16_to_f32(hA[(size_t)j * K + k]);
+            hRef[(size_t)n * K + k] = lm_f32_to_bf16(lm_bf16_to_f32(hCin[(size_t)n * K + k]) + alpha * d);
+        }
+    }
+    uint16_t *dC = nullptr, *dA = nullptr, *dB = nullptr;
+    if (cudaMalloc((void**)&dC, nC * 2) != cudaSuccess ||
+        cudaMalloc((void**)&dA, nA * 2) != cudaSuccess ||
+        cudaMalloc((void**)&dB, nB * 2) != cudaSuccess) {
+        std::printf("%-24s ALLOC FAIL\n", name); return 1;
+    }
+    cudaMemcpy(dC, hCin, nC * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dA, hA, nA * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dB, hB, nB * 2, cudaMemcpyHostToDevice);
+    KernelStatus ks = gemm_bf16_lora_merge((const __nv_bfloat16*)dB, (const __nv_bfloat16*)dA,
+                                           dC, N, r, K, alpha);
+    cudaMemcpy(hGot.data(), dC, nC * 2, cudaMemcpyDeviceToHost);
+    cudaFree(dC); cudaFree(dA); cudaFree(dB);
+    if (ks != KernelStatus::OK) { std::printf("%-24s KERNEL FAIL (%d)\n", name, (int)ks); return 1; }
+    size_t exact = 0; double se = 0.0, sr = 0.0; float maxd = 0.0f;
+    for (size_t i = 0; i < nC; ++i) {
+        if (hGot[i] == hRef[i]) ++exact;
+        float g = lm_bf16_to_f32(hGot[i]), rf = lm_bf16_to_f32(hRef[i]);
+        se += (double)(g - rf) * (g - rf); sr += (double)rf * rf;
+        maxd = std::max(maxd, std::fabs(g - rf));
+    }
+    double rel = sr > 0 ? std::sqrt(se / sr) : std::sqrt(se);
+    std::printf("%-24s N=%-6d K=%-6d r=%-4d a=%.2f  bitexact=%.4f%%  relL2=%.3e  maxabs=%.3e\n",
+                name, N, K, r, alpha, 100.0 * (double)exact / (double)nC, rel, maxd);
+    return rel < 1e-3 ? 0 : 1;
+}
+
+static int lora_merge_test_cmd(const std::string& lora_path) {
+    LoraModel lora;
+    if (lora.open(lora_path, 1.0f) != ErrorCode::OK || lora.empty()) {
+        std::printf("lora open FAIL\n"); return 1;
+    }
+    if (lt_init_workspace(64ull * 1024 * 1024) != KernelStatus::OK) { std::printf("lt ws FAIL\n"); return 1; }
+    int fails = 0;
+    uint32_t s = 123456789u;
+    auto rnd_bf16 = [&]() {
+        s = s * 1664525u + 1013904223u;
+        return lm_f32_to_bf16((float)(int32_t)s / 2147483648.0f * 1.5f);
+    };
+    // Real distilled-LoRA layers (block 0).
+    const char* reals[] = {
+        "transformer_blocks.0.attn1.to_q.weight",
+        "transformer_blocks.0.ff.net.2.weight",
+    };
+    const char* labels[] = { "real_attn1_to_q", "real_ff_net2" };
+    for (int i = 0; i < 2; ++i) {
+        const LoraLayer* L = lora.find(reals[i]);
+        if (!L) { std::printf("%-24s LAYER MISSING\n", labels[i]); ++fails; continue; }
+        std::vector<uint16_t> hC((size_t)L->out_dim * L->in_dim);
+        for (auto& v : hC) v = rnd_bf16();
+        std::vector<uint16_t> hA((size_t)L->rank * L->in_dim), hB((size_t)L->out_dim * L->rank);
+        std::memcpy(hA.data(), L->A, hA.size() * 2);
+        std::memcpy(hB.data(), L->B, hB.size() * 2);
+        fails += lora_merge_case(labels[i], (int)L->out_dim, (int)L->in_dim, (int)L->rank,
+                                 L->scale, hA.data(), hB.data(), hC.data());
+    }
+    // Synthetic odd shapes (incl. alpha != 1).
+    {
+        const int N = 64, K = 96, r = 7;
+        std::vector<uint16_t> hC((size_t)N * K), hA((size_t)r * K), hB((size_t)N * r);
+        for (auto& v : hC) v = rnd_bf16();
+        for (auto& v : hA) v = rnd_bf16();
+        for (auto& v : hB) v = rnd_bf16();
+        fails += lora_merge_case("synth_odd_64x96_r7", N, K, r, 0.7f, hA.data(), hB.data(), hC.data());
+    }
+    std::printf("LORA_MERGE_TEST (8d-2): %s\n", fails == 0 ? "PASS" : "FAIL");
+    return fails == 0 ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) return usage();
     std::string mode = argv[1];
@@ -4100,6 +4193,8 @@ int main(int argc, char** argv) {
         return decode_test_cmd(argv[2], argv[3], argv[4]);
     if (mode == "--lora-test" && argc > 3)
         return lora_test_cmd(argv[2], argv[3]);
+    if (mode == "--lora-merge-test" && argc > 2)
+        return lora_merge_test_cmd(argv[2]);
     if (mode == "--kops-test" && argc > 2)
         return kops_test_cmd(argv[2]);
     if (mode == "--nvfp4-dequant" && argc > 4)

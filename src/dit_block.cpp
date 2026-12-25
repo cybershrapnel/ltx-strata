@@ -98,8 +98,23 @@ ErrorCode tile(const WRef& r, DitBlockAct& act, uint16_t* dst, size_t cap) {
 // (out,in) row-major order (declared (in,out) shape is a converter mislabel; production
 // F.linear(x, flat_as_(out,in)) = x @ flat.T, verified vs ca_* dumps 2026-12-23).
 ErrorCode linear(const WRef& wgt, const WRef& bias, const uint16_t* x, uint16_t* y,
-                 int M, int K, int N, DitBlockAct& act) {
+                 int M, int K, int N, DitBlockAct& act, const LoraLayer* L = nullptr) {
     if (tile(wgt, act, act.wtile, act.wtile_elems) != ErrorCode::OK) return ErrorCode::ERR_ARENA_EXHAUSTED;
+    if (L) {
+        // 8d: merge delta = scale * lora_B @ lora_A into the dequantized tile (ComfyUI
+        // calculate_weight semantics: W' = W + strength*alpha*(B@A); f32 delta, one rounding).
+        const int64_t r = L->rank, nin = L->in_dim, nout = L->out_dim;
+        if (nin != K || nout != N) return ErrorCode::ERR_INVALID_SHAPE;
+        if ((size_t)r * (size_t)K > act.lora_a_elems || (size_t)nout * (size_t)r > act.lora_b_elems)
+            return ErrorCode::ERR_ARENA_EXHAUSTED;
+        if (cudaMemcpy(act.lora_a, L->A, (size_t)r * (size_t)K * 2, cudaMemcpyHostToDevice) != cudaSuccess)
+            return ErrorCode::ERR_CUDA_OOM;
+        if (cudaMemcpy(act.lora_b, L->B, (size_t)nout * (size_t)r * 2, cudaMemcpyHostToDevice) != cudaSuccess)
+            return ErrorCode::ERR_CUDA_OOM;
+        if (gemm_bf16_lora_merge((const __nv_bfloat16*)act.lora_b, (const __nv_bfloat16*)act.lora_a,
+                                 act.wtile, (int)nout, (int)r, (int)K, L->scale) != KernelStatus::OK)
+            return ErrorCode::ERR_CUDA_OOM;
+    }
     if (tile(bias, act, act.btile, act.btile_elems) != ErrorCode::OK) return ErrorCode::ERR_ARENA_EXHAUSTED;
     if (gemm_bf16_bias_bf16out_bt((const __nv_bfloat16*)x, (const __nv_bfloat16*)act.wtile, act.btile,
                                   y, M, K, N) != KernelStatus::OK)
@@ -139,11 +154,11 @@ ErrorCode cross_attention(const AttnW& w, const uint16_t* x_in, const uint16_t* 
                           uint16_t* qh, uint16_t* kh, uint16_t* vh,
                           uint16_t* gl, uint16_t* aout, uint16_t* y, DitBlockAct& act) {
     const size_t inner = H * D;
-    if (linear(w.q, w.qb, x_in, sq, (int)Tq, (int)qdim, (int)inner, act) != ErrorCode::OK)
+    if (linear(w.q, w.qb, x_in, sq, (int)Tq, (int)qdim, (int)inner, act, w.lq) != ErrorCode::OK)
         return ErrorCode::ERR_CUDA_OOM;
-    if (linear(w.k, w.kb, ctx, sk, (int)Tctx, (int)kdim, (int)inner, act) != ErrorCode::OK)
+    if (linear(w.k, w.kb, ctx, sk, (int)Tctx, (int)kdim, (int)inner, act, w.lk) != ErrorCode::OK)
         return ErrorCode::ERR_CUDA_OOM;
-    if (linear(w.v, w.vb, ctx, sv, (int)Tctx, (int)kdim, (int)inner, act) != ErrorCode::OK)
+    if (linear(w.v, w.vb, ctx, sv, (int)Tctx, (int)kdim, (int)inner, act, w.lv) != ErrorCode::OK)
         return ErrorCode::ERR_CUDA_OOM;
     // Full-dim q/k RMSNorm (eps 1e-5, affine) — norm weights tiled through btile.
     if (tile(w.qn, act, act.btile, act.btile_elems) != ErrorCode::OK) return ErrorCode::ERR_ARENA_EXHAUSTED;
@@ -154,22 +169,26 @@ ErrorCode cross_attention(const AttnW& w, const uint16_t* x_in, const uint16_t* 
     if (rope_q) rope_split_half_bf16_gpu(sq, rope_q, sq, Tq * H, D);
     if (rope_k) rope_split_half_bf16_gpu(sk, rope_k, sk, Tctx * H, D);
     // Per-head gate from the attention INPUT; applied to attn output before to_out.
-    if (linear(w.gw, w.gb, x_in, gl, (int)Tq, (int)qdim, (int)H, act) != ErrorCode::OK)
+    if (linear(w.gw, w.gb, x_in, gl, (int)Tq, (int)qdim, (int)H, act, w.lgw) != ErrorCode::OK)
         return ErrorCode::ERR_CUDA_OOM;
     gate2_sigmoid_bf16_gpu(gl, gl, Tq * H);
     if (attn_call(sq, sk, sv, Tq, Tctx, H, D, aout, qh, kh, vh, act) != ErrorCode::OK)
         return ErrorCode::ERR_CUDA_OOM;
     attn_gate_mul_bf16_gpu(aout, gl, Tq, H, D);
-    if (linear(w.out, w.outb, aout, y, (int)Tq, (int)inner, (int)qdim, act) != ErrorCode::OK)
+    if (linear(w.out, w.outb, aout, y, (int)Tq, (int)inner, (int)qdim, act, w.lout) != ErrorCode::OK)
         return ErrorCode::ERR_CUDA_OOM;
     return ErrorCode::OK;
 }
 
 } // namespace
 
-ErrorCode resolve_block_weights(GGUFFile& g, int block, DitBlockW& w) {
+ErrorCode resolve_block_weights(GGUFFile& g, int block, DitBlockW& w, const LoraModel* lora) {
     const std::string p = "transformer_blocks." + std::to_string(block) + ".";
     int missing = 0;
+    // 8d: attach LoRA deltas by engine name (lora == nullptr => no LoRA anywhere).
+    auto lget = [&](const std::string& suffix, const LoraLayer*& dst) {
+        if (lora) dst = lora->find(p + suffix);
+    };
     auto get = [&](const std::string& suffix, WRef& r) {
         const GGUFTensorInfo* t = g.find_tensor(p + suffix);
         if (!t) { ++missing; return; }
@@ -188,6 +207,9 @@ ErrorCode resolve_block_weights(GGUFFile& g, int block, DitBlockW& w) {
         get(s + "q_norm.weight", a.qn);
         get(s + "k_norm.weight", a.kn);
         get(s + "to_gate_logits.weight", a.gw); get(s + "to_gate_logits.bias", a.gb);
+        lget(s + "to_q.weight", a.lq);     lget(s + "to_k.weight", a.lk);
+        lget(s + "to_v.weight", a.lv);     lget(s + "to_out.0.weight", a.lout);
+        lget(s + "to_gate_logits.weight", a.lgw);
     };
     fill_attn("attn1", w.v_self);
     fill_attn("attn2", w.v_text);
@@ -199,6 +221,7 @@ ErrorCode resolve_block_weights(GGUFFile& g, int block, DitBlockW& w) {
         const std::string s = std::string(pre) + ".";
         get(s + "net.0.proj.weight", f.p1);     get(s + "net.0.proj.bias", f.b1);
         get(s + "net.2.weight", f.p2);          get(s + "net.2.bias", f.b2);
+        lget(s + "net.0.proj.weight", f.lp1);   lget(s + "net.2.weight", f.lp2);
     };
     fill_ff("ff", w.v_ff);
     fill_ff("audio_ff", w.a_ff);
@@ -381,10 +404,10 @@ ErrorCode dit_block_forward(const DitBlockW& w, DitBlockAct& act, const DitAda& 
         uint16_t* y = n;                 // net.2 result reuses the dead norm slot
         if (!n || !p1) return ErrorCode::ERR_ARENA_EXHAUSTED;
         rms_adaln_bf16_gpu(act.vx, ada.v.scale_mlp, ada.v.shift_mlp, n, Tv, VD, EPS_ADALN);
-        if (linear(w.v_ff.p1, w.v_ff.b1, n, p1, (int)Tv, (int)VD, (int)VFF, act) != ErrorCode::OK)
+        if (linear(w.v_ff.p1, w.v_ff.b1, n, p1, (int)Tv, (int)VD, (int)VFF, act, w.v_ff.lp1) != ErrorCode::OK)
             return ErrorCode::ERR_CUDA_OOM;
         gelu_tanh_bf16_gpu(p1, p1, Tv * VFF);
-        if (linear(w.v_ff.p2, w.v_ff.b2, p1, y, (int)Tv, (int)VFF, (int)VD, act) != ErrorCode::OK)
+        if (linear(w.v_ff.p2, w.v_ff.b2, p1, y, (int)Tv, (int)VFF, (int)VD, act, w.v_ff.lp2) != ErrorCode::OK)
             return ErrorCode::ERR_CUDA_OOM;
         gated_residual_add_bf16_gpu(act.vx, y, ada.v.gate_mlp, Tv * VD);
         stage_dump("e_vx_ff", act.vx, Tv * VD);
@@ -399,10 +422,10 @@ ErrorCode dit_block_forward(const DitBlockW& w, DitBlockAct& act, const DitAda& 
         if (!n || !p1) return ErrorCode::ERR_ARENA_EXHAUSTED;
         rms_norm_bf16_gpu(act.ax, n, Ta, AD, EPS_ADALN);
         ctx_modulate_bf16_gpu(n, ada.a.scale_mlp, ada.a.shift_mlp, n, Ta * AD);
-        if (linear(w.a_ff.p1, w.a_ff.b1, n, p1, (int)Ta, (int)AD, (int)AFF, act) != ErrorCode::OK)
+        if (linear(w.a_ff.p1, w.a_ff.b1, n, p1, (int)Ta, (int)AD, (int)AFF, act, w.a_ff.lp1) != ErrorCode::OK)
             return ErrorCode::ERR_CUDA_OOM;
         gelu_tanh_bf16_gpu(p1, p1, Ta * AFF);
-        if (linear(w.a_ff.p2, w.a_ff.b2, p1, y, (int)Ta, (int)AFF, (int)AD, act) != ErrorCode::OK)
+        if (linear(w.a_ff.p2, w.a_ff.b2, p1, y, (int)Ta, (int)AFF, (int)AD, act, w.a_ff.lp2) != ErrorCode::OK)
             return ErrorCode::ERR_CUDA_OOM;
         gated_residual_add_bf16_gpu(act.ax, y, ada.a.gate_mlp, Ta * AD);
         stage_dump("e_ax_ff", act.ax, Ta * AD);

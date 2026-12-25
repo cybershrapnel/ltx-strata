@@ -93,6 +93,13 @@ KernelStatus gemm_bf16_bias_bf16out(const __nv_bfloat16* A, const __nv_bfloat16*
 // order (declared (in,out) is a mislabel). This is the production-faithful Linear for DiT weights.
 KernelStatus gemm_bf16_bias_bf16out_bt(const __nv_bfloat16* A, const __nv_bfloat16* B, const uint16_t* bias,
                                        uint16_t* C, int M, int K, int N, cudaStream_t stream = 0);
+// C[N,K] += alpha * lora_B[N,r] @ lora_A[r,K] — Step 8d LoRA merge into the dequantized
+// weight tile: NN bf16 GEMM, f32 accumulation, beta=1 accumulate, ONE bf16 rounding at
+// store (ComfyUI calculate_weight "weight += strength*alpha*(B@A)" semantics).
+// lora_B = (out, rank), lora_A = (rank, in), both bf16 row-major.
+KernelStatus gemm_bf16_lora_merge(const __nv_bfloat16* lora_B, const __nv_bfloat16* lora_A,
+                                  uint16_t* C, int N, int r, int K, float alpha,
+                                  cudaStream_t stream = 0);
 // Torch-eager per-op modulation (audio-side adaLN + text-ctx modulation):
 // t1 = bf16(1+scale); t2 = bf16(base*t1); out = bf16(t2+shift) — three single roundings.
 void ctx_modulate_bf16_gpu(const uint16_t* base, const uint16_t* scale, const uint16_t* shift,
