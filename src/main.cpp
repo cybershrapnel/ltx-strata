@@ -4122,11 +4122,12 @@ static int lora_test_cmd(const std::string& lora_path, const std::string& gguf_p
     return ok ? 0 : 1;
 }
 
-// ---- Step 8d-2 gate: gemm_bf16_lora_merge vs host f32 reference ----
+// ---- Step 8d-2 gate: gemm_bf16_lora_merge vs host reference ----
 // Real distilled-LoRA A/B tensors (block 0: attn1.to_q 4096x4096 r52, ff.net.2
-// 4096x16384 r18) + synthetic odd shapes (incl. alpha != 1). Reference:
-// C' = bf16(f32(C) + alpha * f32(B@A)); the kernel accumulates f32 + rounds once,
-// so agreement should be ~bit-exact (only accumulation order may differ).
+// 4096x16384 r18) + synthetic odd shapes (incl. alpha != 1). Reference (C6,
+// production formula): C' = bf16(f32(C) + f32(bf16(alpha * f32(B@A)))); the kernel
+// mirrors it (bf16-store delta + residual add), so agreement should be ~bit-exact
+// (only cuBLASLt accumulation order may differ).
 static float lm_bf16_to_f32(uint16_t v) { uint32_t u = (uint32_t)v << 16; float f; std::memcpy(&f, &u, 4); return f; }
 static uint16_t lm_f32_to_bf16(float f) {
     uint32_t u; std::memcpy(&u, &f, 4);
@@ -4149,8 +4150,12 @@ static int lora_merge_case(const char* name, int N, int K, int r, float alpha,
             const uint16_t* Arow = hA + (size_t)j * K;
             for (int k = 0; k < K; ++k) d[k] += b * lm_bf16_to_f32(Arow[k]);
         }
-        for (int k = 0; k < K; ++k)
-            hRef[(size_t)n * K + k] = lm_f32_to_bf16(lm_bf16_to_f32(hCin[(size_t)n * K + k]) + alpha * d[k]);
+        for (int k = 0; k < K; ++k) {
+            // C6 (production formula): the scaled delta is rounded to bf16 BEFORE the
+            // add — production does weight += (strength*alpha*lora_diff).type(bf16).
+            const float dr = lm_bf16_to_f32(lm_f32_to_bf16(alpha * d[k]));
+            hRef[(size_t)n * K + k] = lm_f32_to_bf16(lm_bf16_to_f32(hCin[(size_t)n * K + k]) + dr);
+        }
     }
     uint16_t *dC = nullptr, *dA = nullptr, *dB = nullptr;
     if (cudaMalloc((void**)&dC, nC * 2) != cudaSuccess ||

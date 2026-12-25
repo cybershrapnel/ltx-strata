@@ -529,15 +529,39 @@ KernelStatus gemm_bf16_bias_bf16out(const __nv_bfloat16* A, const __nv_bfloat16*
     return result;
 }
 
-// C[N,K] += alpha * lora_B[N,r] @ lora_A[r,K] — Step 8d LoRA merge (see kernels.hpp).
+// C[N,K] += alpha * lora_B[N,r] @ lora_A[r,K] — Step 8d-4 LoRA merge (see kernels.hpp).
+// C6 formula (production bit-exact, proven 2026-12-25 via the WD effective-weight dump):
+//   W' = bf16( f32(W) + f32(bf16(alpha * B@A)) )
+// Production (comfy/weight_adapter/lora.py calculate_weight, applied at forward time by
+// ComfyUI-GGUF ops.get_weight) rounds the delta to the weight dtype BEFORE the add:
+//   weight += ((strength*alpha) * lora_diff).type(weight.dtype)
+// The old single-call beta=1 merge kept the delta in f32 (one rounding at store) = C5:
+// 3.19e-4 from production on block5 attn1.to_q — the dominant term of the 2.01e-3
+// traj step-0 gap (the no-LoRA raw control passes at 4.3e-5, proving the rest clean).
+// Two-pass now:
+//   (1) cuBLASLt beta=0, bf16 store -> delta = RNE_bf16(alpha * f32(B@A));
+//   (2) residual add, f32 accumulation + one RNE bf16 rounding (torch add_ semantics).
 // Row-major trick mirrored from gemm_bf16_bf16out with M=N_out, K=r, N=K_in:
 //   operand1 (la) = lora_A (r,K_in) row-major == col-major [K_in, r], la = (K, r, K)
 //   operand2 (lb) = lora_B (N_out,r) row-major == col-major [r, N_out], lb = (r, N, r)
-//   D_col[K_in, N_out] (lc = (K, N, K)) == C_row[N_out, K_in]; alpha=scale, beta=1.
+//   D_col[K_in, N_out] (lc = (K, N, K)) == row[N_out, K_in].
+// Delta scratch: process-wide singleton (merges are single-threaded), grows to the
+// largest layer (adaln_single 36864x4096 -> ~302 MB), never shrinks. All call sites
+// use stream 0, so the pass-2 add on the default stream is correctly ordered.
+static void*  g_lora_delta = nullptr;
+static size_t g_lora_delta_bytes = 0;
 KernelStatus gemm_bf16_lora_merge(const __nv_bfloat16* lora_B, const __nv_bfloat16* lora_A,
                                   uint16_t* C, int N, int r, int K, float alpha,
                                   cudaStream_t stream) {
     if (!g_lt || !lora_B || !lora_A || !C || N <= 0 || r <= 0 || K <= 0) return KernelStatus::ERR_ARG;
+    const size_t need = (size_t)N * (size_t)K * 2;
+    if (need > g_lora_delta_bytes) {
+        void* nb = nullptr;
+        if (cudaMalloc(&nb, need) != cudaSuccess) return KernelStatus::ERR_CUDA;
+        if (g_lora_delta) cudaFree(g_lora_delta);
+        g_lora_delta = nb;
+        g_lora_delta_bytes = need;
+    }
     cublasLtMatmulDesc_t op = nullptr;
     cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
     cublasLtMatmulPreference_t pref = nullptr;
@@ -562,10 +586,11 @@ KernelStatus gemm_bf16_lora_merge(const __nv_bfloat16* lora_B, const __nv_bfloat
                                              &ws, sizeof(ws));
         st = cublasLtMatmulAlgoGetHeuristic(g_lt, op, la, lb, lc, lc, pref, 1, &heur, &nres);
         if (st != CUBLAS_STATUS_SUCCESS || nres < 1) { result = KernelStatus::ERR_CUBLASLT; break; }
-        float beta = 1.0f;
+        // pass 1: delta = RNE_bf16(alpha * f32(lora_A @ lora_B)); beta=0 -> C unread
+        float beta = 0.0f;
         st = cublasLtMatmul(g_lt, op, &alpha, (const void*)lora_A, la,
                             (const void*)lora_B, lb, &beta,
-                            (const void*)C, lc, (void*)C, lc,
+                            g_lora_delta, lc, g_lora_delta, lc,
                             &heur.algo, g_ws, g_ws_size, stream);
         if (st != CUBLAS_STATUS_SUCCESS) result = KernelStatus::ERR_CUBLASLT;
     } while (0);
@@ -574,7 +599,10 @@ KernelStatus gemm_bf16_lora_merge(const __nv_bfloat16* lora_B, const __nv_bfloat
     if (lb) cublasLtMatrixLayoutDestroy(lb);
     if (lc) cublasLtMatrixLayoutDestroy(lc);
     if (op) cublasLtMatmulDescDestroy(op);
-    return result;
+    if (result != KernelStatus::OK) return result;
+    // pass 2: C = bf16(f32(C) + f32(delta)) — one RNE rounding (torch add_ semantics).
+    residual_add_bf16_gpu(C, (const uint16_t*)g_lora_delta, (size_t)N * K);
+    return KernelStatus::OK;
 }
 
 // C(M,N) = A(M,K).B(N,K)^T + bias[N] — B = GGUF flat buffer in the ORIGINAL (out,in)

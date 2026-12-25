@@ -115,8 +115,9 @@ ErrorCode linear(const WRef& wgt, const WRef& bias, const uint16_t* x, uint16_t*
         }
     }
     if (L) {
-        // 8d: merge delta = scale * lora_B @ lora_A into the dequantized tile (ComfyUI
-        // calculate_weight semantics: W' = W + strength*alpha*(B@A); f32 delta, one rounding).
+        // 8d-4: merge delta = scale * lora_B @ lora_A into the dequantized tile (ComfyUI
+        // calculate_weight C6 semantics: W' = bf16(f32(W) + f32(bf16(scale*B@A))) — the
+        // delta is rounded to bf16 before the add; production bit-exact, see kernels.cu).
         const int64_t r = L->rank, nin = L->in_dim, nout = L->out_dim;
         if (nin != K || nout != N) {
             std::fprintf(stderr, "lora shape: r=%lld in=%lld out=%lld vs K=%d N=%d\n",

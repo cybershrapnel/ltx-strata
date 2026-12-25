@@ -32,10 +32,11 @@
 //           -> gated residual (row 5). [LTX FeedForward = plain MLP, tanh-approx gelu]
 //       NOTE audio-side plain-rms paths use per-op bf16 rounding EXCEPT video rms_adaln
 //       which uses the ck DISPATCH fused chain (kernels.cu k_rms_adaln).
-//  6. LoRA (Step 8d): every linear may carry a LoraLayer (resolved by engine name in
+//  6. LoRA (Step 8d-4): every linear may carry a LoraLayer (resolved by engine name in
 //     resolve_block_weights). When present, linear() merges delta = scale * B@A into the
-//     dequantized wt ile tile (gemm_bf16_lora_merge, beta=1, one bf16 rounding) BEFORE the
-//     main GEMM — ComfyUI calculate_weight semantics. nullptr => no LoRA (default paths).
+//     dequantized weight tile (gemm_bf16_lora_merge, C6 two-pass: bf16 delta then residual
+//     add — production calculate_weight formula, bit-exact) BEFORE the main GEMM.
+//     nullptr => no LoRA (default paths).
 
 #include "arena.hpp"
 #include "gguf.hpp"
