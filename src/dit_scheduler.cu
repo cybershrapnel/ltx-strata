@@ -42,8 +42,26 @@ ErrorCode sc_tile(const WRef& r, SchedScratch& sc, uint16_t* dst, size_t cap) {
 }
 
 ErrorCode sc_linear(const WRef& wgt, const WRef& bias, const uint16_t* x, uint16_t* y,
-                    int M, int K, int N, SchedScratch& sc) {
+                    int M, int K, int N, SchedScratch& sc, const LoraLayer* L = nullptr) {
     if (sc_tile(wgt, sc, sc.wtile, sc.wtile_elems) != ErrorCode::OK) return ErrorCode::ERR_ARENA_EXHAUSTED;
+    if (L) {
+        // 8d-3: merge delta = scale * lora_B @ lora_A into the dequantized tile
+        // (same kernel/semantics as dit_block.cpp linear(); staging allocated lazily).
+        const int64_t r = L->rank;
+        if (L->in_dim != K || L->out_dim != N) return ErrorCode::ERR_INVALID_SHAPE;
+        const size_t na = (size_t)r * (size_t)K, nb = (size_t)N * (size_t)r;
+        constexpr size_t CA = 1u << 21, CB = 16u << 20;  // A: 384x4096; B: 36864x384 (+margin)
+        if (na > CA || nb > CB) return ErrorCode::ERR_ARENA_EXHAUSTED;
+        if (!sc.lora_a && cudaMalloc(&sc.lora_a, CA * 2) != cudaSuccess) return ErrorCode::ERR_CUDA_OOM;
+        if (!sc.lora_b && cudaMalloc(&sc.lora_b, CB * 2) != cudaSuccess) return ErrorCode::ERR_CUDA_OOM;
+        if (cudaMemcpy(sc.lora_a, L->A, na * 2, cudaMemcpyHostToDevice) != cudaSuccess)
+            return ErrorCode::ERR_CUDA_OOM;
+        if (cudaMemcpy(sc.lora_b, L->B, nb * 2, cudaMemcpyHostToDevice) != cudaSuccess)
+            return ErrorCode::ERR_CUDA_OOM;
+        if (gemm_bf16_lora_merge((const __nv_bfloat16*)sc.lora_b, (const __nv_bfloat16*)sc.lora_a,
+                                 sc.wtile, N, (int)r, K, L->scale) != KernelStatus::OK)
+            return ErrorCode::ERR_CUDA_OOM;
+    }
     if (sc_tile(bias, sc, sc.btile, sc.btile_elems) != ErrorCode::OK) return ErrorCode::ERR_ARENA_EXHAUSTED;
     // B = flat (out,in) buffer -> y = x @ B^T (production F.linear semantics; see dit_block.hpp §4).
     if (gemm_bf16_bias_bf16out_bt((const __nv_bfloat16*)x, (const __nv_bfloat16*)sc.wtile, sc.btile,
@@ -54,7 +72,8 @@ ErrorCode sc_linear(const WRef& wgt, const WRef& bias, const uint16_t* x, uint16
 
 } // namespace
 
-ErrorCode resolve_single(GGUFFile& g, const char* prefix, SingleW& w, size_t& dim, size_t& coeff) {
+ErrorCode resolve_single(GGUFFile& g, const char* prefix, SingleW& w, size_t& dim, size_t& coeff,
+                         const LoraModel* lora) {
     const std::string p = std::string(prefix) + ".";
     auto get = [&](const char* s, WRef& r) {
         const GGUFTensorInfo* t = g.find_tensor(p + s);
@@ -77,6 +96,11 @@ ErrorCode resolve_single(GGUFFile& g, const char* prefix, SingleW& w, size_t& di
         std::printf("resolve_single: missing tensor(s) under '%s'\n", prefix);
         return ErrorCode::ERR_IO_FAILED;
     }
+    if (lora) {  // 8d-3: attach the embedder LoRA deltas by engine name.
+        w.lin1 = lora->find(p + "emb.timestep_embedder.linear_1.weight");
+        w.lin2 = lora->find(p + "emb.timestep_embedder.linear_2.weight");
+        w.lout = lora->find(p + "linear.weight");
+    }
     dim = (size_t)w.lin1_w.d1;                    // stored (256, dim)
     coeff = (size_t)(w.out_w.d1 / (int64_t)dim);  // stored (dim, coeff*dim)
     return ErrorCode::OK;
@@ -98,15 +122,15 @@ ErrorCode adaln_single_run(const SingleW& w, size_t dim, size_t coeff,
     sinusoidal_bf16_gpu(d_t, sc.proj, N);
     cudaFree(d_t);
     // 2. lin1 -> h1; silu in-place
-    if (sc_linear(w.lin1_w, w.lin1_b, sc.proj, sc.h1, (int)N, 256, (int)dim, sc) != ErrorCode::OK)
+    if (sc_linear(w.lin1_w, w.lin1_b, sc.proj, sc.h1, (int)N, 256, (int)dim, sc, w.lin1) != ErrorCode::OK)
         return ErrorCode::ERR_CUDA_OOM;
     silu_bf16_gpu(sc.h1, sc.h1, ndim);
     // 3. lin2 -> emb (caller buffer, KEPT RAW = production output 2); silu(emb) -> h1 (dead after lin2)
-    if (sc_linear(w.lin2_w, w.lin2_b, sc.h1, emb, (int)N, (int)dim, (int)dim, sc) != ErrorCode::OK)
+    if (sc_linear(w.lin2_w, w.lin2_b, sc.h1, emb, (int)N, (int)dim, (int)dim, sc, w.lin2) != ErrorCode::OK)
         return ErrorCode::ERR_CUDA_OOM;
     silu_bf16_gpu(emb, sc.h1, ndim);
     // 4. linear(silu(emb)) -> out (caller buffer)
-    if (sc_linear(w.out_w, w.out_b, sc.h1, out, (int)N, (int)dim, (int)(coeff * dim), sc) != ErrorCode::OK)
+    if (sc_linear(w.out_w, w.out_b, sc.h1, out, (int)N, (int)dim, (int)(coeff * dim), sc, w.lout) != ErrorCode::OK)
         return ErrorCode::ERR_CUDA_OOM;
     return ErrorCode::OK;
 }

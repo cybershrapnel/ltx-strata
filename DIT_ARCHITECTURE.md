@@ -561,6 +561,18 @@ The central 7c risk (reproducing production's seeded RNG) is resolved on both st
   Remaining for full LoRA coverage: **8d-3** the 28 single-shot layers (patchify_proj/proj_out + audio
   mirrors, adaln_single/prompt_adaln_single/audio_adaln_single + av-ca adaln timestep embedders — scheduler +
   wrapper GEMM sites), then **8d-4** re-capture LoRA-workflow reference dumps + re-gate + e2e vs ref mp4.
+- [x] **8d-3 single-shot LoRA (24 embedder + 4 wrapper linears) — GATE PASSED (2026-12-26):**
+  `resolve_single` takes an optional `LoraModel` (attaches lin1/lin2/lout by engine name); `sc_linear`
+  merges via the same `gemm_bf16_lora_merge` (lazy lora_a/lora_b staging in SchedScratch, A<=384x4096,
+  B<=36864x384). Wrapper `dit_timestep_emb`/`dit_patchify_video`/`dit_patchify_audio`/`dit_output_path`
+  take optional `LoraLayer*` and merge into FRESH device copies (`dw_merge_tmp` — caller weight buffers
+  never modified, repeated calls idempotent). `--lora-singles-test`: **24/24 embedder linears resolve**
+  (ranks match the scope list, e.g. adaln_single 12/29/384), **4/4 wrapper projections** in LoRA+GGUF;
+  sanity: LoRA ON changes emb (relL2 6.5e-2) / out (1.5e-2) / patchify (6.1e-3), 0 non-finite.
+  Regressions IDENTICAL: `--ditblock-test` PASS, `--ditwrap-test` PASS (patchify 100% bit-exact, full
+  wrapper 6.9e-3), `--ditmodel-test` PASS (4.0358e-3/4.0312e-3). **Engine-side LoRA coverage complete:
+  1632 block + 28 single-shot = 1660/1660.** Next: **8d-4** — re-capture the reference dumps with the
+  LoRA workflow (prompt.json graph), re-gate traj/pipe/decode with LoRA ON, then true e2e vs ref mp4.
 
 ## 10. Engine mapping (ltx-strata)
 

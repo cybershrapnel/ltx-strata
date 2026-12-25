@@ -56,6 +56,8 @@ int usage() {
         "  --ditblock-test <dir> [gguf]  synthetic one-block forward (finite check) + optional resolver check\n"
         "  --sched-test <dir> <gguf>     scheduler gate: 8 embedders + ada expand + PE builds (real weights)\n"
         "  --act5d-test <dir> <gguf>     5d: block-0 forward on real comfy dumps (dir = build/dump5d)\n"
+        "  --lora-merge-test <lora>           8d-2 merge-kernel gate (vs host f32 reference)\n"
+        "  --lora-singles-test <lora> <gguf>  8d-3 single-shot LoRA coverage gate\n"
         "  --dump-tensor <file.st> <tensor> <out.bin> raw safetensors tensor bytes\n");
     return 0;
 }
@@ -4136,6 +4138,130 @@ static int lora_merge_test_cmd(const std::string& lora_path) {
     return fails == 0 ? 0 : 1;
 }
 
+// ---- Step 8d-3 gate: single-shot LoRA coverage (24 embedder + 4 wrapper linears) ----
+// Plumbing: all 28 layers resolve by engine name. Sanity: adaln_single embedder run +
+// video patchify with LoRA ON are finite and DIFFER from the LoRA-OFF runs (the merge
+// is having an effect). Numerical parity vs production comes with the 8d-4 re-capture.
+struct LsStats { size_t diff = 0, nonfinite = 0; double rel = 0; };
+static LsStats ls_cmp(const std::vector<uint16_t>& a, const std::vector<uint16_t>& b) {
+    LsStats s; double se = 0, sr = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        float fa = lm_bf16_to_f32(a[i]), fb = lm_bf16_to_f32(b[i]);
+        if (!std::isfinite(fa) || !std::isfinite(fb)) ++s.nonfinite;
+        if (a[i] != b[i]) ++s.diff;
+        se += (double)(fa - fb) * (fa - fb); sr += (double)fb * fb;
+    }
+    s.rel = sr > 0 ? std::sqrt(se / sr) : std::sqrt(se);
+    return s;
+}
+
+static int lora_singles_test_cmd(const std::string& lora_path, const std::string& gguf_path) {
+    LoraModel lora;
+    if (lora.open(lora_path, 1.0f) != ErrorCode::OK || lora.empty()) { std::printf("lora open FAIL\n"); return 1; }
+    GGUFFile g;
+    if (g.open(gguf_path) != GgufStatus::OK) { std::printf("gguf open FAIL\n"); return 1; }
+    int fails = 0;
+    // ---- 24 embedder linears across the 8 AdaLayerNormSingle groups ----
+    const char* names[8] = {"adaln_single", "audio_adaln_single", "prompt_adaln_single",
+                            "audio_prompt_adaln_single", "av_ca_video_scale_shift_adaln_single",
+                            "av_ca_audio_scale_shift_adaln_single", "av_ca_a2v_gate_adaln_single",
+                            "av_ca_v2a_gate_adaln_single"};
+    SingleW sw[8];
+    for (int i = 0; i < 8; ++i) {
+        size_t d = 0, c = 0;
+        if (resolve_single(g, names[i], sw[i], d, c, &lora) != ErrorCode::OK) { ++fails; continue; }
+        const LoraLayer *a = sw[i].lin1, *b = sw[i].lin2, *o = sw[i].lout;
+        const int got = (a != nullptr) + (b != nullptr) + (o != nullptr);
+        std::printf("single %-38s dim=%zu coeff=%zu lora=%d/3 ranks=%lld/%lld/%lld\n", names[i], d, c, got,
+                    a ? (long long)a->rank : -1, b ? (long long)b->rank : -1, o ? (long long)o->rank : -1);
+        if (got != 3) ++fails;
+    }
+    // ---- 4 wrapper projections ----
+    const char* wrappers[4] = {"patchify_proj.weight", "proj_out.weight",
+                               "audio_patchify_proj.weight", "audio_proj_out.weight"};
+    for (const char* nm : wrappers) {
+        const LoraLayer* L = lora.find(nm);
+        const GGUFTensorInfo* tg = g.find_tensor(nm);
+        std::printf("wrapper %-28s lora=%s gguf=%s%s\n", nm, L ? "Y" : "N", tg ? "Y" : "N",
+                    (L && tg) ? "" : "   <-- FAIL");
+        if (!L || !tg) ++fails;
+    }
+    if (lt_init_workspace(64ull * 1024 * 1024) != KernelStatus::OK) { std::printf("lt ws FAIL\n"); return 1; }
+    // ---- sanity 1: adaln_single embedder run, LoRA OFF vs ON ----
+    SchedScratch sc{};
+    const size_t wtile_n = 152u * 1024u * 1024u, btile_n = 40960, raw_n = 700u * 1024u * 1024u;
+    if (cudaMalloc(&sc.wtile, wtile_n * 2) != cudaSuccess || cudaMalloc(&sc.btile, btile_n * 2) != cudaSuccess ||
+        cudaMalloc(&sc.raw, raw_n) != cudaSuccess || cudaMalloc(&sc.proj, 64 * 256 * 2) != cudaSuccess ||
+        cudaMalloc(&sc.h1, 64 * 4096 * 2) != cudaSuccess) { std::printf("scratch FAIL\n"); return 1; }
+    sc.wtile_elems = wtile_n; sc.btile_elems = btile_n; sc.raw_bytes = raw_n;
+    sc.proj_elems = 64 * 256; sc.h1_elems = 64 * 4096;
+    const size_t N = 4;
+    const float ts[4] = {300.0f, 500.0f, 700.0f, 1000.0f};
+    size_t d0 = 0, c0 = 0;
+    SingleW off{}, on{};
+    if (resolve_single(g, "adaln_single", off, d0, c0) != ErrorCode::OK ||
+        resolve_single(g, "adaln_single", on, d0, c0, &lora) != ErrorCode::OK) return 1;
+    uint16_t *emb_off = nullptr, *out_off = nullptr, *emb_on = nullptr, *out_on = nullptr;
+    if (cudaMalloc(&emb_off, N * d0 * 2) != cudaSuccess || cudaMalloc(&out_off, N * c0 * d0 * 2) != cudaSuccess ||
+        cudaMalloc(&emb_on, N * d0 * 2) != cudaSuccess || cudaMalloc(&out_on, N * c0 * d0 * 2) != cudaSuccess) {
+        std::printf("alloc FAIL\n"); return 1;
+    }
+    if (adaln_single_run(off, d0, c0, ts, N, emb_off, out_off, sc) != ErrorCode::OK ||
+        adaln_single_run(on, d0, c0, ts, N, emb_on, out_on, sc) != ErrorCode::OK) {
+        std::printf("adaln run FAIL\n"); return 1;
+    }
+    std::vector<uint16_t> he_off(N * d0), he_on(N * d0), ho_off(N * c0 * d0), ho_on(N * c0 * d0);
+    cudaMemcpy(he_off.data(), emb_off, N * d0 * 2, cudaMemcpyDeviceToHost);
+    cudaMemcpy(he_on.data(), emb_on, N * d0 * 2, cudaMemcpyDeviceToHost);
+    cudaMemcpy(ho_off.data(), out_off, N * c0 * d0 * 2, cudaMemcpyDeviceToHost);
+    cudaMemcpy(ho_on.data(), out_on, N * c0 * d0 * 2, cudaMemcpyDeviceToHost);
+    {
+        const LsStats s = ls_cmp(he_off, he_on);
+        std::printf("adaln emb off-vs-on: diff=%zu/%zu nonfinite=%zu relL2=%.3e\n", s.diff, he_off.size(), s.nonfinite, s.rel);
+        if (s.nonfinite || s.diff == 0) ++fails;
+    }
+    {
+        const LsStats s = ls_cmp(ho_off, ho_on);
+        std::printf("adaln out off-vs-on: diff=%zu/%zu nonfinite=%zu relL2=%.3e\n", s.diff, ho_off.size(), s.nonfinite, s.rel);
+        if (s.nonfinite || s.diff == 0) ++fails;
+    }
+    // ---- sanity 2: video patchify, LoRA OFF vs ON (real weights, synthetic latents) ----
+    {
+        const int F = 2, H = 4, W = 4, dim = 4096;
+        const size_t Tv = (size_t)F * H * W;
+        uint16_t *pw = nullptr, *pb = nullptr;
+        void* stage = nullptr;
+        if (cudaMalloc((void**)&pw, (size_t)dim * 128 * 2) != cudaSuccess ||
+            cudaMalloc((void**)&pb, (size_t)dim * 2) != cudaSuccess ||
+            cudaMalloc(&stage, 4u * 1024 * 1024) != cudaSuccess) { std::printf("pw alloc FAIL\n"); return 1; }
+        if (!dw_load_bf16(g, "patchify_proj.weight", pw, stage, 4u * 1024 * 1024) ||
+            !dw_load_bf16(g, "patchify_proj.bias", pb, stage, 4u * 1024 * 1024)) {
+            std::printf("pw load FAIL\n"); return 1;
+        }
+        std::vector<uint16_t> lat((size_t)128 * Tv, 0x3f80);  // bf16 1.0 fill
+        uint16_t *tok_off = nullptr, *tok_on = nullptr, *tok_stage = nullptr;
+        if (cudaMalloc((void**)&tok_off, Tv * dim * 2) != cudaSuccess ||
+            cudaMalloc((void**)&tok_on, Tv * dim * 2) != cudaSuccess ||
+            cudaMalloc((void**)&tok_stage, Tv * 128 * 2) != cudaSuccess) { std::printf("tok alloc FAIL\n"); return 1; }
+        const LoraLayer* Lp = lora.find("patchify_proj.weight");
+        const int rc_off = dit_patchify_video(lat.data(), F, H, W, pw, pb, dim, tok_off, tok_stage);
+        const int rc_on = dit_patchify_video(lat.data(), F, H, W, pw, pb, dim, tok_on, tok_stage, Lp);
+        if (rc_off != 0 || rc_on != 0) { std::printf("patchify rc off=%d on=%d FAIL\n", rc_off, rc_on); ++fails; }
+        else {
+            std::vector<uint16_t> a(Tv * dim), b(Tv * dim);
+            cudaMemcpy(a.data(), tok_off, Tv * dim * 2, cudaMemcpyDeviceToHost);
+            cudaMemcpy(b.data(), tok_on, Tv * dim * 2, cudaMemcpyDeviceToHost);
+            const LsStats s = ls_cmp(a, b);
+            std::printf("patchify_v off-vs-on: diff=%zu/%zu nonfinite=%zu relL2=%.3e\n", s.diff, a.size(), s.nonfinite, s.rel);
+            if (s.nonfinite || s.diff == 0) ++fails;
+        }
+        cudaFree(pw); cudaFree(pb); cudaFree(stage);
+        cudaFree(tok_off); cudaFree(tok_on); cudaFree(tok_stage);
+    }
+    std::printf("LORA_SINGLES_TEST (8d-3): %s\n", fails == 0 ? "PASS" : "FAIL");
+    return fails == 0 ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) return usage();
     std::string mode = argv[1];
@@ -4195,6 +4321,8 @@ int main(int argc, char** argv) {
         return lora_test_cmd(argv[2], argv[3]);
     if (mode == "--lora-merge-test" && argc > 2)
         return lora_merge_test_cmd(argv[2]);
+    if (mode == "--lora-singles-test" && argc > 3)
+        return lora_singles_test_cmd(argv[2], argv[3]);
     if (mode == "--kops-test" && argc > 2)
         return kops_test_cmd(argv[2]);
     if (mode == "--nvfp4-dequant" && argc > 4)

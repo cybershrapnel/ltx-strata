@@ -20,6 +20,7 @@
 // (production reshapes raw -> param WITHOUT transposing; verified for block tables 2026-12-23).
 
 #include "gguf.hpp"
+#include "lora.hpp"
 
 #include <cuda_runtime.h>
 
@@ -41,9 +42,12 @@ bool dw_load_bf16(GGUFFile& g, const char* name, uint16_t* dst_dev,
 // AdaLayerNormSingle) consumed by the output adaLN.
 // Weights device bf16: l1w/l2w flat (out,in) row-major; l1b/l2b [dim].
 // scratch: device bf16, >= 256 + dim elements.
+// 8d-3: optional LoRA deltas for linear_1 / linear_2 (merged into fresh device
+// copies; the caller's weight buffers are never modified).
 int dit_timestep_emb(const uint16_t* l1w, const uint16_t* l1b,
                      const uint16_t* l2w, const uint16_t* l2b,
-                     int dim, float t, uint16_t* emb_out, uint16_t* scratch);
+                     int dim, float t, uint16_t* emb_out, uint16_t* scratch,
+                     const LoraLayer* l1 = nullptr, const LoraLayer* l2 = nullptr);
 
 // ---- patchify / unpatchify (patch_size=1) ----
 // Video: lat host [1,128,F,H,W] bf16 -> token rows t=(f*H+h)*W+w equal lat[:,:,f,h,w]
@@ -52,7 +56,8 @@ int dit_timestep_emb(const uint16_t* l1w, const uint16_t* l1b,
 // stage_dev: device bf16 [F*H*W*128].
 int dit_patchify_video(const uint16_t* lat_host, int F, int H, int W,
                        const uint16_t* pw_dev, const uint16_t* pb_dev, int dim,
-                       uint16_t* tok_dev, uint16_t* stage_dev);
+                       uint16_t* tok_dev, uint16_t* stage_dev,
+                       const LoraLayer* L = nullptr);
 // Inverse permutation on host: tok host [F*H*W,128] -> lat host [128,F,H,W].
 void dit_unpatchify_video(const uint16_t* tok_host, int F, int H, int W, uint16_t* lat_host);
 
@@ -60,7 +65,8 @@ void dit_unpatchify_video(const uint16_t* tok_host, int F, int H, int W, uint16_
 // audio_patchify_proj GEMM -> tok_dev [Ta, dim].
 int dit_patchify_audio(const uint16_t* lat_host, int Ta,
                        const uint16_t* pw_dev, const uint16_t* pb_dev, int dim,
-                       uint16_t* tok_dev, uint16_t* stage_dev);
+                       uint16_t* tok_dev, uint16_t* stage_dev,
+                       const LoraLayer* L = nullptr);
 void dit_unpatchify_audio(const uint16_t* tok_host, int Ta, uint16_t* lat_host);
 
 // ---- output adaLN + proj (B=1) ----
@@ -75,6 +81,7 @@ void dit_unpatchify_audio(const uint16_t* tok_host, int Ta, uint16_t* lat_host);
 int dit_output_path(const uint16_t* x_dev, int T, int dim,
                     const uint16_t* emb_host, const uint16_t* sst_host,
                     const uint16_t* pw_dev, const uint16_t* pb_dev, int out_ch,
-                    uint16_t* out_dev, uint16_t* mod_dev);
+                    uint16_t* out_dev, uint16_t* mod_dev,
+                    const LoraLayer* L = nullptr);
 
 } // namespace ltx_strata

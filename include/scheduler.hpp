@@ -42,6 +42,8 @@ struct SchedGeometry {
 // One AdaLayerNormSingle: 6 tensors, flat (out, in) buffers (declared (in,out) is a mislabel).
 struct SingleW {
     WRef lin1_w, lin1_b, lin2_w, lin2_b, out_w, out_b;
+    // 8d-3 LoRA deltas (resolve_single attaches by engine name; nullptr = no LoRA).
+    const LoraLayer *lin1 = nullptr, *lin2 = nullptr, *lout = nullptr;
 };
 
 // Scratch for embedder GEMMs (caller-owned; sized by the arena scheduler in 5c-later).
@@ -51,13 +53,17 @@ struct SchedScratch {
     uint16_t* btile = nullptr;  // dequant bias tile
     uint16_t* proj = nullptr;   // sinusoidal bf16 [N, 256]
     uint16_t* h1 = nullptr;     // linear_1 output [N, dim]
+    uint16_t* lora_a = nullptr; // 8d-3: lazy LoRA merge staging (A tile, <= 384x4096)
+    uint16_t* lora_b = nullptr; // 8d-3: lazy LoRA merge staging (B tile, <= 36864x384)
     size_t raw_bytes = 0, wtile_elems = 0, btile_elems = 0;
     size_t proj_elems = 0, h1_elems = 0;
 };
 
 // Resolve one embedder's 6 tensors by GGUF prefix (e.g. "adaln_single").
 // dim = lin1 stored d1 (256 -> dim); coeff = out_w stored d1 / dim.
-ErrorCode resolve_single(GGUFFile& g, const char* prefix, SingleW& w, size_t& dim, size_t& coeff);
+// `lora` (optional, 8d-3): attaches the embedder LoRA deltas by engine name.
+ErrorCode resolve_single(GGUFFile& g, const char* prefix, SingleW& w, size_t& dim, size_t& coeff,
+                         const LoraModel* lora = nullptr);
 
 // AdaLayerNormSingle.forward chain (model.py:237-247):
 //   proj = sinusoidal_256(t_scaled) f32 -> bf16 (device cos/sin/expf, torch parity)

@@ -40,27 +40,63 @@ bool dw_load_bf16(GGUFFile& g, const char* name, uint16_t* dst_dev,
     return true;
 }
 
+// 8d-3: merge delta = scale * lora_B @ lora_A into a FRESH device copy of W[N,K]
+// (the caller's weight buffer is never modified — repeated calls stay idempotent).
+// Returns the temp device pointer (caller frees) or nullptr on failure.
+static uint16_t* dw_merge_tmp(const uint16_t* w_dev, int N, int K, const LoraLayer* L) {
+    if (!L || L->in_dim != K || L->out_dim != N) return nullptr;
+    uint16_t* tmp = nullptr;
+    if (cudaMalloc((void**)&tmp, (size_t)N * K * 2) != cudaSuccess) return nullptr;
+    if (cudaMemcpy(tmp, w_dev, (size_t)N * K * 2, cudaMemcpyDeviceToDevice) != cudaSuccess) {
+        cudaFree(tmp); return nullptr;
+    }
+    uint16_t *da = nullptr, *db = nullptr;
+    const size_t na = (size_t)L->rank * L->in_dim, nb = (size_t)L->out_dim * L->rank;
+    bool ok = cudaMalloc((void**)&da, na * 2) == cudaSuccess &&
+              cudaMalloc((void**)&db, nb * 2) == cudaSuccess &&
+              cudaMemcpy(da, L->A, na * 2, cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(db, L->B, nb * 2, cudaMemcpyHostToDevice) == cudaSuccess &&
+              gemm_bf16_lora_merge((const __nv_bfloat16*)db, (const __nv_bfloat16*)da,
+                                   tmp, N, (int)L->rank, K, L->scale) == KernelStatus::OK;
+    if (da) cudaFree(da);
+    if (db) cudaFree(db);
+    if (!ok) { cudaFree(tmp); return nullptr; }
+    return tmp;
+}
+
 int dit_timestep_emb(const uint16_t* l1w, const uint16_t* l1b,
                      const uint16_t* l2w, const uint16_t* l2b,
-                     int dim, float t, uint16_t* emb_out, uint16_t* scratch) {
+                     int dim, float t, uint16_t* emb_out, uint16_t* scratch,
+                     const LoraLayer* l1, const LoraLayer* l2) {
     // scratch layout: [0..255] sinusoidal bf16 row; [256..256+dim) mid bf16.
     float* t_dev = nullptr;
     if (cudaMalloc((void**)&t_dev, 4) != cudaSuccess) return -1;
     if (cudaMemcpy(t_dev, &t, 4, cudaMemcpyHostToDevice) != cudaSuccess) { cudaFree(t_dev); return -2; }
+    // 8d-3: optional LoRA — merged copies (freed at exit; caller buffers untouched).
+    uint16_t *t1 = nullptr, *t2 = nullptr;
+    const uint16_t *w1 = l1w, *w2 = l2w;
+    if (l1) { t1 = dw_merge_tmp(l1w, dim, 256, l1); if (!t1) { cudaFree(t_dev); return -5; } w1 = t1; }
+    if (l2) { t2 = dw_merge_tmp(l2w, dim, dim, l2); if (!t2) { cudaFree(t_dev); if (t1) cudaFree(t1); return -6; } w2 = t2; }
     sinusoidal_bf16_gpu(t_dev, scratch, 1);
     cudaFree(t_dev);
     uint16_t* mid = scratch + 256;
-    if (gemm_bf16_bias_bf16out_bt((const __nv_bfloat16*)scratch, (const __nv_bfloat16*)l1w,
-                                  l1b, mid, 1, 256, dim) != KernelStatus::OK) return -3;
+    if (gemm_bf16_bias_bf16out_bt((const __nv_bfloat16*)scratch, (const __nv_bfloat16*)w1,
+                                  l1b, mid, 1, 256, dim) != KernelStatus::OK) {
+        if (t1) cudaFree(t1); if (t2) cudaFree(t2); return -3;
+    }
     silu_bf16_gpu(mid, mid, (size_t)dim);
-    if (gemm_bf16_bias_bf16out_bt((const __nv_bfloat16*)mid, (const __nv_bfloat16*)l2w,
-                                  l2b, emb_out, 1, dim, dim) != KernelStatus::OK) return -4;
+    if (gemm_bf16_bias_bf16out_bt((const __nv_bfloat16*)mid, (const __nv_bfloat16*)w2,
+                                  l2b, emb_out, 1, dim, dim) != KernelStatus::OK) {
+        if (t1) cudaFree(t1); if (t2) cudaFree(t2); return -4;
+    }
+    if (t1) cudaFree(t1);
+    if (t2) cudaFree(t2);
     return 0;
 }
 
 int dit_patchify_video(const uint16_t* lat_host, int F, int H, int W,
                        const uint16_t* pw_dev, const uint16_t* pb_dev, int dim,
-                       uint16_t* tok_dev, uint16_t* stage_dev) {
+                       uint16_t* tok_dev, uint16_t* stage_dev, const LoraLayer* L) {
     const size_t Tv = (size_t)F * (size_t)H * (size_t)W;
     std::vector<uint16_t> tok(Tv * 128);
     // lat [1,128,F,H,W] channel-first: lat[c, t] at c*Tv + t; token row t = lat[:, t].
@@ -68,8 +104,14 @@ int dit_patchify_video(const uint16_t* lat_host, int F, int H, int W,
         for (int c = 0; c < 128; ++c)
             tok[t * 128 + (size_t)c] = lat_host[(size_t)c * Tv + t];
     if (cudaMemcpy(stage_dev, tok.data(), Tv * 128 * 2, cudaMemcpyHostToDevice) != cudaSuccess) return -1;
-    if (gemm_bf16_bias_bf16out_bt((const __nv_bfloat16*)stage_dev, (const __nv_bfloat16*)pw_dev,
-                                  pb_dev, tok_dev, (int)Tv, 128, dim) != KernelStatus::OK) return -2;
+    const uint16_t* w = pw_dev;
+    uint16_t* tmp = nullptr;
+    if (L) { tmp = dw_merge_tmp(pw_dev, dim, 128, L); if (!tmp) return -3; w = tmp; }
+    if (gemm_bf16_bias_bf16out_bt((const __nv_bfloat16*)stage_dev, (const __nv_bfloat16*)w,
+                                  pb_dev, tok_dev, (int)Tv, 128, dim) != KernelStatus::OK) {
+        if (tmp) cudaFree(tmp); return -2;
+    }
+    if (tmp) cudaFree(tmp);
     return 0;
 }
 
@@ -82,7 +124,7 @@ void dit_unpatchify_video(const uint16_t* tok_host, int F, int H, int W, uint16_
 
 int dit_patchify_audio(const uint16_t* lat_host, int Ta,
                        const uint16_t* pw_dev, const uint16_t* pb_dev, int dim,
-                       uint16_t* tok_dev, uint16_t* stage_dev) {
+                       uint16_t* tok_dev, uint16_t* stage_dev, const LoraLayer* L) {
     // lat [1,8,Ta,16]: lat[c,t,f] at c*Ta*16 + t*16 + f; token[t, c*16+f].
     std::vector<uint16_t> tok((size_t)Ta * 128);
     for (int t = 0; t < Ta; ++t)
@@ -91,8 +133,14 @@ int dit_patchify_audio(const uint16_t* lat_host, int Ta,
                 tok[(size_t)t * 128 + (size_t)(c * 16 + f)] =
                     lat_host[(size_t)c * Ta * 16 + (size_t)t * 16 + (size_t)f];
     if (cudaMemcpy(stage_dev, tok.data(), (size_t)Ta * 128 * 2, cudaMemcpyHostToDevice) != cudaSuccess) return -1;
-    if (gemm_bf16_bias_bf16out_bt((const __nv_bfloat16*)stage_dev, (const __nv_bfloat16*)pw_dev,
-                                  pb_dev, tok_dev, Ta, 128, dim) != KernelStatus::OK) return -2;
+    const uint16_t* w = pw_dev;
+    uint16_t* tmp = nullptr;
+    if (L) { tmp = dw_merge_tmp(pw_dev, dim, 128, L); if (!tmp) return -3; w = tmp; }
+    if (gemm_bf16_bias_bf16out_bt((const __nv_bfloat16*)stage_dev, (const __nv_bfloat16*)w,
+                                  pb_dev, tok_dev, Ta, 128, dim) != KernelStatus::OK) {
+        if (tmp) cudaFree(tmp); return -2;
+    }
+    if (tmp) cudaFree(tmp);
     return 0;
 }
 
@@ -107,7 +155,7 @@ void dit_unpatchify_audio(const uint16_t* tok_host, int Ta, uint16_t* lat_host) 
 int dit_output_path(const uint16_t* x_dev, int T, int dim,
                     const uint16_t* emb_host, const uint16_t* sst_host,
                     const uint16_t* pw_dev, const uint16_t* pb_dev, int out_ch,
-                    uint16_t* out_dev, uint16_t* mod_dev) {
+                    uint16_t* out_dev, uint16_t* mod_dev, const LoraLayer* L) {
     const size_t n = (size_t)T * (size_t)dim;
     // 1. D2H tokens.
     std::vector<uint16_t> x(n);
@@ -136,10 +184,16 @@ int dit_output_path(const uint16_t* x_dev, int T, int dim,
         const float t2 = rne(bf16_to_f32_host(normed[i]) * t1);
         mod[i] = f32_to_bf16_rne(t2 + bf16_to_f32_host(shift_row[d]));
     }
-    // 5. proj_out GEMM on device.
+    // 5. proj_out GEMM on device (8d-3: optional LoRA merge into a fresh copy).
     if (cudaMemcpy(mod_dev, mod.data(), n * 2, cudaMemcpyHostToDevice) != cudaSuccess) return -2;
-    if (gemm_bf16_bias_bf16out_bt((const __nv_bfloat16*)mod_dev, (const __nv_bfloat16*)pw_dev,
-                                  pb_dev, out_dev, T, dim, out_ch) != KernelStatus::OK) return -3;
+    const uint16_t* w = pw_dev;
+    uint16_t* tmp = nullptr;
+    if (L) { tmp = dw_merge_tmp(pw_dev, out_ch, dim, L); if (!tmp) return -4; w = tmp; }
+    if (gemm_bf16_bias_bf16out_bt((const __nv_bfloat16*)mod_dev, (const __nv_bfloat16*)w,
+                                  pb_dev, out_dev, T, dim, out_ch) != KernelStatus::OK) {
+        if (tmp) cudaFree(tmp); return -3;
+    }
+    if (tmp) cudaFree(tmp);
     return 0;
 }
 
