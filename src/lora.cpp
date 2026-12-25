@@ -82,6 +82,7 @@ ErrorCode LoraModel::open(const std::string& path, float strength) {
         L.B = static_cast<const uint16_t*>(file_.tensor_data(*e.B));
         L.rank = rank; L.in_dim = in_dim; L.out_dim = out_dim;
         L.scale = strength * alpha_eff;
+        L.name = eng;
         layers_.emplace(eng, L);
     }
     std::printf("LoraModel: loaded %zu LoRA layers (strength %g, skipped %d incomplete)\n",

@@ -35,6 +35,7 @@ struct LoraLayer {
     const uint16_t* B = nullptr;   // lora_B.weight (out, rank)
     int64_t rank = 0, in_dim = 0, out_dim = 0;
     float scale = 1.0f;            // strength * alpha_eff
+    std::string name;              // 8d-4: engine GGUF tensor name (diagnostics)
 };
 
 // Loads the LoRA safetensors + indexes it by engine GGUF tensor name.

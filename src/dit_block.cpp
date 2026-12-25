@@ -100,25 +100,80 @@ ErrorCode tile(const WRef& r, DitBlockAct& act, uint16_t* dst, size_t cap) {
 ErrorCode linear(const WRef& wgt, const WRef& bias, const uint16_t* x, uint16_t* y,
                  int M, int K, int N, DitBlockAct& act, const LoraLayer* L = nullptr) {
     if (tile(wgt, act, act.wtile, act.wtile_elems) != ErrorCode::OK) return ErrorCode::ERR_ARENA_EXHAUSTED;
+    // 8d-4 diagnostic: LTX_TILE_DUMP=<path> dumps block5 attn1.to_q's tiles ONCE (first
+    // forward = step 0): pre-merge dequant tile -> <path>.pre, post-merge -> <path>.
+    static bool s_pre_dumped = false;
+    if (!s_pre_dumped && L && L->name == "transformer_blocks.5.attn1.to_q.weight") {
+        if (const char* td = std::getenv("LTX_TILE_DUMP")) {
+            std::vector<uint16_t> h((size_t)N * K);
+            if (cudaMemcpy(h.data(), act.wtile, (size_t)N * K * 2, cudaMemcpyDeviceToHost) == cudaSuccess) {
+                FILE* f = std::fopen((std::string(td) + ".pre").c_str(), "wb");
+                if (f) { std::fwrite(h.data(), 2, h.size(), f); std::fclose(f); }
+                std::fprintf(stderr, "LTX tile dump pre-merge -> %s.pre (%zu elems)\n", td, h.size());
+                s_pre_dumped = true;
+            }
+        }
+    }
     if (L) {
         // 8d: merge delta = scale * lora_B @ lora_A into the dequantized tile (ComfyUI
         // calculate_weight semantics: W' = W + strength*alpha*(B@A); f32 delta, one rounding).
         const int64_t r = L->rank, nin = L->in_dim, nout = L->out_dim;
-        if (nin != K || nout != N) return ErrorCode::ERR_INVALID_SHAPE;
-        if ((size_t)r * (size_t)K > act.lora_a_elems || (size_t)nout * (size_t)r > act.lora_b_elems)
+        if (nin != K || nout != N) {
+            std::fprintf(stderr, "lora shape: r=%lld in=%lld out=%lld vs K=%d N=%d\n",
+                         (long long)r, (long long)nin, (long long)nout, K, N);
+            return ErrorCode::ERR_INVALID_SHAPE;
+        }
+        if ((size_t)r * (size_t)K > act.lora_a_elems || (size_t)nout * (size_t)r > act.lora_b_elems) {
+            std::fprintf(stderr, "lora arena: r=%lld K=%d nout=%lld a_elems=%zu b_elems=%zu\n",
+                         (long long)r, K, (long long)nout, act.lora_a_elems, act.lora_b_elems);
             return ErrorCode::ERR_ARENA_EXHAUSTED;
-        if (cudaMemcpy(act.lora_a, L->A, (size_t)r * (size_t)K * 2, cudaMemcpyHostToDevice) != cudaSuccess)
+        }
+        if (std::getenv("LTX_LORA_TRACE"))
+            std::fprintf(stderr, "lora merge: N=%d r=%lld K=%d scale=%f\n", N, (long long)r, K, L->scale);
+        if (cudaMemcpy(act.lora_a, L->A, (size_t)r * (size_t)K * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
+            std::fprintf(stderr, "lora memcpyA FAIL r=%lld K=%d: %s\n",
+                         (long long)r, K, cudaGetErrorString(cudaGetLastError()));
             return ErrorCode::ERR_CUDA_OOM;
-        if (cudaMemcpy(act.lora_b, L->B, (size_t)nout * (size_t)r * 2, cudaMemcpyHostToDevice) != cudaSuccess)
+        }
+        if (cudaMemcpy(act.lora_b, L->B, (size_t)nout * (size_t)r * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
+            std::fprintf(stderr, "lora memcpyB FAIL r=%lld nout=%lld: %s\n",
+                         (long long)r, (long long)nout, cudaGetErrorString(cudaGetLastError()));
             return ErrorCode::ERR_CUDA_OOM;
+        }
         if (gemm_bf16_lora_merge((const __nv_bfloat16*)act.lora_b, (const __nv_bfloat16*)act.lora_a,
-                                 act.wtile, (int)nout, (int)r, (int)K, L->scale) != KernelStatus::OK)
+                                 act.wtile, (int)nout, (int)r, (int)K, L->scale) != KernelStatus::OK) {
+            std::fprintf(stderr, "lora merge FAIL N=%d r=%lld K=%d scale=%f: %s\n",
+                         N, (long long)r, K, L->scale, cudaGetErrorString(cudaGetLastError()));
             return ErrorCode::ERR_CUDA_OOM;
+        }
+        if (std::getenv("LTX_LORA_SYNC")) {
+            cudaError_t e = cudaDeviceSynchronize();
+            if (e != cudaSuccess) {
+                std::fprintf(stderr, "lora merge ASYNC FAIL N=%d r=%lld K=%d: %s\n", N, (long long)r, K, cudaGetErrorString(e));
+                return ErrorCode::ERR_CUDA_OOM;
+            }
+        }
+    }
+    // 8d-4 diagnostic: post-merge effective tile for block5 attn1.to_q, once.
+    static bool s_post_dumped = false;
+    if (!s_post_dumped && L && L->name == "transformer_blocks.5.attn1.to_q.weight") {
+        if (const char* td = std::getenv("LTX_TILE_DUMP")) {
+            std::vector<uint16_t> h((size_t)N * K);
+            if (cudaMemcpy(h.data(), act.wtile, (size_t)N * K * 2, cudaMemcpyDeviceToHost) == cudaSuccess) {
+                FILE* f = std::fopen(td, "wb");
+                if (f) { std::fwrite(h.data(), 2, h.size(), f); std::fclose(f); }
+                std::fprintf(stderr, "LTX tile dump post-merge -> %s (%zu elems)\n", td, h.size());
+                s_post_dumped = true;
+            }
+        }
     }
     if (tile(bias, act, act.btile, act.btile_elems) != ErrorCode::OK) return ErrorCode::ERR_ARENA_EXHAUSTED;
     if (gemm_bf16_bias_bf16out_bt((const __nv_bfloat16*)x, (const __nv_bfloat16*)act.wtile, act.btile,
-                                  y, M, K, N) != KernelStatus::OK)
+                                  y, M, K, N) != KernelStatus::OK) {
+        std::fprintf(stderr, "main gemm FAIL M=%d K=%d N=%d: %s\n",
+                     M, K, N, cudaGetErrorString(cudaGetLastError()));
         return ErrorCode::ERR_CUDA_OOM;
+    }
     return ErrorCode::OK;
 }
 

@@ -288,6 +288,34 @@ int dequant(const std::string& path, const std::string& tensor, const std::strin
     std::fwrite(buf.data(), 4, written, f);
     std::fclose(f);
     std::printf("wrote %s\n", out_path.c_str());
+
+    // GPU dequant dump: identical dequant_gguf_gpu call tile() makes in the forward,
+    // so this file is exactly what feeds the LoRA merge. Compare vs production W16.
+    {
+        void *raw_d = nullptr, *outf_d = nullptr;
+        if (cudaMalloc(&raw_d, t->n_bytes) == cudaSuccess &&
+            cudaMalloc(&outf_d, (size_t)t->n_elements * 4) == cudaSuccess) {
+            cudaMemcpy(raw_d, g.tensor_data(*t), t->n_bytes, cudaMemcpyHostToDevice);
+            dequant_gguf_gpu(raw_d, t->type, t->n_elements, outf_d, false);
+            std::vector<float> gpu(t->n_elements);
+            cudaMemcpy(gpu.data(), outf_d, (size_t)t->n_elements * 4, cudaMemcpyDeviceToHost);
+            cudaDeviceSynchronize();
+            std::string gpu_path = out_path + ".gpu";
+            FILE* gf = std::fopen(gpu_path.c_str(), "wb");
+            if (gf) { std::fwrite(gpu.data(), 4, t->n_elements, gf); std::fclose(gf); }
+            size_t diff = 0; double maxd = 0;
+            size_t wlim = written < (size_t)t->n_elements ? written : (size_t)t->n_elements;
+            for (size_t i = 0; i < wlim; ++i) {
+                if (gpu[i] != buf[i]) { ++diff; double ad = std::fabs(gpu[i] - buf[i]); if (ad > maxd) maxd = ad; }
+            }
+            std::printf("GPU dequant vs CPU f32: %zu/%zu differ, maxabs=%.3g -> %s\n",
+                        diff, wlim, maxd, gpu_path.c_str());
+        } else {
+            std::printf("GPU dequant dump skipped (cuda alloc failed)\n");
+        }
+        if (raw_d) cudaFree(raw_d);
+        if (outf_d) cudaFree(outf_d);
+    }
     return 0;
 }
 
@@ -4107,16 +4135,22 @@ static uint16_t lm_f32_to_bf16(float f) {
 }
 
 static int lora_merge_case(const char* name, int N, int K, int r, float alpha,
-                           const uint16_t* hA, const uint16_t* hB, const uint16_t* hCin) {
+                           const uint16_t* hA, const uint16_t* hB, const uint16_t* hCin,
+                           double* out_rel = nullptr) {
     const size_t nC = (size_t)N * K, nA = (size_t)r * K, nB = (size_t)N * r;
     std::vector<uint16_t> hRef(nC), hGot(nC);
+    // AXPY-form reference (same summation order as the scalar triple loop, vectorizable):
+    // d[k] = sum_j B[n,j] * A[j,k], accumulated over j ascending.
+    std::vector<float> d(K);
     for (int n = 0; n < N; ++n) {
-        for (int k = 0; k < K; ++k) {
-            float d = 0.0f;
-            for (int j = 0; j < r; ++j)
-                d += lm_bf16_to_f32(hB[(size_t)n * r + j]) * lm_bf16_to_f32(hA[(size_t)j * K + k]);
-            hRef[(size_t)n * K + k] = lm_f32_to_bf16(lm_bf16_to_f32(hCin[(size_t)n * K + k]) + alpha * d);
+        std::fill(d.begin(), d.end(), 0.0f);
+        for (int j = 0; j < r; ++j) {
+            const float b = lm_bf16_to_f32(hB[(size_t)n * r + j]);
+            const uint16_t* Arow = hA + (size_t)j * K;
+            for (int k = 0; k < K; ++k) d[k] += b * lm_bf16_to_f32(Arow[k]);
         }
+        for (int k = 0; k < K; ++k)
+            hRef[(size_t)n * K + k] = lm_f32_to_bf16(lm_bf16_to_f32(hCin[(size_t)n * K + k]) + alpha * d[k]);
     }
     uint16_t *dC = nullptr, *dA = nullptr, *dB = nullptr;
     if (cudaMalloc((void**)&dC, nC * 2) != cudaSuccess ||
@@ -4140,6 +4174,7 @@ static int lora_merge_case(const char* name, int N, int K, int r, float alpha,
         maxd = std::max(maxd, std::fabs(g - rf));
     }
     double rel = sr > 0 ? std::sqrt(se / sr) : std::sqrt(se);
+    if (out_rel) *out_rel = rel;
     std::printf("%-24s N=%-6d K=%-6d r=%-4d a=%.2f  bitexact=%.4f%%  relL2=%.3e  maxabs=%.3e\n",
                 name, N, K, r, alpha, 100.0 * (double)exact / (double)nC, rel, maxd);
     return rel < 1e-3 ? 0 : 1;
@@ -4185,6 +4220,51 @@ static int lora_merge_test_cmd(const std::string& lora_path) {
     }
     std::printf("LORA_MERGE_TEST (8d-2): %s\n", fails == 0 ? "PASS" : "FAIL");
     return fails == 0 ? 0 : 1;
+}
+
+// ---- Step 8d-4 diagnostic: merge kernel vs f32 reference on ALL 1660 real layers,
+// using the REAL dequantized GGUF weights as C (catches shape/rank-dependent kernel bugs
+// and Q5_K/Q6_K tile->merge interactions the 3-case test can't see).
+static int lora_merge_all_cmd(const std::string& lora_path, const std::string& gguf_path) {
+    LoraModel lora;
+    if (lora.open(lora_path, 1.0f) != ErrorCode::OK || lora.empty()) {
+        std::printf("lora open FAIL\n"); return 1;
+    }
+    GGUFFile g;
+    if (g.open(gguf_path) != GgufStatus::OK) { std::printf("gguf open FAIL\n"); return 1; }
+    if (lt_init_workspace(64ull * 1024 * 1024) != KernelStatus::OK) { std::printf("lt ws FAIL\n"); return 1; }
+    int fails = 0, checked = 0;
+    std::vector<std::pair<double, std::string>> rels;
+    lora.for_each([&](const std::string& name, const LoraLayer& L) {
+        const GGUFTensorInfo* t = g.find_tensor(name.c_str());
+        if (!t) { std::printf("MISSING in gguf: %s\n", name.c_str()); ++fails; return; }
+        const size_t nC = (size_t)L.out_dim * L.in_dim;
+        std::vector<float> wf(nC);
+        size_t written = 0;
+        if (g.dequantize_to_f32(*t, wf.data(), nC, &written) != GgufStatus::OK || written != nC) {
+            std::printf("DEQUANT FAIL: %s\n", name.c_str()); ++fails; return;
+        }
+        std::vector<uint16_t> hC(nC), hA((size_t)L.rank * L.in_dim), hB((size_t)L.out_dim * L.rank);
+        for (size_t i = 0; i < nC; ++i) hC[i] = lm_f32_to_bf16(wf[i]);
+        std::memcpy(hA.data(), L.A, hA.size() * 2);
+        std::memcpy(hB.data(), L.B, hB.size() * 2);
+        double rel = 0.0;
+        int rc = lora_merge_case(name.c_str(), (int)L.out_dim, (int)L.in_dim, (int)L.rank,
+                                  L.scale, hA.data(), hB.data(), hC.data(), &rel);
+        rels.push_back({rel, name});
+        ++checked;
+        if (rc != 0) ++fails;
+    });
+    std::sort(rels.begin(), rels.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::printf("LORA_MERGE_ALL (8d-4): checked=%d fails=%d\n", checked, fails);
+    std::printf("worst 8 by relL2:\n");
+    for (size_t i = 0; i < rels.size() && i < 8; ++i)
+        std::printf("  %.3e  %s\n", rels[i].first, rels[i].second.c_str());
+    size_t n_bad = 0;
+    for (auto& rr : rels) if (rr.first >= 1e-4) ++n_bad;
+    std::printf("layers with relL2 >= 1e-4: %zu\n", n_bad);
+    std::printf("LORA_MERGE_ALL: %s\n", (fails == 0 && n_bad == 0) ? "PASS" : "FAIL");
+    return (fails == 0 && n_bad == 0) ? 0 : 1;
 }
 
 // ---- Step 8d-3 gate: single-shot LoRA coverage (24 embedder + 4 wrapper linears) ----
@@ -4376,6 +4456,8 @@ int main(int argc, char** argv) {
         return lora_test_cmd(argv[2], argv[3]);
     if (mode == "--lora-merge-test" && argc > 2)
         return lora_merge_test_cmd(argv[2]);
+    if (mode == "--lora-merge-all" && argc > 3)
+        return lora_merge_all_cmd(argv[2], argv[3]);
     if (mode == "--lora-singles-test" && argc > 3)
         return lora_singles_test_cmd(argv[2], argv[3]);
     if (mode == "--kops-test" && argc > 2)

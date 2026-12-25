@@ -9,6 +9,7 @@
 
 #include <cublasLt.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 
 #include <cstring>
 #include <cmath>
@@ -84,6 +85,19 @@ __device__ __forceinline__ void d_write(void* out, size_t idx, float val) {
     }
 }
 
+// Round an f32 value to f16 (RNE) and back to f32 (exact) — emulates storing the
+// value in a float16 intermediate. Used to reproduce ComfyUI-GGUF's f16-chain
+// dequant (dequantize_blocks_Q{4,5,6}_K with dtype=None) exactly: production keeps
+// d, dmin, scales and every intermediate product in float16, so each step must be
+// rounded to f16 before the next. Built from __float2half_rn/__half2float (explicit
+// RNE, immune to --use_fast_math) combined with __fmul_rn/__fsub_rn (never contracted
+// into FMA). PROVEN bit-exact vs production: --dequant GPU dump of block5 attn1.to_q
+// == prod W16 (0/16,777,216 elems differ, compare_tile.py 2026-12-25), and the
+// in-forward pre-merge tile == prod W16 bit-exactly (LTX_TILE_DUMP).
+__device__ __forceinline__ float d_round_f16(float x) {
+    return __half2float(__float2half_rn(x));
+}
+
 // ------------------------------------------------------- dequant kernels ----
 // One thread per element; block geometry mirrors gguf.cpp CPU references.
 
@@ -102,7 +116,13 @@ __global__ void k_dequant_q4_k(const uint8_t* __restrict__ raw, size_t n_element
     int R = e >> 5, k = e & 31;
     int g = R >> 1, h = R & 1;
     float nib = (float)((qs[g * 32 + k] >> (4 * h)) & 0xF);
-    float val = __fsub_rn(__fmul_rn(__fmul_rn(d, sc[R]), nib), __fmul_rn(dmin, mn[R]));
+    // f16 chain (ComfyUI dequantize_blocks_Q4_K, dtype=None): d*sc, *nib and dmin*m
+    // are all kept in float16, then subtracted in float16. Emulated with f32 _rn ops
+    // + explicit f16 rounding (d_round_f16) so --use_fast_math cannot contract.
+    float dsc = d_round_f16(__fmul_rn(d, sc[R]));
+    float p   = d_round_f16(__fmul_rn(dsc, nib));
+    float dm  = d_round_f16(__fmul_rn(dmin, mn[R]));
+    float val = d_round_f16(__fsub_rn(p, dm));
     d_write<TO_BF16>(out, idx, val);
 }
 
@@ -124,8 +144,13 @@ __global__ void k_dequant_q5_k(const uint8_t* __restrict__ raw, size_t n_element
     int nib = (qs[g * 32 + k] >> (4 * h)) & 0xF;
     int hb = (qh[k] >> R) & 1;
     int val = nib | (hb << 4);
-    float valf = __fmul_rn(__fmul_rn(d, sc[R]), (float)val);
-    float res = __fsub_rn(valf, __fmul_rn(dmin, mn[R]));
+    float vf = (float)val;
+    // f16 chain (ComfyUI dequantize_blocks_Q5_K, dtype=None): d*sc, *q and dmin*m
+    // kept in float16; subtract in float16. f32 _rn ops + d_round_f16 emulate it.
+    float dsc = d_round_f16(__fmul_rn(d, sc[R]));
+    float p   = d_round_f16(__fmul_rn(dsc, vf));
+    float dm  = d_round_f16(__fmul_rn(dmin, mn[R]));
+    float res = d_round_f16(__fsub_rn(p, dm));
     d_write<TO_BF16>(out, idx, res);
 }
 
@@ -149,8 +174,10 @@ __global__ void k_dequant_q6_k(const uint8_t* __restrict__ raw, size_t n_element
     int val6 = low4 | (high2 << 4);
     int q = (int)(int8_t)(uint8_t)val6 - 32;
     int grp = ((R * 32 + k) >> 4);
-    float ds = __fmul_rn(d, (float)sc8[grp]);
-    float res = __fmul_rn(ds, (float)q);
+    // f16 chain (ComfyUI dequantize_blocks_Q6_K, dtype=None): d*scales and *q kept in
+    // float16 (Q6_K has no dmin term). f32 _rn ops + d_round_f16 emulate it.
+    float ds = d_round_f16(__fmul_rn(d, (float)sc8[grp]));
+    float res = d_round_f16(__fmul_rn(ds, (float)q));
     d_write<TO_BF16>(out, idx, res);
 }
 

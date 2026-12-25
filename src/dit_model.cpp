@@ -55,8 +55,11 @@ ErrorCode dit_model_scratch_alloc(size_t Tv, size_t Ta, size_t Tp_v, size_t Tp_a
     if (!dm(&act.raw, raw_n)) return ErrorCode::ERR_CUDA_OOM;
     if (!dm((void**)&act.wtile, wtile_n * 2)) return ErrorCode::ERR_CUDA_OOM;
     if (!dm((void**)&act.btile, btile_n * 2)) return ErrorCode::ERR_CUDA_OOM;
-    // 8d LoRA merge staging: largest block LoRA tile is 115x4096 = 471k elems; 1M headroom.
-    const size_t lora_n = 1u << 20;
+    // 8d LoRA merge staging. Dynamic-rank LoRA: measured max over the 1632 block layers of
+    // ltx-2.3-22b-distilled (rank p99=219, max=230): B = 16384x224 = 3,670,016 elems,
+    // A = 200x16384 = 3,276,800 elems. 8M-elem buffers (16 MB each) cover rank<=512 at
+    // N=16384; the arena check in linear() fails loudly (never corrupts) if exceeded.
+    const size_t lora_n = 8ull * 1024 * 1024;
     if (!dm((void**)&act.lora_a, lora_n * 2)) return ErrorCode::ERR_CUDA_OOM;
     if (!dm((void**)&act.lora_b, lora_n * 2)) return ErrorCode::ERR_CUDA_OOM;
     act.work_elems = work_n; act.scores_elems = scores_n; act.probs_elems = scores_n;
