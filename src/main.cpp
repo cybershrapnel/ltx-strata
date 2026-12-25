@@ -2500,7 +2500,8 @@ int sampler_test_cmd(const std::string& dir) {
 //            noise draw i (cuRAND); RF step. Compare x after each step vs
 //            traj_c0_x{i}.f32 (relL2; final gate <= 5e-2).
 // ============================================================================
-int traj_test_cmd(const std::string& d5, const std::string& d6, const std::string& gguf) {
+int traj_test_cmd(const std::string& d5, const std::string& d6, const std::string& gguf,
+                   const std::string& lora = "") {
     using namespace ltx_strata;
     // ---- meta.json geometry (dump5d) ----
     std::string mt;
@@ -2615,11 +2616,22 @@ int traj_test_cmd(const std::string& d5, const std::string& d6, const std::strin
                              "av_ca_audio_scale_shift_adaln_single", "av_ca_a2v_gate_adaln_single",
                              "av_ca_v2a_gate_adaln_single"};
     SingleW singles[8];
+    // 8d-4: optional distilled-LoRA (empty = legacy raw-GGUF path, byte-identical).
+    LoraModel lm;
+    const LoraModel* lp = nullptr;
+    if (!lora.empty()) {
+        if (lm.open(lora, 1.0f) != ErrorCode::OK || lm.empty()) { std::printf("lora open FAIL\n"); return 1; }
+        lp = &lm;
+    }
+    const LoraLayer *lpv = lp ? lp->find("patchify_proj.weight") : nullptr,
+                   *lpaw = lp ? lp->find("audio_patchify_proj.weight") : nullptr,
+                   *lpo = lp ? lp->find("proj_out.weight") : nullptr,
+                   *lpao = lp ? lp->find("audio_proj_out.weight") : nullptr;
     size_t edim[8] = {4096, 2048, 4096, 2048, 4096, 2048, 4096, 2048};
     size_t ecoeff[8] = {9, 9, 2, 2, 4, 4, 1, 1};
     for (int i = 0; i < 8; i++) {
         size_t d = 0, c = 0;
-        if (resolve_single(g, enames[i], singles[i], d, c) != ErrorCode::OK) return 1;
+        if (resolve_single(g, enames[i], singles[i], d, c, lp) != ErrorCode::OK) return 1;
         if (d != edim[i] || c != ecoeff[i]) { std::printf("embedder %d shape mismatch\n", i); return 1; }
     }
     SchedScratch scs{};
@@ -2699,8 +2711,8 @@ int traj_test_cmd(const std::string& d5, const std::string& d6, const std::strin
         for (size_t k = 0; k < NA; k++) lat_a[k] = ltx::f32_to_bf16_rne(x_h[NV + k]);
         // (c) patchify
         scm.act.vx = tok_v; scm.act.ax = tok_a;
-        if (dit_patchify_video(lat_v.data(), F, H, W, pvw, pvb, 4096, tok_v, stg) != 0) return 1;
-        if (dit_patchify_audio(lat_a.data(), (int)Ta, paw, pab, 2048, tok_a, stg) != 0) return 1;
+        if (dit_patchify_video(lat_v.data(), F, H, W, pvw, pvb, 4096, tok_v, stg, lpv) != 0) return 1;
+        if (dit_patchify_audio(lat_a.data(), (int)Ta, paw, pab, 2048, tok_a, stg, lpaw) != 0) return 1;
         // (d) ctx + 48-block forward
         DitModelCtx ctx;
         ctx.vctx = d_vctx; ctx.actx = d_actx;
@@ -2714,13 +2726,13 @@ int traj_test_cmd(const std::string& d5, const std::string& d6, const std::strin
         ctx.av_v2a = { eout[7], 1, Ta };
         ctx.v_pe = d_vpe; ctx.a_pe = d_ape; ctx.v_cross_pe = d_xvp; ctx.a_cross_pe = d_xap;
         scm.act.vctx = d_vctx; scm.act.actx = d_actx;
-        ErrorCode rc = dit_blocks_forward(g, ctx, scm, Tv, Ta, Tp_v, Tp_a);
+        ErrorCode rc = dit_blocks_forward(g, ctx, scm, Tv, Ta, Tp_v, Tp_a, 48, lp);
         if (rc != ErrorCode::OK) { std::printf("blocks step %d rc=%d\n", i, (int)rc); return 1; }
         // (e) output path -> v latents (bf16)
-        dit_output_path(scm.act.vx, (int)Tv, 4096, ev_h.data(), sst_v.data(), prw, prb, 128, out_v, mod_v);
+        dit_output_path(scm.act.vx, (int)Tv, 4096, ev_h.data(), sst_v.data(), prw, prb, 128, out_v, mod_v, lpo);
         cudaMemcpy(ov_h.data(), out_v, Tv * 128 * 2, cudaMemcpyDeviceToHost);
         dit_unpatchify_video(ov_h.data(), F, H, W, lat_v.data());
-        dit_output_path(scm.act.ax, (int)Ta, 2048, ea_h.data(), sst_a.data(), parw, parb, 128, out_a, mod_a);
+        dit_output_path(scm.act.ax, (int)Ta, 2048, ea_h.data(), sst_a.data(), parw, parb, 128, out_a, mod_a, lpao);
         cudaMemcpy(oa_h.data(), out_a, Ta * 128 * 2, cudaMemcpyDeviceToHost);
         dit_unpatchify_audio(oa_h.data(), (int)Ta, lat_a.data());
         for (size_t k = 0; k < NV; k++) vpack[k] = lat_v[k];
@@ -2964,7 +2976,8 @@ int ups_test_cmd(const std::string& st_path, const std::string& d8) {
 // (F=16,H=8,W=12) and comparing bit-exact vs the dumped dump5d v_pe.
 // Usage: --refine-test <dump5d> <dump6d> <gguf>
 // ============================================================================
-int refine_test_cmd(const std::string& d5, const std::string& d6, const std::string& gguf) {
+int refine_test_cmd(const std::string& d5, const std::string& d6, const std::string& gguf,
+                    const std::string& lora = "") {
     using namespace ltx_strata;
     // ---- refine geometry (upscaled latent [1,128,16,16,24]) ----
     const int F = 16, H = 16, W = 24;
@@ -3071,11 +3084,22 @@ int refine_test_cmd(const std::string& d5, const std::string& d6, const std::str
                              "av_ca_audio_scale_shift_adaln_single", "av_ca_a2v_gate_adaln_single",
                              "av_ca_v2a_gate_adaln_single"};
     SingleW singles[8];
+    // 8d-4: optional distilled-LoRA (empty = legacy raw-GGUF path, byte-identical).
+    LoraModel lm;
+    const LoraModel* lp = nullptr;
+    if (!lora.empty()) {
+        if (lm.open(lora, 1.0f) != ErrorCode::OK || lm.empty()) { std::printf("lora open FAIL\n"); return 1; }
+        lp = &lm;
+    }
+    const LoraLayer *lpv = lp ? lp->find("patchify_proj.weight") : nullptr,
+                   *lpaw = lp ? lp->find("audio_patchify_proj.weight") : nullptr,
+                   *lpo = lp ? lp->find("proj_out.weight") : nullptr,
+                   *lpao = lp ? lp->find("audio_proj_out.weight") : nullptr;
     size_t edim[8] = {4096, 2048, 4096, 2048, 4096, 2048, 4096, 2048};
     size_t ecoeff[8] = {9, 9, 2, 2, 4, 4, 1, 1};
     for (int i = 0; i < 8; i++) {
         size_t d = 0, c = 0;
-        if (resolve_single(g, enames[i], singles[i], d, c) != ErrorCode::OK) return 1;
+        if (resolve_single(g, enames[i], singles[i], d, c, lp) != ErrorCode::OK) return 1;
         if (d != edim[i] || c != ecoeff[i]) { std::printf("embedder %d shape mismatch\n", i); return 1; }
     }
     SchedScratch scs{};
@@ -3154,8 +3178,8 @@ int refine_test_cmd(const std::string& d5, const std::string& d6, const std::str
         for (size_t k = 0; k < NA; k++) lat_a[k] = ltx::f32_to_bf16_rne(x_h[NV + k]);
         // (c) patchify
         scm.act.vx = tok_v; scm.act.ax = tok_a;
-        if (dit_patchify_video(lat_v.data(), F, H, W, pvw, pvb, 4096, tok_v, stg) != 0) return 1;
-        if (dit_patchify_audio(lat_a.data(), (int)Ta, paw, pab, 2048, tok_a, stg) != 0) return 1;
+        if (dit_patchify_video(lat_v.data(), F, H, W, pvw, pvb, 4096, tok_v, stg, lpv) != 0) return 1;
+        if (dit_patchify_audio(lat_a.data(), (int)Ta, paw, pab, 2048, tok_a, stg, lpaw) != 0) return 1;
         // (d) ctx + 48-block forward
         DitModelCtx ctx;
         ctx.vctx = d_vctx; ctx.actx = d_actx;
@@ -3169,13 +3193,13 @@ int refine_test_cmd(const std::string& d5, const std::string& d6, const std::str
         ctx.av_v2a = { eout[7], 1, Ta };
         ctx.v_pe = d_vpe; ctx.a_pe = d_ape; ctx.v_cross_pe = d_xvp; ctx.a_cross_pe = d_xap;
         scm.act.vctx = d_vctx; scm.act.actx = d_actx;
-        ErrorCode rc = dit_blocks_forward(g, ctx, scm, Tv, Ta, Tp_v, Tp_a);
+        ErrorCode rc = dit_blocks_forward(g, ctx, scm, Tv, Ta, Tp_v, Tp_a, 48, lp);
         if (rc != ErrorCode::OK) { std::printf("blocks step %d rc=%d\n", i, (int)rc); return 1; }
         // (e) output path -> v latents (bf16)
-        dit_output_path(scm.act.vx, (int)Tv, 4096, ev_h.data(), sst_v.data(), prw, prb, 128, out_v, mod_v);
+        dit_output_path(scm.act.vx, (int)Tv, 4096, ev_h.data(), sst_v.data(), prw, prb, 128, out_v, mod_v, lpo);
         cudaMemcpy(ov_h.data(), out_v, Tv * 128 * 2, cudaMemcpyDeviceToHost);
         dit_unpatchify_video(ov_h.data(), F, H, W, lat_v.data());
-        dit_output_path(scm.act.ax, (int)Ta, 2048, ea_h.data(), sst_a.data(), parw, parb, 128, out_a, mod_a);
+        dit_output_path(scm.act.ax, (int)Ta, 2048, ea_h.data(), sst_a.data(), parw, parb, 128, out_a, mod_a, lpao);
         cudaMemcpy(oa_h.data(), out_a, Ta * 128 * 2, cudaMemcpyDeviceToHost);
         dit_unpatchify_audio(oa_h.data(), (int)Ta, lat_a.data());
         for (size_t k = 0; k < NV; k++) vpack[k] = lat_v[k];
@@ -3388,7 +3412,8 @@ int handoff_test_cmd(const std::string& d6, const std::string& d8, const std::st
 // Usage: --pipe-test <dump5d> <dump6d> <gguf> <upscaler_st> <vae_st>
 // ============================================================================
 int pipe_test_cmd(const std::string& d5, const std::string& d6, const std::string& gguf,
-                  const std::string& ups_st, const std::string& vae_st) {
+                  const std::string& ups_st, const std::string& vae_st,
+                  const std::string& lora = "") {
     using namespace ltx_strata;
     // ---- geometry + schedules ----
     const int FB = 16, HB = 8, WB = 12;                  // base latent
@@ -3478,11 +3503,22 @@ int pipe_test_cmd(const std::string& d5, const std::string& d6, const std::strin
                              "av_ca_audio_scale_shift_adaln_single", "av_ca_a2v_gate_adaln_single",
                              "av_ca_v2a_gate_adaln_single"};
     SingleW singles[8];
+    // 8d-4: optional distilled-LoRA (empty = legacy raw-GGUF path, byte-identical).
+    LoraModel lm;
+    const LoraModel* lp = nullptr;
+    if (!lora.empty()) {
+        if (lm.open(lora, 1.0f) != ErrorCode::OK || lm.empty()) { std::printf("lora open FAIL\n"); return 1; }
+        lp = &lm;
+    }
+    const LoraLayer *lpv = lp ? lp->find("patchify_proj.weight") : nullptr,
+                   *lpaw = lp ? lp->find("audio_patchify_proj.weight") : nullptr,
+                   *lpo = lp ? lp->find("proj_out.weight") : nullptr,
+                   *lpao = lp ? lp->find("audio_proj_out.weight") : nullptr;
     size_t edim[8] = {4096, 2048, 4096, 2048, 4096, 2048, 4096, 2048};
     size_t ecoeff[8] = {9, 9, 2, 2, 4, 4, 1, 1};
     for (int i = 0; i < 8; i++) {
         size_t d = 0, c = 0;
-        if (resolve_single(g, enames[i], singles[i], d, c) != ErrorCode::OK) return 1;
+        if (resolve_single(g, enames[i], singles[i], d, c, lp) != ErrorCode::OK) return 1;
         if (d != edim[i] || c != ecoeff[i]) { std::printf("embedder %d shape mismatch\n", i); return 1; }
     }
     SchedScratch scs{};
@@ -3559,8 +3595,8 @@ int pipe_test_cmd(const std::string& d5, const std::string& d6, const std::strin
         for (size_t k = 0; k < NVB; k++) lat_v[k] = ltx::f32_to_bf16_rne(x_h[k]);
         for (size_t k = 0; k < NA; k++) lat_a[k] = ltx::f32_to_bf16_rne(x_h[NVB + k]);
         scm.act.vx = tok_v; scm.act.ax = tok_a;
-        if (dit_patchify_video(lat_v.data(), FB, HB, WB, pvw, pvb, 4096, tok_v, stg) != 0) return 1;
-        if (dit_patchify_audio(lat_a.data(), (int)Ta, paw, pab, 2048, tok_a, stg) != 0) return 1;
+        if (dit_patchify_video(lat_v.data(), FB, HB, WB, pvw, pvb, 4096, tok_v, stg, lpv) != 0) return 1;
+        if (dit_patchify_audio(lat_a.data(), (int)Ta, paw, pab, 2048, tok_a, stg, lpaw) != 0) return 1;
         DitModelCtx ctx;
         ctx.vctx = d_vctx; ctx.actx = d_actx;
         ctx.v_t = { eout[0], 9, TvB };
@@ -3573,13 +3609,13 @@ int pipe_test_cmd(const std::string& d5, const std::string& d6, const std::strin
         ctx.av_v2a = { eout[7], 1, Ta };
         ctx.v_pe = d_vpe; ctx.a_pe = d_ape; ctx.v_cross_pe = d_xvp; ctx.a_cross_pe = d_xap;
         scm.act.vctx = d_vctx; scm.act.actx = d_actx;
-        if (dit_blocks_forward(g, ctx, scm, TvB, Ta, Tp_v, Tp_a) != ErrorCode::OK) {
+        if (dit_blocks_forward(g, ctx, scm, TvB, Ta, Tp_v, Tp_a, 48, lp) != ErrorCode::OK) {
             std::printf("base blocks step %d FAIL\n", i); return 1;
         }
-        dit_output_path(scm.act.vx, (int)TvB, 4096, ev_h.data(), sst_v.data(), prw, prb, 128, out_v, mod_v);
+        dit_output_path(scm.act.vx, (int)TvB, 4096, ev_h.data(), sst_v.data(), prw, prb, 128, out_v, mod_v, lpo);
         cudaMemcpy(ov_h.data(), out_v, TvB * 128 * 2, cudaMemcpyDeviceToHost);
         dit_unpatchify_video(ov_h.data(), FB, HB, WB, lat_v.data());
-        dit_output_path(scm.act.ax, (int)Ta, 2048, ea_h.data(), sst_a.data(), parw, parb, 128, out_a, mod_a);
+        dit_output_path(scm.act.ax, (int)Ta, 2048, ea_h.data(), sst_a.data(), parw, parb, 128, out_a, mod_a, lpao);
         cudaMemcpy(oa_h.data(), out_a, Ta * 128 * 2, cudaMemcpyDeviceToHost);
         dit_unpatchify_audio(oa_h.data(), (int)Ta, lat_a.data());
         for (size_t k = 0; k < NVB; k++) vpack[k] = lat_v[k];
@@ -3673,8 +3709,8 @@ int pipe_test_cmd(const std::string& d5, const std::string& d6, const std::strin
         for (size_t k = 0; k < NVR; k++) rlat_v[k] = ltx::f32_to_bf16_rne(rx_h[k]);
         for (size_t k = 0; k < NA; k++) rlat_a[k] = ltx::f32_to_bf16_rne(rx_h[NVR + k]);
         scm2.act.vx = rtok_v; scm2.act.ax = rtok_a;
-        if (dit_patchify_video(rlat_v.data(), FR, HR, WR, pvw, pvb, 4096, rtok_v, rstg) != 0) return 1;
-        if (dit_patchify_audio(rlat_a.data(), (int)Ta, paw, pab, 2048, rtok_a, rstg) != 0) return 1;
+        if (dit_patchify_video(rlat_v.data(), FR, HR, WR, pvw, pvb, 4096, rtok_v, rstg, lpv) != 0) return 1;
+        if (dit_patchify_audio(rlat_a.data(), (int)Ta, paw, pab, 2048, rtok_a, rstg, lpaw) != 0) return 1;
         DitModelCtx ctx;
         ctx.vctx = d_vctx; ctx.actx = d_actx;
         ctx.v_t = { eout[0], 9, TvR };
@@ -3687,13 +3723,13 @@ int pipe_test_cmd(const std::string& d5, const std::string& d6, const std::strin
         ctx.av_v2a = { eout[7], 1, Ta };
         ctx.v_pe = d_vpeR; ctx.a_pe = d_apeR; ctx.v_cross_pe = d_xvpR; ctx.a_cross_pe = d_xapR;
         scm2.act.vctx = d_vctx; scm2.act.actx = d_actx;
-        if (dit_blocks_forward(g, ctx, scm2, TvR, Ta, Tp_v, Tp_a) != ErrorCode::OK) {
+        if (dit_blocks_forward(g, ctx, scm2, TvR, Ta, Tp_v, Tp_a, 48, lp) != ErrorCode::OK) {
             std::printf("refine blocks step %d FAIL\n", i); return 1;
         }
-        dit_output_path(scm2.act.vx, (int)TvR, 4096, ev_h.data(), sst_v.data(), prw, prb, 128, rout_v, rmod_v);
+        dit_output_path(scm2.act.vx, (int)TvR, 4096, ev_h.data(), sst_v.data(), prw, prb, 128, rout_v, rmod_v, lpo);
         cudaMemcpy(rov_h.data(), rout_v, TvR * 128 * 2, cudaMemcpyDeviceToHost);
         dit_unpatchify_video(rov_h.data(), FR, HR, WR, rlat_v.data());
-        dit_output_path(scm2.act.ax, (int)Ta, 2048, ea_h.data(), sst_a.data(), parw, parb, 128, rout_a, rmod_a);
+        dit_output_path(scm2.act.ax, (int)Ta, 2048, ea_h.data(), sst_a.data(), parw, parb, 128, rout_a, rmod_a, lpao);
         cudaMemcpy(roa_h.data(), rout_a, Ta * 128 * 2, cudaMemcpyDeviceToHost);
         dit_unpatchify_audio(roa_h.data(), (int)Ta, rlat_a.data());
         for (size_t k = 0; k < NVR; k++) rvpack[k] = rlat_v[k];
@@ -3707,6 +3743,19 @@ int pipe_test_cmd(const std::string& d5, const std::string& d6, const std::strin
         double rel = f32cmp(rx_h, ref_c1x[i], tag);
         if (i == 2) g3 = rel;
         if (!(rel <= 2.5e-1)) all_ok = false;
+    }
+    // 8d-4: optionally dump the engine's final refine latents (bf16, dump8d format)
+    // for the LoRA end-to-end decode comparison (LTX_PIPE_DUMP=<dir>).
+    if (const char* dmp = std::getenv("LTX_PIPE_DUMP"); dmp && *dmp) {
+        std::filesystem::create_directories(dmp);
+        std::vector<uint16_t> dv(NVR), da(NA);
+        for (size_t k = 0; k < NVR; k++) dv[k] = ltx::f32_to_bf16_rne(rx_h[k]);
+        for (size_t k = 0; k < NA; k++) da[k] = ltx::f32_to_bf16_rne(rx_h[NVR + k]);
+        FILE* fv = std::fopen((std::string(dmp) + "/video_lat.u16").c_str(), "wb");
+        if (fv) { std::fwrite(dv.data(), 2, NVR, fv); std::fclose(fv); }
+        FILE* fa = std::fopen((std::string(dmp) + "/audio_lat.u16").c_str(), "wb");
+        if (fa) { std::fwrite(da.data(), 2, NA, fa); std::fclose(fa); }
+        std::printf("dumped engine final latents -> %s (video %zu + audio %zu bf16)\n", dmp, NVR, NA);
     }
     std::printf("PIPE (8c-2): %s (g1=%.4e g2=%.4e g3=%.4e)\n", all_ok ? "PASS" : "FAIL", g1, g2, g3);
     // cleanup (best effort)
@@ -4301,20 +4350,26 @@ int main(int argc, char** argv) {
         return ditwrap_test_cmd(argv[2], argv[3]);
     if (mode == "--sampler-test" && argc > 2)
         return sampler_test_cmd(argv[2]);
-    if (mode == "--traj-test" && argc > 4)
+    if (mode == "--traj-test" && argc > 4) {
+        if (argc > 5) return traj_test_cmd(argv[2], argv[3], argv[4], argv[5]);
         return traj_test_cmd(argv[2], argv[3], argv[4]);
+    }
     if (mode == "--conn-test" && argc > 4)
         return conn_test_cmd(argv[2], argv[3], argv[4]);
     if (mode == "--ups-test" && argc > 3)
         return ups_test_cmd(argv[2], argv[3]);
-    if (mode == "--refine-test" && argc > 4)
+    if (mode == "--refine-test" && argc > 4) {
+        if (argc > 5) return refine_test_cmd(argv[2], argv[3], argv[4], argv[5]);
         return refine_test_cmd(argv[2], argv[3], argv[4]);
+    }
     if (mode == "--rng-refine-test" && argc > 2)
         return rng_refine_test_cmd(argv[2]);
     if (mode == "--handoff-test" && argc > 4)
         return handoff_test_cmd(argv[2], argv[3], argv[4]);
-    if (mode == "--pipe-test" && argc > 6)
+    if (mode == "--pipe-test" && argc > 6) {
+        if (argc > 7) return pipe_test_cmd(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]);
         return pipe_test_cmd(argv[2], argv[3], argv[4], argv[5], argv[6]);
+    }
     if (mode == "--decode-test" && argc > 4)
         return decode_test_cmd(argv[2], argv[3], argv[4]);
     if (mode == "--lora-test" && argc > 3)
