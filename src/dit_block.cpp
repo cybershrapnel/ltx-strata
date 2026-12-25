@@ -168,6 +168,28 @@ ErrorCode linear(const WRef& wgt, const WRef& bias, const uint16_t* x, uint16_t*
             }
         }
     }
+    // 8d-5 diagnostic: LTX_GATE_DUMP=<path> dumps block-5 gate layers' POST-merge tiles once
+    // each (first forward = step 0): <path>.attn1 / <path>.audio_attn1 / <path>.video_to_audio_attn
+    // (bf16, N*K elems, (out,in) row-major). Compare vs production WD effective weights.
+    static bool s_gd_attn1 = false, s_gd_audio = false, s_gd_v2a = false;
+    if (L && std::getenv("LTX_GATE_DUMP")) {
+        const char* gd = std::getenv("LTX_GATE_DUMP");
+        const char* suf = nullptr;
+        bool* done = nullptr;
+        if (L->name == "transformer_blocks.5.attn1.to_gate_logits.weight") { suf = "attn1"; done = &s_gd_attn1; }
+        else if (L->name == "transformer_blocks.5.audio_attn1.to_gate_logits.weight") { suf = "audio_attn1"; done = &s_gd_audio; }
+        else if (L->name == "transformer_blocks.5.video_to_audio_attn.to_gate_logits.weight") { suf = "video_to_audio_attn"; done = &s_gd_v2a; }
+        if (suf && !*done) {
+            std::vector<uint16_t> h((size_t)N * K);
+            if (cudaMemcpy(h.data(), act.wtile, (size_t)N * K * 2, cudaMemcpyDeviceToHost) == cudaSuccess) {
+                FILE* f = std::fopen((std::string(gd) + "." + suf).c_str(), "wb");
+                if (f) { std::fwrite(h.data(), 2, h.size(), f); std::fclose(f); }
+                std::fprintf(stderr, "LTX gate dump %s -> %s.%s (%zu elems, N=%d K=%d)\n",
+                             L->name.c_str(), gd, suf, h.size(), N, K);
+                *done = true;
+            }
+        }
+    }
     if (tile(bias, act, act.btile, act.btile_elems) != ErrorCode::OK) return ErrorCode::ERR_ARENA_EXHAUSTED;
     if (gemm_bf16_bias_bf16out_bt((const __nv_bfloat16*)x, (const __nv_bfloat16*)act.wtile, act.btile,
                                   y, M, K, N) != KernelStatus::OK) {
