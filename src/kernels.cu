@@ -548,8 +548,42 @@ KernelStatus gemm_bf16_bias_bf16out(const __nv_bfloat16* A, const __nv_bfloat16*
 // Delta scratch: process-wide singleton (merges are single-threaded), grows to the
 // largest layer (adaln_single 36864x4096 -> ~302 MB), never shrinks. All call sites
 // use stream 0, so the pass-2 add on the default stream is correctly ordered.
+// 8d-6: production (ComfyUI lora.py calculate_weight, intermediate_dtype=float32) upcasts
+// the LoRA matrices to f32 before torch.mm; the engine fed bf16 straight into cuBLASLt.
+// Upcast A/B to f32 so the delta GEMM matches production's input precision (f32 operands,
+// f32 accumulate, alpha applied in f32, one RNE bf16 store). bf16->f32 is lossless.
+__global__ void k_bf16_to_f32(const uint16_t* in, float* out, size_t n) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = __bfloat162float(*((__nv_bfloat16*)in + i));
+}
+static void ltx_upcast_bf16_f32(const uint16_t* in, float* out, size_t n, cudaStream_t stream) {
+    if (n == 0) return;
+    const int threads = 256;
+    const size_t blocks = (n + threads - 1) / threads;
+    k_bf16_to_f32<<<(unsigned)blocks, threads, 0, stream>>>(in, out, n);
+}
+// 8d-6: cuBLASLt has no algo for f32 operands -> bf16 output, so pass 1 stores the delta
+// in f32 and this kernel applies production's pre-add rounding
+// (lora.py: ((strength*alpha) * lora_diff).type(weight.dtype)) — RNE f32 -> bf16.
+__global__ void k_f32_to_bf16_rn(const float* in, uint16_t* out, size_t n) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) ((__nv_bfloat16*)out)[i] = __float2bfloat16_rn(in[i]);
+}
+static void ltx_round_f32_bf16(const float* in, uint16_t* out, size_t n, cudaStream_t stream) {
+    if (n == 0) return;
+    const int threads = 256;
+    const size_t blocks = (n + threads - 1) / threads;
+    k_f32_to_bf16_rn<<<(unsigned)blocks, threads, 0, stream>>>(in, out, n);
+}
+
 static void*  g_lora_delta = nullptr;
 static size_t g_lora_delta_bytes = 0;
+static float* g_lora_a32 = nullptr;      // r*K  f32 (upcast lora_A)
+static size_t g_lora_a32_bytes = 0;
+static float* g_lora_b32 = nullptr;      // N*r  f32 (upcast lora_B)
+static size_t g_lora_b32_bytes = 0;
+static float* g_lora_delta32 = nullptr;  // N*K  f32 (pass-1 GEMM output, 8d-6)
+static size_t g_lora_delta32_bytes = 0;
 KernelStatus gemm_bf16_lora_merge(const __nv_bfloat16* lora_B, const __nv_bfloat16* lora_A,
                                   uint16_t* C, int N, int r, int K, float alpha,
                                   cudaStream_t stream) {
@@ -562,6 +596,33 @@ KernelStatus gemm_bf16_lora_merge(const __nv_bfloat16* lora_B, const __nv_bfloat
         g_lora_delta = nb;
         g_lora_delta_bytes = need;
     }
+    // 8d-6: f32 scratch for upcast operands (grow-only singletons, mirrors g_lora_delta).
+    const size_t needA = (size_t)r * (size_t)K * sizeof(float);
+    const size_t needB = (size_t)N * (size_t)r * sizeof(float);
+    const size_t need32 = (size_t)N * (size_t)K * sizeof(float);
+    if (needA > g_lora_a32_bytes) {
+        float* nb = nullptr;
+        if (cudaMalloc((void**)&nb, needA) != cudaSuccess) return KernelStatus::ERR_CUDA;
+        if (g_lora_a32) cudaFree(g_lora_a32);
+        g_lora_a32 = nb;
+        g_lora_a32_bytes = needA;
+    }
+    if (needB > g_lora_b32_bytes) {
+        float* nb = nullptr;
+        if (cudaMalloc((void**)&nb, needB) != cudaSuccess) return KernelStatus::ERR_CUDA;
+        if (g_lora_b32) cudaFree(g_lora_b32);
+        g_lora_b32 = nb;
+        g_lora_b32_bytes = needB;
+    }
+    if (need32 > g_lora_delta32_bytes) {
+        float* nb = nullptr;
+        if (cudaMalloc((void**)&nb, need32) != cudaSuccess) return KernelStatus::ERR_CUDA;
+        if (g_lora_delta32) cudaFree(g_lora_delta32);
+        g_lora_delta32 = nb;
+        g_lora_delta32_bytes = need32;
+    }
+    ltx_upcast_bf16_f32((const uint16_t*)lora_A, g_lora_a32, (size_t)r * (size_t)K, stream);
+    ltx_upcast_bf16_f32((const uint16_t*)lora_B, g_lora_b32, (size_t)N * (size_t)r, stream);
     cublasLtMatmulDesc_t op = nullptr;
     cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
     cublasLtMatmulPreference_t pref = nullptr;
@@ -574,11 +635,11 @@ KernelStatus gemm_bf16_lora_merge(const __nv_bfloat16* lora_B, const __nv_bfloat
         cublasOperation_t tN = CUBLAS_OP_N;
         cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &tN, sizeof(tN));
         cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &tN, sizeof(tN));
-        st = cublasLtMatrixLayoutCreate(&la, CUDA_R_16BF, K, r, K);   // operand1 = lora_A
+        st = cublasLtMatrixLayoutCreate(&la, CUDA_R_32F, K, r, K);   // operand1 = lora_A (f32)
         if (st == CUBLAS_STATUS_SUCCESS)
-            st = cublasLtMatrixLayoutCreate(&lb, CUDA_R_16BF, r, N, r); // operand2 = lora_B
+            st = cublasLtMatrixLayoutCreate(&lb, CUDA_R_32F, r, N, r); // operand2 = lora_B (f32)
         if (st == CUBLAS_STATUS_SUCCESS)
-            st = cublasLtMatrixLayoutCreate(&lc, CUDA_R_16BF, K, N, K); // D = C (N,K) row-major
+            st = cublasLtMatrixLayoutCreate(&lc, CUDA_R_32F, K, N, K); // D = delta (N,K) row-major f32 (8d-6)
         if (st != CUBLAS_STATUS_SUCCESS) { result = KernelStatus::ERR_CUBLASLT; break; }
         cublasLtMatmulPreferenceCreate(&pref);
         size_t ws = g_ws_size;
@@ -586,11 +647,11 @@ KernelStatus gemm_bf16_lora_merge(const __nv_bfloat16* lora_B, const __nv_bfloat
                                              &ws, sizeof(ws));
         st = cublasLtMatmulAlgoGetHeuristic(g_lt, op, la, lb, lc, lc, pref, 1, &heur, &nres);
         if (st != CUBLAS_STATUS_SUCCESS || nres < 1) { result = KernelStatus::ERR_CUBLASLT; break; }
-        // pass 1: delta = RNE_bf16(alpha * f32(lora_A @ lora_B)); beta=0 -> C unread
+        // pass 1: delta32 = alpha * f32(lora_A @ lora_B), f32 store; beta=0 -> C unread
         float beta = 0.0f;
-        st = cublasLtMatmul(g_lt, op, &alpha, (const void*)lora_A, la,
-                            (const void*)lora_B, lb, &beta,
-                            g_lora_delta, lc, g_lora_delta, lc,
+        st = cublasLtMatmul(g_lt, op, &alpha, (const void*)g_lora_a32, la,
+                            (const void*)g_lora_b32, lb, &beta,
+                            g_lora_delta32, lc, g_lora_delta32, lc,
                             &heur.algo, g_ws, g_ws_size, stream);
         if (st != CUBLAS_STATUS_SUCCESS) result = KernelStatus::ERR_CUBLASLT;
     } while (0);
@@ -600,6 +661,8 @@ KernelStatus gemm_bf16_lora_merge(const __nv_bfloat16* lora_B, const __nv_bfloat
     if (lc) cublasLtMatrixLayoutDestroy(lc);
     if (op) cublasLtMatmulDescDestroy(op);
     if (result != KernelStatus::OK) return result;
+    // 8d-6: production rounds the scaled delta to the weight dtype before the add — RNE f32 -> bf16.
+    ltx_round_f32_bf16(g_lora_delta32, (uint16_t*)g_lora_delta, (size_t)N * (size_t)K, stream);
     // pass 2: C = bf16(f32(C) + f32(delta)) — one RNE rounding (torch add_ semantics).
     residual_add_bf16_gpu(C, (const uint16_t*)g_lora_delta, (size_t)N * K);
     return KernelStatus::OK;
