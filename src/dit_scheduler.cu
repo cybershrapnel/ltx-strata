@@ -17,6 +17,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 namespace ltx_strata {
@@ -61,6 +62,20 @@ ErrorCode sc_linear(const WRef& wgt, const WRef& bias, const uint16_t* x, uint16
         if (gemm_bf16_lora_merge((const __nv_bfloat16*)sc.lora_b, (const __nv_bfloat16*)sc.lora_a,
                                  sc.wtile, N, (int)r, K, L->scale) != KernelStatus::OK)
             return ErrorCode::ERR_CUDA_OOM;
+        // 8d-4 diagnostic: LTX_EMB_DUMP=<path> dumps the embedder output-linear's post-merge
+        // effective tile ONCE (first adaln_single_run = step 0), mirroring dit_block's LTX_TILE_DUMP.
+        static bool s_emb_dumped = false;
+        if (!s_emb_dumped && L->name == "adaln_single.linear.weight") {
+            if (const char* ed = std::getenv("LTX_EMB_DUMP")) {
+                std::vector<uint16_t> h((size_t)N * K);
+                if (cudaMemcpy(h.data(), sc.wtile, (size_t)N * K * 2, cudaMemcpyDeviceToHost) == cudaSuccess) {
+                    FILE* f = std::fopen(ed, "wb");
+                    if (f) { std::fwrite(h.data(), 2, h.size(), f); std::fclose(f); }
+                    std::fprintf(stderr, "LTX emb tile dump post-merge -> %s (%zu elems)\n", ed, h.size());
+                    s_emb_dumped = true;
+                }
+            }
+        }
     }
     if (sc_tile(bias, sc, sc.btile, sc.btile_elems) != ErrorCode::OK) return ErrorCode::ERR_ARENA_EXHAUSTED;
     // B = flat (out,in) buffer -> y = x @ B^T (production F.linear semantics; see dit_block.hpp §4).
