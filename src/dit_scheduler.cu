@@ -18,6 +18,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <set>
+#include <string>
 #include <vector>
 
 namespace ltx_strata {
@@ -62,28 +64,31 @@ ErrorCode sc_linear(const WRef& wgt, const WRef& bias, const uint16_t* x, uint16
         if (gemm_bf16_lora_merge((const __nv_bfloat16*)sc.lora_b, (const __nv_bfloat16*)sc.lora_a,
                                  sc.wtile, N, (int)r, K, L->scale) != KernelStatus::OK)
             return ErrorCode::ERR_CUDA_OOM;
-        // 8d-8: optional post-merge embedder tile dumps (parity gate vs production).
-        // LTX_EMB_DUMP=<prefix> writes <prefix>.lin1.u16 / .lin2.u16 / .lin.u16, each ONCE.
-        // lin1/lin2 are the timestep MLP feeding the modulation that drives ALL blocks.
-        static bool s_emb_d[3] = {false, false, false};
+        // 8d-9: dump ALL 8 embedders' lin1/lin2/lin merged tiles (parity gate vs
+        // production). Keyed by family prefix + layer, one-shot per file.
+        static std::set<std::string> s_emb_done;
         if (const char* ed = std::getenv("LTX_EMB_DUMP")) {
             const std::string& nm = L->name;
-            int tag = -1;
-            if (nm.rfind("adaln_single.", 0) == 0) {           // main video embedder only
-                if (nm.find("linear_1") != std::string::npos)       tag = 0;
-                else if (nm.find("linear_2") != std::string::npos)  tag = 1;
-                else if (nm.find("linear") != std::string::npos)    tag = 2;
-            }
-            if (tag >= 0 && !s_emb_d[tag]) {
-                static const char* tn[3] = {"lin1", "lin2", "lin"};
-                std::vector<uint16_t> h((size_t)N * K);
-                if (cudaMemcpy(h.data(), sc.wtile, (size_t)N * K * 2, cudaMemcpyDeviceToHost) == cudaSuccess) {
-                    std::string path = std::string(ed) + "." + tn[tag] + ".u16";
-                    FILE* f = std::fopen(path.c_str(), "wb");
-                    if (f) { std::fwrite(h.data(), 2, h.size(), f); std::fclose(f); }
-                    std::fprintf(stderr, "LTX emb dump[%s] name=%s -> %s (%zu elems)\n",
-                                 tn[tag], nm.c_str(), path.c_str(), h.size());
-                    s_emb_d[tag] = true;
+            if (nm.find("adaln_single") != std::string::npos) {   // all 8 embedders
+                int tag = -1;
+                if (nm.find("linear_1") != std::string::npos)      tag = 0;
+                else if (nm.find("linear_2") != std::string::npos) tag = 1;
+                else if (nm.find("linear") != std::string::npos)   tag = 2;
+                if (tag >= 0) {
+                    static const char* tn[3] = {"lin1", "lin2", "lin"};
+                    std::size_t dot = nm.find('.');
+                    std::string fam = (dot == std::string::npos) ? nm : nm.substr(0, dot);
+                    std::string key = fam + "." + tn[tag];
+                    if (s_emb_done.insert(key).second) {
+                        std::vector<uint16_t> h((size_t)N * K);
+                        if (cudaMemcpy(h.data(), sc.wtile, (size_t)N * K * 2, cudaMemcpyDeviceToHost) == cudaSuccess) {
+                            std::string path = std::string(ed) + "." + key + ".u16";
+                            FILE* f = std::fopen(path.c_str(), "wb");
+                            if (f) { std::fwrite(h.data(), 2, h.size(), f); std::fclose(f); }
+                            std::fprintf(stderr, "LTX emb dump[%s] name=%s -> %s (%zu elems)\n",
+                                         key.c_str(), nm.c_str(), path.c_str(), h.size());
+                        }
+                    }
                 }
             }
         }
