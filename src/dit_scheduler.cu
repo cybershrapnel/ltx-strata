@@ -163,6 +163,27 @@ ErrorCode adaln_single_run(const SingleW& w, size_t dim, size_t coeff,
     // 4. linear(silu(emb)) -> out (caller buffer)
     if (sc_linear(w.out_w, w.out_b, sc.h1, out, (int)N, (int)dim, (int)(coeff * dim), sc, w.lout) != ErrorCode::OK)
         return ErrorCode::ERR_CUDA_OOM;
+    // 8d-10: optional adaLN modulation dump (bf16 out buffer) for activation-level parity.
+    // One-shot per embedder family so we capture step 0 (production captures the first forward).
+    // `out` is a DEVICE buffer (cuBLASLt output) -> stage to host before writing.
+    if (const char* ad = std::getenv("LTX_ADALN_DUMP")) {
+        std::string nm = w.lout ? w.lout->name : std::string("null");
+        std::size_t dot = nm.find('.');
+        std::string fam = (dot == std::string::npos) ? nm : nm.substr(0, dot);
+        static std::set<std::string> s_ad_done;
+        if (s_ad_done.insert(fam).second) {
+            std::string path = std::string(ad) + "." + fam + ".adaln.u16";
+            size_t ne = N * coeff * dim;
+            std::vector<uint16_t> h(ne);
+            if (cudaMemcpy(h.data(), out, ne * sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess) {
+                FILE* fp = fopen(path.c_str(), "wb");
+                if (fp) { fwrite(h.data(), sizeof(uint16_t), ne, fp); fclose(fp);
+                    fprintf(stderr, "LTX_ADALN_DUMP: wrote %s (%zu elems)\n", path.c_str(), ne); }
+            } else {
+                fprintf(stderr, "LTX_ADALN_DUMP: cudaMemcpy failed for %s\n", fam.c_str());
+            }
+        }
+    }
     return ErrorCode::OK;
 }
 
