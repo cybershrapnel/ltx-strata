@@ -46,6 +46,8 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -168,36 +170,36 @@ ErrorCode linear(const WRef& wgt, const WRef& bias, const uint16_t* x, uint16_t*
             }
         }
     }
-    // 8d-5 diagnostic: LTX_GATE_DUMP=<path> dumps block-5 gate layers' POST-merge tiles once
-    // each (first forward = step 0): <path>.attn1 / <path>.audio_attn1 / <path>.video_to_audio_attn
-    // (bf16, N*K elems, (out,in) row-major). Compare vs production WD effective weights.
-    static bool s_gd_attn1 = false, s_gd_audio = false, s_gd_v2a = false;
-    static bool s_gd_to_v = false, s_gd_to_out = false;  // 8d-7: non-gate parity probes
-    static bool s_gd_to_q = false, s_gd_to_k = false, s_gd_ff0 = false, s_gd_ff2 = false;  // 8d-8
+    // 8d-11: block-index-configurable gate dump. LTX_GATE_DUMP=<prefix> + LTX_GATE_DUMP_BLOCK=<N>
+    // dumps the post-merge tile of EVERY LoRA layer in block N (default 5), once each (first
+    // forward = step 0). Output: <prefix>.<sanitized suffix> (bf16, N*K elems, (out,in)
+    // row-major). Lets us compare blocks other than 5 (and all 34 LoRA layers, not just 9)
+    // against production's get_weight — the WD capture must target the same block via
+    // LTX_WD_BLOCK. Replaces the hardcoded block-5 branches (8d-5/8d-7/8d-8).
     if (L && std::getenv("LTX_GATE_DUMP")) {
         const char* gd = std::getenv("LTX_GATE_DUMP");
-        const char* suf = nullptr;
-        bool* done = nullptr;
-        if (L->name == "transformer_blocks.5.attn1.to_gate_logits.weight") { suf = "attn1"; done = &s_gd_attn1; }
-        else if (L->name == "transformer_blocks.5.audio_attn1.to_gate_logits.weight") { suf = "audio_attn1"; done = &s_gd_audio; }
-        else if (L->name == "transformer_blocks.5.video_to_audio_attn.to_gate_logits.weight") { suf = "video_to_audio_attn"; done = &s_gd_v2a; }
-        // 8d-7: non-gate block-5 probes — validate the host reference against production
-        // for ordinary (non-gate) attention layers, not just to_gate_logits.
-        else if (L->name == "transformer_blocks.5.attn1.to_v.weight") { suf = "attn1_to_v"; done = &s_gd_to_v; }
-        else if (L->name == "transformer_blocks.5.attn1.to_out.0.weight") { suf = "attn1_to_out"; done = &s_gd_to_out; }
-        // 8d-8: block-5 attention q/k + FFN parity probes (remaining unvalidated layers).
-        else if (L->name == "transformer_blocks.5.attn1.to_q.weight") { suf = "attn1_to_q"; done = &s_gd_to_q; }
-        else if (L->name == "transformer_blocks.5.attn1.to_k.weight") { suf = "attn1_to_k"; done = &s_gd_to_k; }
-        else if (L->name == "transformer_blocks.5.ff.net.0.proj.weight") { suf = "ff_net0"; done = &s_gd_ff0; }
-        else if (L->name == "transformer_blocks.5.ff.net.2.weight") { suf = "ff_net2"; done = &s_gd_ff2; }
-        if (suf && !*done) {
-            std::vector<uint16_t> h((size_t)N * K);
-            if (cudaMemcpy(h.data(), act.wtile, (size_t)N * K * 2, cudaMemcpyDeviceToHost) == cudaSuccess) {
-                FILE* f = std::fopen((std::string(gd) + "." + suf).c_str(), "wb");
-                if (f) { std::fwrite(h.data(), 2, h.size(), f); std::fclose(f); }
-                std::fprintf(stderr, "LTX gate dump %s -> %s.%s (%zu elems, N=%d K=%d)\n",
-                             L->name.c_str(), gd, suf, h.size(), N, K);
-                *done = true;
+        int target_blk = 5;
+        if (const char* tb = std::getenv("LTX_GATE_DUMP_BLOCK")) target_blk = std::atoi(tb);
+        const std::string TB = "transformer_blocks.";
+        if (L->name.rfind(TB, 0) == 0) {
+            size_t pos = TB.size();
+            size_t dot = L->name.find('.', pos);
+            if (dot != std::string::npos) {
+                int blk = std::atoi(L->name.substr(pos, dot - pos).c_str());
+                if (blk == target_blk) {
+                    std::string suf = L->name.substr(dot + 1);  // e.g. "attn1.to_q.weight"
+                    for (auto& c : suf) if (c == '.') c = '_';  // sanitize for filename
+                    static std::set<std::string> s_gd_done;
+                    if (s_gd_done.insert(suf).second) {
+                        std::vector<uint16_t> h((size_t)N * K);
+                        if (cudaMemcpy(h.data(), act.wtile, (size_t)N * K * 2, cudaMemcpyDeviceToHost) == cudaSuccess) {
+                            FILE* f = std::fopen((std::string(gd) + "." + suf).c_str(), "wb");
+                            if (f) { std::fwrite(h.data(), 2, h.size(), f); std::fclose(f); }
+                            std::fprintf(stderr, "LTX gate dump %s -> %s.%s (%zu elems, N=%d K=%d)\n",
+                                         L->name.c_str(), gd, suf.c_str(), h.size(), N, K);
+                        }
+                    }
+                }
             }
         }
     }
