@@ -173,6 +173,7 @@ ErrorCode linear(const WRef& wgt, const WRef& bias, const uint16_t* x, uint16_t*
     // (bf16, N*K elems, (out,in) row-major). Compare vs production WD effective weights.
     static bool s_gd_attn1 = false, s_gd_audio = false, s_gd_v2a = false;
     static bool s_gd_to_v = false, s_gd_to_out = false;  // 8d-7: non-gate parity probes
+    static bool s_gd_to_q = false, s_gd_to_k = false, s_gd_ff0 = false, s_gd_ff2 = false;  // 8d-8
     if (L && std::getenv("LTX_GATE_DUMP")) {
         const char* gd = std::getenv("LTX_GATE_DUMP");
         const char* suf = nullptr;
@@ -184,6 +185,11 @@ ErrorCode linear(const WRef& wgt, const WRef& bias, const uint16_t* x, uint16_t*
         // for ordinary (non-gate) attention layers, not just to_gate_logits.
         else if (L->name == "transformer_blocks.5.attn1.to_v.weight") { suf = "attn1_to_v"; done = &s_gd_to_v; }
         else if (L->name == "transformer_blocks.5.attn1.to_out.0.weight") { suf = "attn1_to_out"; done = &s_gd_to_out; }
+        // 8d-8: block-5 attention q/k + FFN parity probes (remaining unvalidated layers).
+        else if (L->name == "transformer_blocks.5.attn1.to_q.weight") { suf = "attn1_to_q"; done = &s_gd_to_q; }
+        else if (L->name == "transformer_blocks.5.attn1.to_k.weight") { suf = "attn1_to_k"; done = &s_gd_to_k; }
+        else if (L->name == "transformer_blocks.5.ff.net.0.proj.weight") { suf = "ff_net0"; done = &s_gd_ff0; }
+        else if (L->name == "transformer_blocks.5.ff.net.2.weight") { suf = "ff_net2"; done = &s_gd_ff2; }
         if (suf && !*done) {
             std::vector<uint16_t> h((size_t)N * K);
             if (cudaMemcpy(h.data(), act.wtile, (size_t)N * K * 2, cudaMemcpyDeviceToHost) == cudaSuccess) {

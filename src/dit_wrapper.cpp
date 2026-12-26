@@ -18,6 +18,8 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <string>
 #include <vector>
 
 namespace ltx_strata {
@@ -61,6 +63,27 @@ static uint16_t* dw_merge_tmp(const uint16_t* w_dev, int N, int K, const LoraLay
     if (da) cudaFree(da);
     if (db) cudaFree(db);
     if (!ok) { cudaFree(tmp); return nullptr; }
+    // 8d-8: dump patchify/output merged tiles for WD parity (LTX_PX_DUMP=<prefix>).
+    if (std::getenv("LTX_PX_DUMP")) {
+        static bool s_pv = false, s_pa = false, s_pov = false, s_poa = false;
+        const char* suf = nullptr;
+        bool* done = nullptr;
+        if (L->name == "patchify_proj.weight")            { suf = "patchify_v"; done = &s_pv; }
+        else if (L->name == "audio_patchify_proj.weight") { suf = "patchify_a"; done = &s_pa; }
+        else if (L->name == "proj_out.weight")            { suf = "proj_out_v"; done = &s_pov; }
+        else if (L->name == "audio_proj_out.weight")      { suf = "proj_out_a"; done = &s_poa; }
+        if (suf && !*done) {
+            std::vector<uint16_t> h((size_t)N * K);
+            if (cudaMemcpy(h.data(), tmp, (size_t)N * K * 2, cudaMemcpyDeviceToHost) == cudaSuccess) {
+                std::string path = std::string(std::getenv("LTX_PX_DUMP")) + "." + suf + ".u16";
+                FILE* f = std::fopen(path.c_str(), "wb");
+                if (f) { std::fwrite(h.data(), 2, h.size(), f); std::fclose(f); }
+                std::fprintf(stderr, "LTX px dump %s -> %s (%zu elems, N=%d K=%d)\n",
+                             L->name.c_str(), path.c_str(), h.size(), N, K);
+                *done = true;
+            }
+        }
+    }
     return tmp;
 }
 
