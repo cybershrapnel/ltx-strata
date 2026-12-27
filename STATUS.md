@@ -73,29 +73,34 @@ Pipeline: `--pipe-test <d5> <d6> <gguf> <ups_st> <vae_st> [lora]`,
 `--refine-test`, `--ups-test`, `--handoff-test`, `--decode-test`, `--rng-refine-test`.
 Inspect: `--inspect`, `--dump-names`, `--dequant`, `--dump-tensor`, `--nvfp4-dequant`.
 
-## GUI / dual-app — DONE (2026-12-26)
-One exe is now **both** a CLI tool (as before) **and** a GUI app. New file
-`src/server.cpp` (+ `include/server.hpp`); `main.cpp` dispatch extended; no
-engine code refactored. Verified end-to-end on this build.
+## Desktop app — native window primary, web optional (2026-12-26, rev 2)
+Owner feedback on rev 1 (web-only console): confusing ("what does mode on the
+first line mean?"), wanted a **real C++ Windows interface**, and the web
+interface should be **optional**. Rev 2 delivers that.
 
-Modes:
-- **No args** (or `--gui [--port N]`) → launch GUI: starts a local HTTP server
-  (default port **8791**) and opens the browser console.
-- **`--serve [--port N]`** → run headless local instance (server only, no browser).
-- **Existing flags** → headless, unchanged (`--pipe-test`, `--traj-test`, ...).
-- **CLI client to a running instance**: `--status`, `--run <mode> [args...]`,
-  `--logs`, `--stop` (each accepts `--port N`).
+- **No args** (double-click) or `--gui` → **native Win32 window** (primary).
+  `src/win_gui.cpp` + `include/win_gui.hpp`. Friendly labeled form: an
+  **Operation** dropdown (Generate video ±LoRA, self-test, kernels, inspect),
+  labeled input fields prefilled with the real J: model paths, **Run/Stop**
+  buttons, a live **Output** log pane, and a status line. No CLI jargon.
+- **Web interface is optional**: a **"Enable web interface"** checkbox (+ port
+  field) in the window starts/stops the embedded HTTP server on demand
+  (`web_server_start/stop` in `server.cpp`). Off by default.
+- **`--serve [--port N]`** → headless web instance (no window), for the browser
+  console + CLI client without the GUI.
+- **Existing flags** → headless, unchanged. **CLI client** (`--status`, `--run`,
+  `--logs`, `--stop`) talks to a running web instance.
 
-Architecture: a minimal embedded Winsock HTTP/1.1 server serves a self-contained
-dark-theme single-page console (`/`) plus a JSON API (`/api/status`, `/api/run`,
-`/api/output`, `/api/stop`). A job runs the engine's **own CLI mode as a child
-process** (stdout+stderr captured, ~1 MB ring buffer) so the browser shows live
-output; one job at a time. Presets in the UI use the real J: model paths
-(pipeline±LoRA, decode, self-test, kernels, inspect).
+The native window runs jobs as child processes itself (same capture approach as
+the web server); `FreeConsole()` on launch so double-clicking shows only the
+window. Verified: builds clean, window opens with title "ltx-strata - LTX-Video
+2.3 Engine" and stays responsive.
 
-Verified: server boots; `/` serves the console; `--run --selftest-arena` →
-`SELFTEST: PASS`; `--status`/`--logs` return captured output via the CLI client;
-`--stop` returns correctly; GUI HTML complete (ends `</html>`).
+### Rev 1 (web console) — still present, now secondary
+`src/server.cpp` serves a dark-theme single-page console + JSON API
+(`/api/status`, `/api/run`, `/api/output`, `/api/stop`); reachable via the
+checkbox or `--serve`. Previously verified end-to-end (`--run --selftest-arena`
+→ `SELFTEST: PASS`, `--status`/`--logs`/`--stop` all correct).
 
 ## Known items (do NOT chase now — owner stood down the bug hunt)
 - **`--ktest` reports 6 failures** (Q4_K/Q5_K/Q6_K f32+bf16 "bit-exact @0").

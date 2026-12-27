@@ -10,6 +10,7 @@
 #include <shellapi.h>
 #include <thread>
 #include <mutex>
+#include <atomic>
 #include <string>
 #include <vector>
 #include <cstdio>
@@ -37,6 +38,11 @@ struct Job {
     HANDLE        process   = nullptr;
 };
 Job g_job;
+
+// Optional web-server lifecycle (driven by the native GUI checkbox).
+std::atomic<bool> g_web_running{ false };
+std::mutex        g_web_mtx;
+SOCKET            g_listen_sock = INVALID_SOCKET;
 
 // ------------------------------------------------------------------- utilities
 std::string jesc(const std::string& s) {
@@ -385,6 +391,7 @@ int serve_loop(int port) {
         closesocket(ls); WSACleanup(); return 1;
     }
     if (listen(ls, 16) != 0) { std::printf("listen failed\n"); closesocket(ls); WSACleanup(); return 1; }
+    g_listen_sock = ls;
     ioctlsocket(ls, FIONBIO, &nb);
     std::printf("ltx-strata serving on http://127.0.0.1:%d/  (Ctrl+C to quit)\n", port);
     std::fflush(stdout);
@@ -399,6 +406,7 @@ int serve_loop(int port) {
         handle(c);           // serve inline (local, single user)
         closesocket(c);
     }
+    g_listen_sock = INVALID_SOCKET;
     closesocket(ls);
     WSACleanup();
     return 0;
@@ -489,3 +497,23 @@ int client_logs(int argc, char** argv) {
     std::printf("%s\n", r.c_str());
     return 0;
 }
+
+void web_server_start(int port) {
+    std::lock_guard<std::mutex> lk(g_web_mtx);
+    if (g_web_running.load()) return;
+    g_web_running.store(true);
+    std::thread([port]() {
+        serve_loop(port);
+        g_web_running.store(false);
+    }).detach();
+}
+
+void web_server_stop() {
+    std::lock_guard<std::mutex> lk(g_web_mtx);
+    if (!g_web_running.load()) return;
+    g_web_running.store(false);
+    SOCKET s = g_listen_sock;
+    if (s != INVALID_SOCKET) { closesocket(s); g_listen_sock = INVALID_SOCKET; }
+}
+
+bool web_server_is_running() { return g_web_running.load(); }

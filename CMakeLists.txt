@@ -52,6 +52,7 @@ set(SOURCES
     src/dit_sampler.cu
     src/chunk_manager.cu
     src/server.cpp
+    src/win_gui.cpp
     src/main.cpp
 )
 
@@ -63,4 +64,7 @@ target_link_libraries(ltx-strata PRIVATE
     CUDA::cublasLt
     ws2_32
     shell32
+    user32
+    gdi32
+    comctl32
 )

@@ -25,6 +25,7 @@
 #include "safetensors.hpp"
 #include "lora.hpp"
 #include "server.hpp"
+#include "win_gui.hpp"
 
 #include <cuda_runtime.h>
 
@@ -61,15 +62,18 @@ int usage() {
         "  --lora-singles-test <lora> <gguf>  8d-3 single-shot LoRA coverage gate\n"
         "  --dump-tensor <file.st> <tensor> <out.bin> raw safetensors tensor bytes\n"
         "\n"
-        "  Dual-app (GUI / server / client):\n"
-        "  (no args)                        launch the GUI (local server + browser)\n"
-        "  --gui [--port N]                 same as no-args (default port 8791)\n"
-        "  --serve [--port N]               run headless local instance (server only)\n"
+        "  Desktop app (native window) + optional web interface:\n"
+        "  (no args)                        open the native desktop GUI window\n"
+        "  --gui                            same as no-args (native window)\n"
+        "  --serve [--port N]               headless web instance (no window)\n"
         "  --status [--port N]              query a running instance\n"
         "  --run <mode> [args...] [--port N]  start a job on a running instance\n"
         "  --logs [--port N]                fetch a running instance's job output\n"
         "  --stop [--port N]                stop the running job on an instance\n"
-        "  --help                           show this message\n");
+        "  --help                           show this message\n"
+        "\n"
+        "  The native window runs jobs directly. Tick 'Enable web interface' in the\n"
+        "  window (or use --serve) to also expose the browser console + this CLI.\n");
     return 0;
 }
 
@@ -4408,20 +4412,15 @@ static int lora_singles_test_cmd(const std::string& lora_path, const std::string
 }
 
 int main(int argc, char** argv) {
-    // No arguments -> launch the GUI (local server + browser). Headless use is
-    // via explicit flags below; `--help` still prints the CLI reference.
-    if (argc < 2) return gui_launch(gui_default_port());
+    // No arguments -> launch the native desktop GUI. Headless use is via the
+    // explicit flags below; `--help` still prints the CLI reference.
+    if (argc < 2) return win_gui_run();
     std::string mode = argv[1];
 
-    // ---- dual-app: GUI / server / client-to-running-instance ----
+    // ---- dual-app: native GUI / headless server / client-to-instance ----
     if (mode == "--help" || mode == "-h") return usage();
-    if (mode == "--serve")  return serve_cmd(argc, argv);
-    if (mode == "--gui") {
-        int port = gui_default_port();
-        for (int i = 2; i < argc; i++)
-            if (std::string(argv[i]) == "--port" && i + 1 < argc) { port = std::atoi(argv[i + 1]); break; }
-        return gui_launch(port);
-    }
+    if (mode == "--gui")   return win_gui_run();      // native window
+    if (mode == "--serve") return serve_cmd(argc, argv); // headless web instance
     if (mode == "--status") return client_status(argc, argv);
     if (mode == "--run")    return client_run(argc, argv);
     if (mode == "--stop")   return client_stop(argc, argv);
