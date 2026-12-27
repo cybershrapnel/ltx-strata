@@ -139,7 +139,7 @@ ErrorCode dit_blocks_forward(GGUFFile& g, const DitModelCtx& ctx, DitModelScratc
         pos.v_self = ctx.v_pe; pos.a_self = ctx.a_pe;
         pos.v_cross = ctx.v_cross_pe; pos.a_cross = ctx.a_cross_pe;
 
-        ErrorCode rc = dit_block_forward(w, act, ada, pos, Tv, Ta, Tp_v, Tp_a);
+        ErrorCode rc = dit_block_forward(w, act, ada, pos, Tv, Ta, Tp_v, Tp_a, i);
         if (rc != ErrorCode::OK) {
             std::fprintf(stderr, "dit_model: block %d forward FAIL (%d)\n", i, (int)rc);
             return rc;

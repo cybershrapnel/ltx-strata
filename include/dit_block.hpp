@@ -138,7 +138,10 @@ ErrorCode resolve_block_weights(GGUFFile& g, int block, DitBlockW& w, const Lora
 
 // Execute one transformer block in-place. Returns ErrorCode (OK / ERR_ARENA_EXHAUSTED /
 // ERR_CUDA_OOM / ERR_ARG...). Gate: 5d compares per-substep dumps vs patched ComfyUI.
+// block_idx (8d-12, default -1): tags LTX5D_STAGES dumps with ".b<N>" so per-block
+// activations don't overwrite; passed by dit_blocks_forward each iteration.
 ErrorCode dit_block_forward(const DitBlockW& w, DitBlockAct& act, const DitAda& ada,
-                            const DitPos& pos, size_t Tv, size_t Ta, size_t Tp_v, size_t Tp_a);
+                            const DitPos& pos, size_t Tv, size_t Ta, size_t Tp_v, size_t Tp_a,
+                            int block_idx = -1);
 
 } // namespace ltx_strata

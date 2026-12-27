@@ -130,6 +130,25 @@ int dit_patchify_video(const uint16_t* lat_host, int F, int H, int W,
     const uint16_t* w = pw_dev;
     uint16_t* tmp = nullptr;
     if (L) { tmp = dw_merge_tmp(pw_dev, dim, 128, L); if (!tmp) return -3; w = tmp; }
+    // 8d-15: dump the patchify GEMM's exact operands (input tokens, effective weight, bias)
+    // so we can replay them through the engine's own kernel and bit-compare vs production.
+    if (const char* d = std::getenv("LTX_PXIO_DUMP")) {
+        static bool dumped = false;
+        if (!dumped) {
+            dumped = true;
+            std::vector<uint16_t> h((size_t)Tv * 128);
+            cudaMemcpy(h.data(), stage_dev, (size_t)Tv * 128 * 2, cudaMemcpyDeviceToHost);
+            FILE* f = nullptr;
+            if (fopen_s(&f, (std::string(d) + ".pxin.u16").c_str(), "wb") == 0) { fwrite(h.data(), 2, h.size(), f); fclose(f); }
+            std::vector<uint16_t> hw((size_t)dim * 128);
+            cudaMemcpy(hw.data(), w, (size_t)dim * 128 * 2, cudaMemcpyDeviceToHost);
+            if (fopen_s(&f, (std::string(d) + ".pxw.u16").c_str(), "wb") == 0) { fwrite(hw.data(), 2, hw.size(), f); fclose(f); }
+            std::vector<uint16_t> hb(dim);
+            cudaMemcpy(hb.data(), pb_dev, (size_t)dim * 2, cudaMemcpyDeviceToHost);
+            if (fopen_s(&f, (std::string(d) + ".pxb.u16").c_str(), "wb") == 0) { fwrite(hb.data(), 2, hb.size(), f); fclose(f); }
+            std::fprintf(stderr, "LTX_PXIO_DUMP: wrote %s.px{in,w,b}.u16 (Tv=%zu dim=%d)\n", d, Tv, dim);
+        }
+    }
     if (gemm_bf16_bias_bf16out_bt((const __nv_bfloat16*)stage_dev, (const __nv_bfloat16*)w,
                                   pb_dev, tok_dev, (int)Tv, 128, dim) != KernelStatus::OK) {
         if (tmp) cudaFree(tmp); return -2;

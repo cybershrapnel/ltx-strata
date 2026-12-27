@@ -58,14 +58,30 @@ namespace {
 constexpr float EPS_ADALN = 1e-6f;   // rms_adaln / plain rms_norm (comfy defaults)
 constexpr float EPS_QKNORM = 1e-5f;  // q/k norm (operations.RMSNorm eps=1e-5)
 
-// Debug: dump a stage tensor to $LTX5D_STAGES/<name>.u16 when the env var is set.
+// 8d-12: current block index for stage_dump filenames, set by dit_blocks_forward each block.
+// -1 (default) keeps the legacy <name>.u16 overwrite behaviour; >=0 appends ".b<N>" so the 48
+// per-block dumps no longer clobber each other (needed to compare block-0 activations).
+int g_ltx_dump_block = -1;
+
+// Debug: dump a stage tensor to $LTX5D_STAGES/<name>[.b<block>].u16 when the env var is set.
+// 8d-12: one-shot per (name, block) — the traj loop re-runs all 48 blocks every sampler step,
+// so without this guard block-0's files would hold the LAST step's values. Dumping only the
+// first occurrence captures step 0 (the cleanest comparison point), matching the other
+// engine dumps' first-forward semantics.
 void stage_dump(const char* name, const uint16_t* dev, size_t n) {
     const char* dir = std::getenv("LTX5D_STAGES");
     if (!dir || !dir[0] || !dev) return;
+    static std::set<std::string> s_stage_done;
+    char key[128];
+    std::snprintf(key, sizeof(key), "%s.b%d", name, g_ltx_dump_block);
+    if (!s_stage_done.insert(key).second) return;
     std::vector<uint16_t> h(n);
     if (cudaMemcpy(h.data(), dev, n * 2, cudaMemcpyDeviceToHost) != cudaSuccess) return;
     char path[512];
-    std::snprintf(path, sizeof(path), "%s/%s.u16", dir, name);
+    if (g_ltx_dump_block >= 0)
+        std::snprintf(path, sizeof(path), "%s/%s.b%d.u16", dir, name, g_ltx_dump_block);
+    else
+        std::snprintf(path, sizeof(path), "%s/%s.u16", dir, name);
     FILE* f = std::fopen(path, "wb");
     if (!f) return;
     std::fwrite(h.data(), 2, n, f);
@@ -330,8 +346,15 @@ ErrorCode resolve_block_weights(GGUFFile& g, int block, DitBlockW& w, const Lora
 }
 
 ErrorCode dit_block_forward(const DitBlockW& w, DitBlockAct& act, const DitAda& ada,
-                            const DitPos& pos, size_t Tv, size_t Ta, size_t Tp_v, size_t Tp_a) {
+                            const DitPos& pos, size_t Tv, size_t Ta, size_t Tp_v, size_t Tp_a,
+                            int block_idx) {
+    g_ltx_dump_block = block_idx;  // 8d-12: tag stage_dump filenames with the block index
     if (Tv == 0 || Ta == 0 || Tp_v == 0 || Tp_a == 0) return ErrorCode::ERR_INVALID_SHAPE;
+    // 8d-12: dump the RAW block input (act.vx/act.ax = patchified latents) BEFORE any in-place
+    // modification, so we can test whether the block-0 output divergence originates upstream
+    // (patchify/conditioning) or inside the block. One-shot per (name, block) via stage_dump.
+    stage_dump("in_vx", act.vx, Tv * VD);
+    stage_dump("in_ax", act.ax, Ta * AD);
     const size_t TM = Tv > Ta ? Tv : Ta;
     size_t woff = 0;
     auto take = [&](size_t n) -> uint16_t* {
