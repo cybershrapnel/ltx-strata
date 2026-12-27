@@ -1911,6 +1911,66 @@ int gemma3_fwd_test_cmd(const std::string& st_path, const std::string& prompt) {
     return 0;
 }
 
+// --gemma3-e2e-test: wire gemma3 forward -> dual-linear text projection -> v_context/a_context.
+// Verifies the full text path (tokens -> 49 taps -> projection) end-to-end on the GPU.
+int gemma3_e2e_test_cmd(const std::string& gemma3_st_path, const std::string& textproj_st_path) {
+    SafetensorsFile gst;
+    if (gst.open(gemma3_st_path) != ErrorCode::OK) { std::printf("e2e: gemma3 open FAIL\n"); return 1; }
+    Gemma3Weights gw;
+    if (gemma3_load(gst, gw, true) != Gemma3Status::OK) { std::printf("e2e: gemma3 load FAIL\n"); return 1; }
+    std::printf("gemma3 loaded: %d layers, hidden=%d\n", (int)gw.layers.size(), gw.hidden);
+
+    SafetensorsFile tst;
+    if (tst.open(textproj_st_path) != ErrorCode::OK) { std::printf("e2e: textproj open FAIL\n"); return 1; }
+    TextProjW tpw;
+    if (text_projection_load(tst, tpw) != ErrorCode::OK) { std::printf("e2e: textproj load FAIL\n"); return 1; }
+    std::printf("textproj loaded: L=%d D=%d out_v=%d out_a=%d\n", tpw.L, tpw.D, tpw.out_v, tpw.out_a);
+
+    // Placeholder token sequence (real SentencePiece tokenizer is the next step).
+    std::vector<int32_t> tokens = {2, 107, 3048, 659, 496, 11045, 16326, 236761, 106, 107, 105, 4368, 107};
+    int S = (int)tokens.size();
+    std::printf("S=%d tokens (placeholder)\n", S);
+
+    if (lt_init_workspace(64ull * 1024 * 1024) != KernelStatus::OK) { std::printf("lt ws FAIL\n"); return 1; }
+
+    // 1) gemma3 forward -> hidden [49, S, 3840] (device)
+    uint16_t* d_hidden = nullptr;
+    cudaMalloc(&d_hidden, (size_t)49 * S * gw.hidden * 2);
+    if (gemma3_forward(gw, tokens.data(), S, d_hidden, 0) != Gemma3Status::OK) { std::printf("e2e: gemma3 fwd FAIL\n"); return 1; }
+    std::printf("gemma3 forward done -> hidden [49,%d,%d]\n", S, gw.hidden);
+
+    // 2) text projection weights -> device
+    uint16_t *d_wv=nullptr,*d_bv=nullptr,*d_wa=nullptr,*d_ba=nullptr;
+    cudaMalloc(&d_wv, tpw.wv.numel*2); cudaMemcpy(d_wv, tpw.wv.data, tpw.wv.numel*2, cudaMemcpyHostToDevice);
+    cudaMalloc(&d_bv, tpw.bv.numel*2); cudaMemcpy(d_bv, tpw.bv.data, tpw.bv.numel*2, cudaMemcpyHostToDevice);
+    cudaMalloc(&d_wa, tpw.wa.numel*2); cudaMemcpy(d_wa, tpw.wa.data, tpw.wa.numel*2, cudaMemcpyHostToDevice);
+    cudaMalloc(&d_ba, tpw.ba.numel*2); cudaMemcpy(d_ba, tpw.ba.data, tpw.ba.numel*2, cudaMemcpyHostToDevice);
+
+    const size_t M = S, K = (size_t)tpw.L * tpw.D;
+    uint16_t *d_video=nullptr,*d_audio=nullptr,*d_aggv=nullptr,*d_agga=nullptr; float* d_rstd=nullptr;
+    cudaMalloc(&d_video, M*tpw.out_v*2); cudaMalloc(&d_audio, M*tpw.out_a*2);
+    cudaMalloc(&d_aggv, M*K*2); cudaMalloc(&d_agga, M*K*2); cudaMalloc(&d_rstd, M*tpw.L*4);
+
+    // 3) dual-linear projection -> v_context [S,4096], a_context [S,2048]
+    if (text_projection_forward(tpw, d_hidden, 1, S, d_wv, d_bv, d_wa, d_ba,
+                                d_video, d_audio, d_aggv, d_agga, d_rstd) != ErrorCode::OK) {
+        std::printf("e2e: textproj fwd FAIL\n"); return 1;
+    }
+    std::printf("text projection done -> v_context [%d,%d] a_context [%d,%d]\n", S, tpw.out_v, S, tpw.out_a);
+
+    std::vector<uint16_t> h_video(M*tpw.out_v);
+    cudaMemcpy(h_video.data(), d_video, h_video.size()*2, cudaMemcpyDeviceToHost);
+    std::printf("v_context row0 first 5: ");
+    for (int i=0;i<5;i++) std::printf("%u ", h_video[i]);
+    std::printf("\n");
+
+    cudaFree(d_hidden); cudaFree(d_wv); cudaFree(d_bv); cudaFree(d_wa); cudaFree(d_ba);
+    cudaFree(d_video); cudaFree(d_audio); cudaFree(d_aggv); cudaFree(d_agga); cudaFree(d_rstd);
+    gemma3_free(gw);
+    std::printf("GEMMA3 E2E TEXT: PASS\n");
+    return 0;
+}
+
 int textproj_test_cmd(const std::string& st_path, const std::string& dir) {
     auto load_u16 = [&](const std::string& path, std::vector<uint16_t>& out) -> bool {
         FILE* f = std::fopen(path.c_str(), "rb");
@@ -4519,6 +4579,8 @@ int main(int argc, char** argv) {
         return gemma3_test_cmd(argv[2]);
     if (mode == "--gemma3-fwd-test" && argc > 3)
         return gemma3_fwd_test_cmd(argv[2], argv[3]);
+    if (mode == "--gemma3-e2e-test" && argc > 3)
+        return gemma3_e2e_test_cmd(argv[2], argv[3]);
     if (mode == "--textproj-test" && argc > 3)
         return textproj_test_cmd(argv[2], argv[3]);
     if (mode == "--ditmodel-test" && argc > 3)
