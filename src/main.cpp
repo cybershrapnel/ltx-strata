@@ -15,6 +15,7 @@
 #include "audio_vae.hpp"
 #include "vocoder.hpp"
 #include "text_projection.hpp"
+#include "gemma3.hpp"
 #include "dit_model.hpp"
 #include "dit_wrapper.hpp"
 #include "dit_rng.hpp"
@@ -1849,6 +1850,24 @@ int audiobwe_test_cmd(const std::string& st_path, const std::string& dir) {
 // Text projection gate: hidden [1,49,S,3840] -> RMS-norm+flatten(d*L+l)+scale -> 2 GEMMs.
 // Compared against the REAL production DualLinearProjection output (build/textref, dumped
 // by text_ref.py on synthetic hidden states incl. an all-zero padding token).
+int gemma3_test_cmd(const std::string& st_path) {
+    SafetensorsFile st;
+    if (st.open(st_path) != ErrorCode::OK) { std::printf("gemma3: safetensors open FAIL\n"); return 1; }
+    Gemma3Weights w;
+    Gemma3Status rc = gemma3_load(st, w, false);
+    if (rc != Gemma3Status::OK) { std::printf("gemma3: load FAIL (%d)\n", (int)rc); return 1; }
+    std::printf("gemma3 loaded: %d layers, hidden=%d, heads=%d/%d, head_dim=%d\n",
+                (int)w.layers.size(), w.hidden, w.n_heads, w.n_kv_heads, w.head_dim);
+    std::printf("embed=%p final_norm=%p\n", (void*)w.embed, (void*)w.final_norm);
+    const Gemma3LayerW& L0 = w.layers[0];
+    std::printf("layer0 q[out=%d in=%d] qx=%p sc=%p gs=%g | sliding=%d\n",
+                L0.q.out, L0.q.in, (void*)L0.q.qx, (void*)L0.q.blocked_scales,
+                *L0.q.global_scale, L0.sliding_window);
+    gemma3_free(w);
+    std::printf("GEMMA3 LOAD: PASS\n");
+    return 0;
+}
+
 int textproj_test_cmd(const std::string& st_path, const std::string& dir) {
     auto load_u16 = [&](const std::string& path, std::vector<uint16_t>& out) -> bool {
         FILE* f = std::fopen(path.c_str(), "rb");
@@ -4453,6 +4472,8 @@ int main(int argc, char** argv) {
         return audiovoc_test_cmd(argv[2], argv[3]);
     if (mode == "--audiobwe-test" && argc > 3)
         return audiobwe_test_cmd(argv[2], argv[3]);
+    if (mode == "--gemma3-test" && argc > 2)
+        return gemma3_test_cmd(argv[2]);
     if (mode == "--textproj-test" && argc > 3)
         return textproj_test_cmd(argv[2], argv[3]);
     if (mode == "--ditmodel-test" && argc > 3)

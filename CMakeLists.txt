@@ -46,6 +46,7 @@ set(SOURCES
     src/vocoder.cpp
     src/latent_upsampler.cpp
     src/text_projection.cpp
+    src/gemma3.cpp
     src/dit_model.cpp
     src/dit_wrapper.cpp
     src/dit_rng.cpp

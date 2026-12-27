@@ -1,0 +1,20 @@
+server up after 0s
+prompt queued: 99bc34d9-d38b-404a-bcc6-483137f28198
+WDG dumps appeared after 28s:
+  prod_eff_gate5.attn1.f32  524288 B
+  prod_eff_gate5.audio_attn1.f32  262144 B
+  prod_eff_gate5.video_to_audio_attn.f32  262144 B
+  prod_eff_gate5.attn1_to_v.f32  67108864 B
+  prod_eff_gate5.attn1_to_out.f32  67108864 B
+  prod_eff_gate5.emb_linear.f32  603979776 B
+  prod_eff_gate5.emb_lin1.f32  4194304 B
+  prod_eff_gate5.emb_lin2.f32  67108864 B
+  prod_eff_gate5.attn1_to_q.f32  67108864 B
+  prod_eff_gate5.attn1_to_k.f32  67108864 B
+  prod_eff_gate5.ff_net0.f32  268435456 B
+  prod_eff_gate5.ff_net2.f32  268435456 B
+  prod_eff_gate5.patchify_v.f32  2097152 B
+  prod_eff_gate5.patchify_a.f32  1048576 B
+  prod_eff_gate5.proj_out_v.f32  2097152 B
+  prod_eff_gate5.proj_out_a.f32  1048576 B
+interrupted

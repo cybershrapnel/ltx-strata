@@ -1,0 +1,153 @@
+[32m[INFO][0m setup plugin alembic.autogenerate.schemas
+[32m[INFO][0m setup plugin alembic.autogenerate.tables
+[32m[INFO][0m setup plugin alembic.autogenerate.types
+[32m[INFO][0m setup plugin alembic.autogenerate.constraints
+[32m[INFO][0m setup plugin alembic.autogenerate.defaults
+[32m[INFO][0m setup plugin alembic.autogenerate.comments
+[32m[INFO][0m setup plugin alembic.ext.checkconstraint_byname
+[1m[33m[WARNING][0m On windows we are currently forcing single GPU mode in ComfyUI due to a Nvidia related issue, if you want to disable this use: --cuda-device all
+[32m[INFO][0m 
+Prestartup times for custom nodes:
+[32m[INFO][0m    0.0 seconds: J:\ComfyUI-Dekstop\ComfyUI\ComfyUI\custom_nodes\rgthree-comfy
+[32m[INFO][0m    0.0 seconds: J:\ComfyUI-Dekstop\ComfyUI\ComfyUI\custom_nodes\comfyui-easy-use
+[32m[INFO][0m 
+[32m[INFO][0m Found comfy_kitchen backend triton: {'available': False, 'disabled': True, 'unavailable_reason': "ImportError: No module named 'triton'", 'capabilities': []}
+[32m[INFO][0m Found comfy_kitchen backend cuda: {'available': True, 'disabled': False, 'unavailable_reason': None, 'capabilities': ['adaln', 'apply_rope', 'apply_rope1', 'apply_rope1_', 'apply_rope_', 'apply_rope_split_half', 'apply_rope_split_half1', 'apply_rope_split_half1_', 'apply_rope_split_half_', 'closest_hit_on_mesh', 'closest_point_on_mesh', 'connected_components', 'convrot_w4a4_linear', 'delaunay3d', 'dequantize_convrot_w4a4_weight', 'dequantize_int8_convrot_weight', 'dequantize_int8_convrot_weight_dtype', 'dequantize_int8_simple', 'dequantize_int8_simple_dtype', 'dequantize_nvfp4', 'dequantize_per_tensor_fp8', 'dequantize_w4a8_int8_weight', 'edge_collapse_checks', 'fp16_conv3d', 'fp16_conv3d_out', 'fp16_linear', 'gemv_awq_w4a16', 'group_norm_silu_pad3d', 'group_norm_silu_pad3d_out', 'group_norm_stats3d', 'int8_linear', 'mesh_bvh', 'min_cut', 'na3d', 'prepare_int4_weight_for_int8_linear', 'quantize_and_rotate_rowwise', 'quantize_convrot_w4a4_weight', 'quantize_int8_convrot_weight', 'quantize_int8_rowwise', 'quantize_int8_tensorwise', 'quantize_mxfp8', 'quantize_nvfp4', 'quantize_per_tensor_fp8', 'quantize_svdquant_w4a4', 'quantize_w4a8_int8_weight', 'rms_adaln', 'rms_rope', 'rms_rope1', 'rms_rope1_', 'rms_rope_', 'rms_rope_split_half', 'rms_rope_split_half1', 'rms_rope_split_half1_', 'rms_rope_split_half_', 'rotate_int8_convrot_weight', 'scaled_mm_nvfp4', 'scaled_mm_svdquant_w4a4', 'sol_attn', 'stochastic_rounding_fp8', 'vsa2_attn', 'w4a8_int8_linear', 'w4a8_packed_linear', 'window_attention']}
+[32m[INFO][0m Found comfy_kitchen backend hip: {'available': False, 'disabled': False, 'unavailable_reason': 'PyTorch ROCm/HIP runtime not available', 'capabilities': []}
+[32m[INFO][0m Found comfy_kitchen backend tilelang: {'available': False, 'disabled': False, 'unavailable_reason': 'TileLang is not installed', 'capabilities': []}
+[32m[INFO][0m Found comfy_kitchen backend ascend: {'available': False, 'disabled': False, 'unavailable_reason': "torch-npu is not installed: No module named 'torch_npu'", 'capabilities': []}
+[32m[INFO][0m Found comfy_kitchen backend eager: {'available': True, 'disabled': False, 'unavailable_reason': None, 'capabilities': ['adaln', 'apply_rope', 'apply_rope1', 'apply_rope1_', 'apply_rope_', 'apply_rope_split_half', 'apply_rope_split_half1', 'apply_rope_split_half1_', 'apply_rope_split_half_', 'channel_scale', 'channel_scale_backward', 'convrot_w4a4_linear', 'dequantize_convrot_w4a4_weight', 'dequantize_int8_convrot_weight', 'dequantize_int8_convrot_weight_dtype', 'dequantize_int8_embedding', 'dequantize_int8_simple', 'dequantize_int8_simple_dtype', 'dequantize_mxfp8', 'dequantize_nvfp4', 'dequantize_per_tensor_fp8', 'dequantize_w4a8_int8_weight', 'fp16_conv3d', 'fp16_conv3d_out', 'fp16_linear', 'gemv_awq_w4a16', 'group_norm_silu_pad3d', 'group_norm_silu_pad3d_out', 'group_norm_stats3d', 'int8_linear', 'int8_linear_modulated', 'int8_linear_rms_modulated', 'loha_bypass', 'loha_bypass_backward', 'loha_merge', 'loha_merge_backward', 'lokr_bypass', 'lokr_bypass_backward', 'lokr_merge', 'lokr_merge_backward', 'lora_bypass', 'lora_bypass_backward', 'lora_merge', 'lora_merge_backward', 'na3d', 'oft_apply', 'oft_apply_backward', 'prepare_int4_weight_for_int8_linear', 'quantize_and_rotate_rowwise', 'quantize_convrot_w4a4_weight', 'quantize_int8_convrot_weight', 'quantize_int8_rowwise', 'quantize_int8_tensorwise', 'quantize_mxfp8', 'quantize_nvfp4', 'quantize_per_tensor_fp8', 'quantize_svdquant_w4a4', 'quantize_w4a8_int8_weight', 'rms_adaln', 'rms_gated_residual', 'rms_rope', 'rms_rope1', 'rms_rope1_', 'rms_rope_', 'rms_rope_split_half', 'rms_rope_split_half1', 'rms_rope_split_half1_', 'rms_rope_split_half_', 'rotate_int8_convrot_weight', 'scaled_mm_mxfp8', 'scaled_mm_nvfp4', 'scaled_mm_svdquant_w4a4', 'sol_attn', 'stochastic_rounding_fp8', 'vsa2_attn', 'w4a8_int8_linear', 'w4a8_packed_linear', 'weight_decompose', 'weight_decompose_backward', 'window_attention']}
+[32m[INFO][0m Checkpoint files will always be loaded safely.
+[32m[INFO][0m Total VRAM 12287 MB, total RAM 261979 MB
+[32m[INFO][0m pytorch version: 2.12.1+cu130
+[32m[INFO][0m Set vram state to: NORMAL_VRAM
+[32m[INFO][0m Device: cuda:0 NVIDIA GeForce RTX 3060 : cudaMallocAsync
+[32m[INFO][0m Using async weight offloading with 2 streams
+[32m[INFO][0m Enabled pinned memory 104791.0
+[32m[INFO][0m Using pytorch attention
+[32m[INFO][0m aimdo: src-win/cuda-detour.c:38:INFO:aimdo_setup_hooks: installing 6 hooks
+[32m[INFO][0m aimdo: src/control.c:269:INFO:comfy-aimdo NVML pressure enabled
+[32m[INFO][0m aimdo: src-win/shmem-detect.c:76:INFO:comfy-aimdo DXCore adapter match: NVIDIA GeForce RTX 3060 runtime_luid=00000000:00010514
+[32m[INFO][0m aimdo: src-win/shmem-detect.c:112:INFO:comfy-aimdo WDDM adapter match: NVIDIA GeForce RTX 3060 runtime_luid=00000000:00010514 dxgi_luid=00000000:00010514
+[32m[INFO][0m aimdo: src/control.c:284:INFO:comfy-aimdo inited for GPU: NVIDIA GeForce RTX 3060 (VRAM: 12287 MB)
+[32m[INFO][0m DynamicVRAM support detected and enabled
+[32m[INFO][0m Python version: 3.13.12 (main, Feb 12 2026, 00:38:53) [MSC v.1944 64 bit (AMD64)]
+[32m[INFO][0m ComfyUI version: 0.49.3
+[32m[INFO][0m comfy-aimdo version: 0.6.2
+[32m[INFO][0m comfy-kitchen version: 0.2.44
+[32m[INFO][0m comfyui-frontend-package version: 1.61.21
+[32m[INFO][0m comfyui-workflow-templates version: 0.11.142
+[32m[INFO][0m comfyui-embedded-docs version: 0.5.20
+[32m[INFO][0m comfy-aimdo version: 0.6.2
+[32m[INFO][0m comfy-kitchen version: 0.2.44
+[32m[INFO][0m [Prompt Server] web root: J:\ComfyUI-Dekstop\ComfyUI\ComfyUI\.venv\Lib\site-packages\comfyui_frontend_package\static
+[32m[INFO][0m Asset seeder disabled
+[32m[INFO][0m No OpenGL_accelerate module loaded: No module named 'OpenGL_accelerate'
+[1m[31m[ERROR][0m [GadgetNodes] Can't read J:\ComfyUI-Dekstop\ComfyUI\ComfyUI\custom_nodes\ComfyUI-GadgetNodes\train_config.yaml.
+Traceback (most recent call last):
+  File "J:\ComfyUI-Dekstop\ComfyUI\ComfyUI\custom_nodes\ComfyUI-GadgetNodes\py\train.py", line 15, in load_train_config
+    with open(TRAIN_CONFIG_FILE_PATH, 'r', encoding='utf-8') as file:
+         ~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: 'J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\custom_nodes\\ComfyUI-GadgetNodes\\train_config.yaml'
+[32m[INFO][0m ComfyUI-GGUF: Allowing full torch compile
+[1m[33m[WARNING][0m KJNodes: PatchTritonVAE node could not be imported. PatchTritonVAE will be unavailable.
+Traceback (most recent call last):
+  File "J:\ComfyUI-Dekstop\ComfyUI\ComfyUI\custom_nodes\comfyui-kjnodes\nodes\triton_vae.py", line 11, in <module>
+    import triton
+ModuleNotFoundError: No module named 'triton'
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "J:\ComfyUI-Dekstop\ComfyUI\ComfyUI\custom_nodes\comfyui-kjnodes\__init__.py", line 399, in <module>
+    from .nodes.triton_vae import PatchTritonVAE
+  File "J:\ComfyUI-Dekstop\ComfyUI\ComfyUI\custom_nodes\comfyui-kjnodes\nodes\triton_vae.py", line 14, in <module>
+    raise ImportError("PatchTritonVAE requires triton (pip install triton, or triton-windows)") from e
+ImportError: PatchTritonVAE requires triton (pip install triton, or triton-windows)
+[32m[INFO][0m 
+Import times for custom nodes:
+[32m[INFO][0m    0.0 seconds: J:\ComfyUI-Dekstop\ComfyUI\ComfyUI\custom_nodes\websocket_image_save.py
+[32m[INFO][0m    0.0 seconds: J:\ComfyUI-Dekstop\ComfyUI\ComfyUI\custom_nodes\comfyui-mxtoolkit
+[32m[INFO][0m    0.0 seconds: J:\ComfyUI-Dekstop\ComfyUI\ComfyUI\custom_nodes\ComfyUI_Custom_Switch
+[32m[INFO][0m    0.0 seconds: J:\ComfyUI-Dekstop\ComfyUI\ComfyUI\custom_nodes\cg-use-everywhere
+[32m[INFO][0m    0.0 seconds: J:\ComfyUI-Dekstop\ComfyUI\ComfyUI\custom_nodes\ComfyUI-GGUF
+[32m[INFO][0m    0.0 seconds: J:\ComfyUI-Dekstop\ComfyUI\ComfyUI\custom_nodes\comfyui-various
+[32m[INFO][0m    0.0 seconds: J:\ComfyUI-Dekstop\ComfyUI\ComfyUI\custom_nodes\comfyui-custom-scripts
+[32m[INFO][0m    0.0 seconds: J:\ComfyUI-Dekstop\ComfyUI\ComfyUI\custom_nodes\comfyui-image-saver
+[32m[INFO][0m    0.0 seconds: J:\ComfyUI-Dekstop\ComfyUI\ComfyUI\custom_nodes\rgthree-comfy
+[32m[INFO][0m    0.0 seconds: J:\ComfyUI-Dekstop\ComfyUI\ComfyUI\custom_nodes\comfyui-kjnodes
+[32m[INFO][0m    0.0 seconds: J:\ComfyUI-Dekstop\ComfyUI\ComfyUI\custom_nodes\ComfyUI-GadgetNodes
+[32m[INFO][0m    0.1 seconds: J:\ComfyUI-Dekstop\ComfyUI\ComfyUI\custom_nodes\ComfyUI-MediaMixer
+[32m[INFO][0m    0.1 seconds: J:\ComfyUI-Dekstop\ComfyUI\ComfyUI\custom_nodes\comfyui-videohelpersuite
+[32m[INFO][0m    0.2 seconds: J:\ComfyUI-Dekstop\ComfyUI\ComfyUI\custom_nodes\comfyui_layerstyle
+[32m[INFO][0m    2.8 seconds: J:\ComfyUI-Dekstop\ComfyUI\ComfyUI\custom_nodes\comfyui-easy-use
+[32m[INFO][0m 
+[1m[33m[WARNING][0m ________________________________________________________________________
+WARNING WARNING WARNING WARNING WARNING
+
+Another ComfyUI is already using this install's asset database:
+  J:\ComfyUI-Dekstop\ComfyUI\ComfyUI\user\comfyui.db
+This ComfyUI doesn't have the assets system on, so it doesn't use that database and will start anyway.
+________________________________________________________________________
+[32m[INFO][0m Using RAM pressure cache.
+[32m[INFO][0m ComfyUI is developed by Comfy Org. We also offer commercial products to deploy ComfyUI as scalable cloud endpoints. Visit platform.comfy.org/ascii for more information.
+[1m[33m[WARNING][0m ________________________________________________________________________
+WARNING WARNING WARNING WARNING WARNING
+
+Another ComfyUI is already using this install's asset database:
+  J:\ComfyUI-Dekstop\ComfyUI\ComfyUI\user\comfyui.db
+This ComfyUI doesn't have the assets system on, so it doesn't use that database and will start anyway.
+________________________________________________________________________
+[32m[INFO][0m Starting server
+
+[32m[INFO][0m To see the GUI go to: http://127.0.0.1:8189
+[32m[INFO][0m got prompt
+[32m[INFO][0m Model storage policy: fast_disk=True paths=['J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\models\\vae\\LTX23_audio_vae_bf16.safetensors']
+[32m[INFO][0m VAE load device: cuda:0, offload device: cpu, dtype: torch.float32
+[32m[INFO][0m Model storage policy: fast_disk=True paths=['J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\models\\vae\\LTX23_video_vae_bf16.safetensors']
+[32m[INFO][0m VAE load device: cuda:0, offload device: cpu, dtype: torch.bfloat16
+[32m[INFO][0m Found quantization metadata version 1
+[32m[INFO][0m Using MixedPrecisionOps for text encoder
+[32m[INFO][0m Model storage policy: fast_disk=True paths=['J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\models\\text_encoders\\gemma_3_12B_it_fp4_mixed.safetensors', 'J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\models\\text_encoders\\ltx-2.3_text_projection_bf16.safetensors']
+[32m[INFO][0m CLIP/text encoder model load device: cuda:0, offload device: cpu, current: cpu, dtype: torch.float16
+[32m[INFO][0m Requested to load LTXAVTEModel_
+[32m[INFO][0m Model LTXAVTEModel_ prepared for dynamic VRAM loading. 11200MB Staged. 0 patches attached. Force pre-loaded 400 weights: 1749 KB.
+[32m[INFO][0m Model LTXAVTEModel_ prepared for dynamic VRAM loading. 11200MB Staged. 0 patches attached. Force pre-loaded 400 weights: 1749 KB.
+[32m[INFO][0m Model storage policy: fast_disk=True paths=['J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\models\\vae\\taeltx2_3.safetensors']
+[32m[INFO][0m VAE load device: cuda:0, offload device: cpu, dtype: torch.bfloat16
+[32m[INFO][0m gguf qtypes: F32 (2672), BF16 (28), Q4_K (1214), Q6_K (326), Q5_K (204)
+[32m[INFO][0m model weight dtype torch.bfloat16, manual cast: None
+[32m[INFO][0m model_type FLUX
+[32m[INFO][0m Model storage policy: fast_disk=False paths=[]
+[32m[INFO][0m Requested to load LTXAV
+[32m[INFO][0m loaded partially; 9752.81 MB usable, 9707.76 MB loaded, 4192.69 MB offloaded, 45.05 MB buffer reserved, lowvram patches: 0
+[34m[ComfyUI-Easy-Use] server: [0mv1.4.2 [92mLoaded[0m
+[34m[ComfyUI-Easy-Use] web root: [0mJ:\ComfyUI-Dekstop\ComfyUI\ComfyUI\custom_nodes\comfyui-easy-use\web_version/v2 [92mLoaded[0m
+
+[92m[rgthree-comfy] Loaded 49 epic nodes. 🎉[0m
+
+[33m[rgthree-comfy] ComfyUI's new Node 2.0 rendering may be incompatible with some rgthree-comfy nodes and features, breaking some rendering as well as losing the ability to access a node's properties (a vital part of many nodes). It also appears to run MUCH more slowly spiking CPU usage and causing jankiness and unresponsiveness, especially with large workflows. Personally I am not planning to use the new Nodes 2.0 and, unfortunately, am not able to invest the time to investigate and overhaul rgthree-comfy where needed. If you have issues when Nodes 2.0 is enabled, I'd urge you to switch it off as well and join me in hoping ComfyUI is not planning to deprecate the existing, stable canvas rendering all together.
+[0m
+WDG: chain types = ['KSamplerX0Inpaint', 'CFGGuider', 'LTXAV', 'LTXAVModel']
+WDG: found transformer_blocks on LTXAVModel
+WDG: dumped attn1 shape=(32, 4096) dtype=torch.bfloat16 dev=cpu
+WDG: dumped audio_attn1 shape=(32, 2048) dtype=torch.bfloat16 dev=cpu
+WDG: dumped video_to_audio_attn shape=(32, 2048) dtype=torch.bfloat16 dev=cpu
+WDG: dumped attn1_to_v shape=(4096, 4096) dtype=torch.bfloat16 dev=cuda:0
+WDG: dumped attn1_to_out shape=(4096, 4096) dtype=torch.bfloat16 dev=cuda:0
+WDG: dumped emb_linear shape=(36864, 4096) dtype=torch.bfloat16 dev=cuda:0
+WDG: dumped emb_lin1 shape=(4096, 256) dtype=torch.bfloat16 dev=cpu
+WDG: dumped emb_lin2 shape=(4096, 4096) dtype=torch.bfloat16 dev=cuda:0
+WDG: dumped attn1_to_q shape=(4096, 4096) dtype=torch.bfloat16 dev=cuda:0
+WDG: dumped attn1_to_k shape=(4096, 4096) dtype=torch.bfloat16 dev=cuda:0
+WDG: dumped ff_net0 shape=(16384, 4096) dtype=torch.bfloat16 dev=cuda:0
+WDG: dumped ff_net2 shape=(4096, 16384) dtype=torch.bfloat16 dev=cuda:0
+WDG: dumped patchify_v shape=(4096, 128) dtype=torch.bfloat16 dev=cpu
+WDG: dumped patchify_a shape=(2048, 128) dtype=torch.bfloat16 dev=cuda:0
+WDG: dumped proj_out_v shape=(128, 4096) dtype=torch.bfloat16 dev=cpu
+WDG: dumped proj_out_a shape=(128, 2048) dtype=torch.bfloat16 dev=cpu
+  0%|          | 0/8 [00:00<?, ?it/s]  0%|          | 0/8 [00:00<?, ?it/s,   Model Initializing ...  ][32m[INFO][0m Global interrupt (no prompt_id specified)
+  0%|          | 0/8 [00:03<?, ?it/s,   Model Initializing ...  ]
+[32m[INFO][0m Comfy model compiler graph breaks: 0, rogues: 19
+[32m[INFO][0m Processing interrupted
+[32m[INFO][0m [32mPrompt executed in 28.24 seconds[0m
