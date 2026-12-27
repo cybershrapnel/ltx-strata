@@ -92,8 +92,27 @@ static bool g_bind_linear(const SafetensorsFile& st, const std::string& prefix,
     return true;
 }
 
+// Dequantize one bound linear (NVFP4 or FP8) into an owned bf16 [out*in] buffer.
+// Used by the dequant_all path: host RAM is abundant (256 GB), so the whole
+// gemma3 model can live as bf16 and the forward just streams layers to the GPU.
+static Gemma3Status g_dequant_linear(Gemma3Linear& L) {
+    size_t n = (size_t)L.out * L.in;
+    uint16_t* buf = (uint16_t*)std::malloc(n * 2);
+    if (!buf) return Gemma3Status::ERR_IO;
+    if (L.is_nvfp4()) {
+        Nvfp4Status s = nvfp4_dequantize(L.qx, L.blocked_scales, *L.global_scale,
+                                         L.out, L.in, buf, true);
+        if (s != Nvfp4Status::OK) { std::free(buf); return Gemma3Status::ERR_SHAPE; }
+    } else if (L.is_fp8()) {
+        float scale = *L.fp8_scale;
+        for (size_t i = 0; i < n; i++)
+            buf[i] = g_f32_to_bf16(f8_e4m3_to_f32(L.fp8[i]) * scale);
+    } else { std::free(buf); return Gemma3Status::ERR_SHAPE; }
+    L.bf16 = buf;
+    return Gemma3Status::OK;
+}
+
 Gemma3Status gemma3_load(const SafetensorsFile& st, Gemma3Weights& w, bool dequant_all) {
-    (void)dequant_all;  // streaming: NVFP4 refs dequantized per-layer in forward
     Gemma3Status err = Gemma3Status::OK;
     const int H = w.hidden, I = w.intermediate, NL = w.n_layers;
     const int qo = w.n_heads * w.head_dim;        // 4096
@@ -139,6 +158,15 @@ Gemma3Status gemma3_load(const SafetensorsFile& st, Gemma3Weights& w, bool dequa
         L.post_ff_ln   = g_load_bf16_vec(st, p + ".post_feedforward_layernorm.weight",  H,          true,  1.0f, err);
         if (!L.q_norm || !L.k_norm || !L.input_ln || !L.post_attn_ln || !L.pre_ff_ln || !L.post_ff_ln) return err;
         L.sliding_window = sliding_for(i);
+        if (dequant_all) {
+            // Host RAM is abundant: materialize every linear as owned bf16 now so
+            // the forward never touches the NVFP4/FP8 refs or the file mapping.
+            Gemma3Linear* ls[7] = { &L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down };
+            for (Gemma3Linear* lp : ls) {
+                Gemma3Status ds = g_dequant_linear(*lp);
+                if (ds != Gemma3Status::OK) { err = ds; return err; }
+            }
+        }
     }
 
     w.final_norm = g_load_bf16_vec(st, "model.norm.weight", H, true, 1.0f, err);

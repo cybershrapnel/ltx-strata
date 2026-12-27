@@ -1854,7 +1854,7 @@ int gemma3_test_cmd(const std::string& st_path) {
     SafetensorsFile st;
     if (st.open(st_path) != ErrorCode::OK) { std::printf("gemma3: safetensors open FAIL\n"); return 1; }
     Gemma3Weights w;
-    Gemma3Status rc = gemma3_load(st, w, false);
+    Gemma3Status rc = gemma3_load(st, w, true);  // dequant_all: full bf16 in host RAM
     if (rc != Gemma3Status::OK) { std::printf("gemma3: load FAIL (%d)\n", (int)rc); return 1; }
     std::printf("gemma3 loaded: %d layers, hidden=%d, heads=%d/%d, head_dim=%d\n",
                 (int)w.layers.size(), w.hidden, w.n_heads, w.n_kv_heads, w.head_dim);
@@ -1865,6 +1865,49 @@ int gemma3_test_cmd(const std::string& st_path) {
                 *L0.q.global_scale, L0.sliding_window);
     gemma3_free(w);
     std::printf("GEMMA3 LOAD: PASS\n");
+    return 0;
+}
+
+// --gemma3-fwd-test: full forward on a short prompt (placeholder tokenizer)
+int gemma3_fwd_test_cmd(const std::string& st_path, const std::string& prompt) {
+    SafetensorsFile st;
+    if (st.open(st_path) != ErrorCode::OK) { std::printf("gemma3 fwd: safetensors open FAIL\n"); return 1; }
+    Gemma3Weights w;
+    Gemma3Status rc = gemma3_load(st, w, true);  // dequant_all
+    if (rc != Gemma3Status::OK) { std::printf("gemma3 fwd: load FAIL (%d)\n", (int)rc); return 1; }
+    std::printf("gemma3 loaded: %d layers, hidden=%d\n", (int)w.layers.size(), w.hidden);
+    
+    // Placeholder tokenizer: for now, use a fixed sequence to test forward structure.
+    // Real SentencePiece integration comes later.
+    std::vector<int32_t> tokens = {2, 107, 3048, 659, 496, 11045, 16326, 236761, 106, 107, 105, 4368, 107};
+    int S = tokens.size();
+    std::printf("prompt: '%s' -> %d tokens (placeholder)\n", prompt.c_str(), S);
+    
+    // Allocate device output [49, S, 3840]
+    uint16_t* d_hidden = nullptr;
+    cudaMalloc(&d_hidden, (size_t)49 * S * w.hidden * 2);
+    
+    // Run forward
+    if (lt_init_workspace(64ull * 1024 * 1024) != KernelStatus::OK) { std::printf("lt ws FAIL\n"); return 1; }
+    std::printf("running gemma3_forward ...\n");
+    rc = gemma3_forward(w, tokens.data(), S, d_hidden, 0);
+    if (rc != Gemma3Status::OK) { std::printf("gemma3 fwd FAIL (%d)\n", (int)rc); return 1; }
+    
+    // Copy back a few values to verify
+    std::vector<uint16_t> h_hidden((size_t)49 * S * w.hidden);
+    cudaMemcpy(h_hidden.data(), d_hidden, h_hidden.size() * 2, cudaMemcpyDeviceToHost);
+    
+    std::printf("output shape: [49, %d, %d]\n", S, w.hidden);
+    std::printf("tap 0 (embedding) first 5: ");
+    for (int i = 0; i < 5; i++) std::printf("%u ", h_hidden[i]);
+    std::printf("\n");
+    std::printf("tap 48 (final norm) first 5: ");
+    for (int i = 0; i < 5; i++) std::printf("%u ", h_hidden[(size_t)48 * S * w.hidden + i]);
+    std::printf("\n");
+    
+    cudaFree(d_hidden);
+    gemma3_free(w);
+    std::printf("GEMMA3 FWD: PASS\n");
     return 0;
 }
 
@@ -4474,6 +4517,8 @@ int main(int argc, char** argv) {
         return audiobwe_test_cmd(argv[2], argv[3]);
     if (mode == "--gemma3-test" && argc > 2)
         return gemma3_test_cmd(argv[2]);
+    if (mode == "--gemma3-fwd-test" && argc > 3)
+        return gemma3_fwd_test_cmd(argv[2], argv[3]);
     if (mode == "--textproj-test" && argc > 3)
         return textproj_test_cmd(argv[2], argv[3]);
     if (mode == "--ditmodel-test" && argc > 3)

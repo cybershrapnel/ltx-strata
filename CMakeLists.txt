@@ -47,6 +47,7 @@ set(SOURCES
     src/latent_upsampler.cpp
     src/text_projection.cpp
     src/gemma3.cpp
+    src/gemma3.cu
     src/dit_model.cpp
     src/dit_wrapper.cpp
     src/dit_rng.cpp
