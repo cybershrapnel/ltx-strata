@@ -1914,6 +1914,67 @@ int gemma3_fwd_test_cmd(const std::string& st_path, const std::string& prompt) {
 
 // --gemma3-e2e-test: wire gemma3 forward -> dual-linear text projection -> v_context/a_context.
 // Verifies the full text path (tokens -> 49 taps -> projection) end-to-end on the GPU.
+// ---- reusable prompt -> conditioning encoder -------------------------------
+// Encodes a prompt to v_context/a_context via gemma3 + dual-linear projection.
+// Loads models, tokenizes (BOS prepended), runs the 49-tap forward + projection,
+// copies the contexts back to host bf16. Used by the e2e test and the generate
+// pipeline. Returns false on any failure (message in *err).
+struct EncodedContext {
+    std::vector<uint16_t> v_ctx;  // [S, 4096] host bf16
+    std::vector<uint16_t> a_ctx;  // [S, 2048] host bf16
+    int S = 0;
+};
+bool encode_prompt_to_context(const std::string& gemma3_st, const std::string& textproj_st,
+                              const std::string& prompt, bool chat_template,
+                              EncodedContext& out, std::string* err) {
+    SafetensorsFile gst;
+    if (gst.open(gemma3_st) != ErrorCode::OK) { if (err) *err = "gemma3 open FAIL"; return false; }
+    Gemma3Weights gw;
+    if (gemma3_load(gst, gw, true) != Gemma3Status::OK) { if (err) *err = "gemma3 load FAIL"; return false; }
+    SafetensorsFile tst;
+    if (tst.open(textproj_st) != ErrorCode::OK) { if (err) *err = "textproj open FAIL"; gemma3_free(gw); return false; }
+    TextProjW tpw;
+    if (text_projection_load(tst, tpw) != ErrorCode::OK) { if (err) *err = "textproj load FAIL"; gemma3_free(gw); return false; }
+    Gemma3Tokenizer tok;
+    if (!tok.load(gst, err)) { gemma3_free(gw); return false; }
+    std::vector<int32_t> tokens = tok.encode(prompt, chat_template);
+    int S = (int)tokens.size();
+    out.S = S;
+    if (lt_init_workspace(64ull * 1024 * 1024) != KernelStatus::OK) { if (err) *err = "lt ws FAIL"; gemma3_free(gw); return false; }
+
+    uint16_t* d_hidden = nullptr;
+    cudaMalloc(&d_hidden, (size_t)49 * S * gw.hidden * 2);
+    bool ok = (gemma3_forward(gw, tokens.data(), S, d_hidden, 0) == Gemma3Status::OK);
+    if (!ok && err) *err = "gemma3 fwd FAIL";
+
+    uint16_t *d_wv=nullptr,*d_bv=nullptr,*d_wa=nullptr,*d_ba=nullptr;
+    uint16_t *d_video=nullptr,*d_audio=nullptr,*d_aggv=nullptr,*d_agga=nullptr; float* d_rstd=nullptr;
+    if (ok) {
+        cudaMalloc(&d_wv, tpw.wv.numel*2); cudaMemcpy(d_wv, tpw.wv.data, tpw.wv.numel*2, cudaMemcpyHostToDevice);
+        cudaMalloc(&d_bv, tpw.bv.numel*2); cudaMemcpy(d_bv, tpw.bv.data, tpw.bv.numel*2, cudaMemcpyHostToDevice);
+        cudaMalloc(&d_wa, tpw.wa.numel*2); cudaMemcpy(d_wa, tpw.wa.data, tpw.wa.numel*2, cudaMemcpyHostToDevice);
+        cudaMalloc(&d_ba, tpw.ba.numel*2); cudaMemcpy(d_ba, tpw.ba.data, tpw.ba.numel*2, cudaMemcpyHostToDevice);
+        const size_t M = S, K = (size_t)tpw.L * tpw.D;
+        cudaMalloc(&d_video, M*tpw.out_v*2); cudaMalloc(&d_audio, M*tpw.out_a*2);
+        cudaMalloc(&d_aggv, M*K*2); cudaMalloc(&d_agga, M*K*2); cudaMalloc(&d_rstd, M*tpw.L*4);
+        if (text_projection_forward(tpw, d_hidden, 1, S, d_wv, d_bv, d_wa, d_ba,
+                                    d_video, d_audio, d_aggv, d_agga, d_rstd) != ErrorCode::OK) {
+            ok = false; if (err) *err = "textproj fwd FAIL";
+        }
+        if (ok) {
+            out.v_ctx.resize(M*tpw.out_v);
+            cudaMemcpy(out.v_ctx.data(), d_video, out.v_ctx.size()*2, cudaMemcpyDeviceToHost);
+            out.a_ctx.resize(M*tpw.out_a);
+            cudaMemcpy(out.a_ctx.data(), d_audio, out.a_ctx.size()*2, cudaMemcpyDeviceToHost);
+        }
+        cudaFree(d_wv); cudaFree(d_bv); cudaFree(d_wa); cudaFree(d_ba);
+        cudaFree(d_video); cudaFree(d_audio); cudaFree(d_aggv); cudaFree(d_agga); cudaFree(d_rstd);
+    }
+    cudaFree(d_hidden);
+    gemma3_free(gw);
+    return ok;
+}
+
 int gemma3_e2e_test_cmd(const std::string& gemma3_st_path, const std::string& textproj_st_path, const std::string& prompt, bool chat_template) {
     SafetensorsFile gst;
     if (gst.open(gemma3_st_path) != ErrorCode::OK) { std::printf("e2e: gemma3 open FAIL\n"); return 1; }
