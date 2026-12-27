@@ -51,6 +51,7 @@ set(SOURCES
     src/dit_rng.cpp
     src/dit_sampler.cu
     src/chunk_manager.cu
+    src/server.cpp
     src/main.cpp
 )
 
@@ -60,4 +61,6 @@ target_link_libraries(ltx-strata PRIVATE
     CUDA::cudart
     CUDA::cublas
     CUDA::cublasLt
+    ws2_32
+    shell32
 )

@@ -6,5 +6,5 @@ set "CMAKE_EXE=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Co
 echo === CONFIGURE OK ===
 "%CMAKE_EXE%" --build C:\Users\shrap\ltx-strata\build || exit /b 3
 echo === BUILD OK ===
-C:\Users\shrap\ltx-strata\build\ltx-strata.exe
+C:\Users\shrap\ltx-strata\build\ltx-strata.exe --help
 echo === RUN EXIT: %errorlevel% ===

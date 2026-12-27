@@ -24,6 +24,7 @@
 #include <filesystem>
 #include "safetensors.hpp"
 #include "lora.hpp"
+#include "server.hpp"
 
 #include <cuda_runtime.h>
 
@@ -58,7 +59,17 @@ int usage() {
         "  --act5d-test <dir> <gguf>     5d: block-0 forward on real comfy dumps (dir = build/dump5d)\n"
         "  --lora-merge-test <lora>           8d-2 merge-kernel gate (vs host f32 reference)\n"
         "  --lora-singles-test <lora> <gguf>  8d-3 single-shot LoRA coverage gate\n"
-        "  --dump-tensor <file.st> <tensor> <out.bin> raw safetensors tensor bytes\n");
+        "  --dump-tensor <file.st> <tensor> <out.bin> raw safetensors tensor bytes\n"
+        "\n"
+        "  Dual-app (GUI / server / client):\n"
+        "  (no args)                        launch the GUI (local server + browser)\n"
+        "  --gui [--port N]                 same as no-args (default port 8791)\n"
+        "  --serve [--port N]               run headless local instance (server only)\n"
+        "  --status [--port N]              query a running instance\n"
+        "  --run <mode> [args...] [--port N]  start a job on a running instance\n"
+        "  --logs [--port N]                fetch a running instance's job output\n"
+        "  --stop [--port N]                stop the running job on an instance\n"
+        "  --help                           show this message\n");
     return 0;
 }
 
@@ -4397,8 +4408,24 @@ static int lora_singles_test_cmd(const std::string& lora_path, const std::string
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) return usage();
+    // No arguments -> launch the GUI (local server + browser). Headless use is
+    // via explicit flags below; `--help` still prints the CLI reference.
+    if (argc < 2) return gui_launch(gui_default_port());
     std::string mode = argv[1];
+
+    // ---- dual-app: GUI / server / client-to-running-instance ----
+    if (mode == "--help" || mode == "-h") return usage();
+    if (mode == "--serve")  return serve_cmd(argc, argv);
+    if (mode == "--gui") {
+        int port = gui_default_port();
+        for (int i = 2; i < argc; i++)
+            if (std::string(argv[i]) == "--port" && i + 1 < argc) { port = std::atoi(argv[i + 1]); break; }
+        return gui_launch(port);
+    }
+    if (mode == "--status") return client_status(argc, argv);
+    if (mode == "--run")    return client_run(argc, argv);
+    if (mode == "--stop")   return client_stop(argc, argv);
+    if (mode == "--logs")   return client_logs(argc, argv);
 
     if (mode == "--selftest-arena")
         return selftest_arena(argc > 2 ? argv[2] : nullptr);

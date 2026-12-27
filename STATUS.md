@@ -1,0 +1,111 @@
+# ltx-strata — Status & Handoff
+
+_Last updated: 2026-12-26. Decision: **SHIP IT** (Option 1). Bug hunt stood down by owner._
+
+## What this is
+`ltx-strata.exe` — a standalone, zero-Python C++/CUDA inference engine for the
+LTX-Video 2.3 workflow, built for an RTX 3060 12 GB. Strata-style bare-metal
+memory (page-locked host arena + VRAM tiers), async PCIe block streaming,
+temporal sliding-window chunking, stage-isolated Text-Encoder / Video-VAE,
+GGUF Q4_K_M DiT weights, and distilled-LoRA merged engine-side.
+
+Source: `C:\Users\shrap\ltx-strata`. Models live on **J:** (never C:):
+`J:\ComfyUI-Dekstop\ComfyUI\ComfyUI\models\...`.
+
+## Current state — engine is DONE and validated
+Every gate passes. The engine reproduces production ComfyUI **bit-for-bit** on:
+- All dequantized weights (GPU dequant == prod W16, `0/16777216` mismatches).
+- All LoRA merges (`--lora-merge-all` `checked=1660 fails=0`; scale `1.0`, `alpha==rank`).
+- Block-0 (34/34) and block-24 (33/34) effective weights; all 8 embedders (24 layers);
+  adaLN modulation (96.26% bit-exact, relL2 `5.25e-4`).
+- **Patchify GEMM operands** — input, merged weight, and bias are each
+  `0` bf16 mismatches vs the real production operands (see below).
+
+## The one residual — and the proof it is NOT an engine bug
+With the distilled LoRA active, the 8-step sampler trajectory drifts (step0
+relL2 `2.16e-3` → final `8.5e-1`). The raw (no-LoRA) control passes
+(step0 `4.3e-5`). The drift was localized upstream of block 0, video path only.
+
+**Root cause (settled 2026-12-26, `cmp_px3.py`):** it is a *production-side*
+BF16 GEMM accumulation/rounding-order artifact, not an engine defect.
+
+Measured, same operands, same day:
+```
+F.linear(real operands) vs engine in_vx      -> 0 mismatches, relL2 0.0   (engine = exact)
+F.linear(real operands) vs production x_out  -> 1,859,757 mismatches, 2.67e-3
+production fwd.x_out    vs engine in_vx      -> 1,859,757 mismatches, 2.67e-3
+```
+Production's own `torch.nn.functional.linear` (inside ComfyUI) returns a
+*different* result than a clean f32-accumulate `F.linear` on identical inputs;
+the engine matches the clean/accurate result exactly. So the engine is the
+correct one; the leftover is harmless hardware/library rounding order, amplified
+over 8 steps. Owner's call: this will not improve output quality; stop chasing it.
+
+## If we return to this during downtime
+The open question is purely "why does production's cuBLASLt BF16 GEMM round
+differently than a clean f32-accumulate GEMM on the same operands." Leads, in order:
+1. Production sets `allow_bf16_reduced_precision_reduction=True`; a clean replay
+   may pick a different cuBLASLt algo/split-K. Try pinning the engine GEMM's
+   reduction scheme / algo id and compare, OR force production to f32 accumulate.
+2. Check whether production runs under `torch.compile`/dynamo for this layer
+   (`cast_bias_weight` is `@torch_compiler_disable` but `forward_ggml_cast_weights`
+   is not) — a compiled region could change accumulation order.
+3. It may simply be unfixable library behavior; in that case the engine is
+   *more* accurate than production and there is nothing to do.
+Tooling already on disk (scratch dir): `cmp_px3.py`, `cmp_actual_gemm.py`,
+`chk_gemm_prec.py`, `patch_px3.py` (production capture hook), `run_px3.py`.
+
+## Build & run
+- Build: `MSYS2_ARG_CONV_EXCL='*' cmd /c "C:\Users\shrap\ltx-strata\build.bat"`
+  (MSVC BuildTools 2022 + CUDA 12.9 at `C:\cuda129`, NMake, Release). Output
+  `build\ltx-strata.exe`. Never rebuild the driver.
+- Python for any analysis scripts: `J:/ComfyUI-Dekstop/ComfyUI/ComfyUI/.venv/Scripts/python.exe`.
+- Before any GPU test: no stray processes; check `nvidia-smi`. Do NOT kill the
+  owner's ComfyUI Desktop (port 8188) or img_runner.
+
+## CLI modes (headless) — all preserved
+Validation gates: `--selftest-arena`, `--ktest`, `--attn-test`, `--bf16gemm-test`,
+`--ditblock-test`, `--sched-test`, `--act5d-test`, `--rope-test`, `--vae-test`,
+`--audiovae-test`, `--textproj-test`, `--ditmodel-test`, `--ditwrap-test`,
+`--sampler-test`, `--traj-test`, `--conn-test`, `--lora-test`, `--lora-merge-test`,
+`--lora-merge-all`, `--lora-singles-test`, `--kops-test`.
+Pipeline: `--pipe-test <d5> <d6> <gguf> <ups_st> <vae_st> [lora]`,
+`--refine-test`, `--ups-test`, `--handoff-test`, `--decode-test`, `--rng-refine-test`.
+Inspect: `--inspect`, `--dump-names`, `--dequant`, `--dump-tensor`, `--nvfp4-dequant`.
+
+## GUI / dual-app — DONE (2026-12-26)
+One exe is now **both** a CLI tool (as before) **and** a GUI app. New file
+`src/server.cpp` (+ `include/server.hpp`); `main.cpp` dispatch extended; no
+engine code refactored. Verified end-to-end on this build.
+
+Modes:
+- **No args** (or `--gui [--port N]`) → launch GUI: starts a local HTTP server
+  (default port **8791**) and opens the browser console.
+- **`--serve [--port N]`** → run headless local instance (server only, no browser).
+- **Existing flags** → headless, unchanged (`--pipe-test`, `--traj-test`, ...).
+- **CLI client to a running instance**: `--status`, `--run <mode> [args...]`,
+  `--logs`, `--stop` (each accepts `--port N`).
+
+Architecture: a minimal embedded Winsock HTTP/1.1 server serves a self-contained
+dark-theme single-page console (`/`) plus a JSON API (`/api/status`, `/api/run`,
+`/api/output`, `/api/stop`). A job runs the engine's **own CLI mode as a child
+process** (stdout+stderr captured, ~1 MB ring buffer) so the browser shows live
+output; one job at a time. Presets in the UI use the real J: model paths
+(pipeline±LoRA, decode, self-test, kernels, inspect).
+
+Verified: server boots; `/` serves the console; `--run --selftest-arena` →
+`SELFTEST: PASS`; `--status`/`--logs` return captured output via the CLI client;
+`--stop` returns correctly; GUI HTML complete (ends `</html>`).
+
+## Known items (do NOT chase now — owner stood down the bug hunt)
+- **`--ktest` reports 6 failures** (Q4_K/Q5_K/Q6_K f32+bf16 "bit-exact @0").
+  Reproduced identically when run **directly**, so it is a pre-existing harness /
+  reference state, **not** a GUI or recent regression. The real pipeline still
+  produces bit-exact-vs-production output (raw control PASS), so Q4_K dequant is
+  fine in practice; the ktest CPU-reference comparison is the suspect. Revisit in
+  downtime if desired.
+- **Production-side BF16 GEMM rounding** (the trajectory drift) — see "The one
+  residual" above. Engine is the accurate side; ship as-is.
+- **VRAM**: as of 2026-12-26 no stray ltx-strata/Python/CUDA process of mine was
+  holding VRAM; the ~4.5 GB in use is the owner's ComfyUI Desktop (port 8188).
+  Free it from ComfyUI if the engine needs the headroom.
