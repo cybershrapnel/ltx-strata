@@ -10,6 +10,7 @@ set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_ARCHITECTURES 86 89)
 
 find_package(CUDAToolkit REQUIRED)
+# sentencepiece is linked manually below (the vcpkg port ships no CMake config).
 
 if(MSVC)
     # Each flag in its own quoted genex: unquoted spaces inside a single genex
@@ -48,6 +49,7 @@ set(SOURCES
     src/text_projection.cpp
     src/gemma3.cpp
     src/gemma3.cu
+    src/tokenizer.cpp
     src/dit_model.cpp
     src/dit_wrapper.cpp
     src/dit_rng.cpp
@@ -70,3 +72,15 @@ target_link_libraries(ltx-strata PRIVATE
     gdi32
     comctl32
 )
+
+# ---- sentencepiece (vcpkg classic install; port ships no CMake config) ----
+# The x64-windows triplet builds abseil SHARED (abseil_dll.dll): sentencepiece.lib
+# references most abseil symbols as __imp_ (dllimport) -> need abseil_dll.lib.
+# BUT abseil's flags are NOT exported from the shared DLL; sentencepiece.lib's
+# error.cc.obj references them as STATIC -> need the static absl_flags_*.lib too.
+# Link both: abseil_dll.lib (dllimport strings/hash/str_format) + absl_*.lib (flags).
+set(VCPKG_PREFIX "C:/vcpkg/installed/x64-windows")
+target_include_directories(ltx-strata PRIVATE ${VCPKG_PREFIX}/include)
+target_link_directories(ltx-strata PRIVATE ${VCPKG_PREFIX}/lib)
+file(GLOB VCPKG_ABSDLL_LIBS ${VCPKG_PREFIX}/lib/absl_*.lib)
+target_link_libraries(ltx-strata PRIVATE sentencepiece libprotobuf abseil_dll ${VCPKG_ABSDLL_LIBS})

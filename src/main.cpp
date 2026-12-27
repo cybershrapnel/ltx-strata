@@ -16,6 +16,7 @@
 #include "vocoder.hpp"
 #include "text_projection.hpp"
 #include "gemma3.hpp"
+#include "tokenizer.hpp"
 #include "dit_model.hpp"
 #include "dit_wrapper.hpp"
 #include "dit_rng.hpp"
@@ -1968,6 +1969,30 @@ int gemma3_e2e_test_cmd(const std::string& gemma3_st_path, const std::string& te
     cudaFree(d_video); cudaFree(d_audio); cudaFree(d_aggv); cudaFree(d_agga); cudaFree(d_rstd);
     gemma3_free(gw);
     std::printf("GEMMA3 E2E TEXT: PASS\n");
+    return 0;
+}
+
+// --tokenizer-test: load the gemma3 spiece_model and encode a prompt.
+int tokenizer_test_cmd(const std::string& st_path, const std::string& prompt) {
+    SafetensorsFile st;
+    if (st.open(st_path) != ErrorCode::OK) { std::printf("tokenizer: safetensors open FAIL\n"); return 1; }
+    Gemma3Tokenizer tok;
+    std::string err;
+    if (!tok.load(st, &err)) { std::printf("tokenizer load FAIL: %s\n", err.c_str()); return 1; }
+    std::printf("tokenizer loaded, vocab=%d bos=%d\n", tok.vocab_size(), tok.bos_id());
+    auto raw = tok.encode_raw(prompt);
+    std::printf("encode_raw(%zu chars) -> %d tokens: ", prompt.size(), (int)raw.size());
+    for (size_t i = 0; i < raw.size() && i < 8; i++) std::printf("%d ", raw[i]);
+    std::printf("\n");
+    auto ids = tok.encode(prompt);
+    std::printf("encode(+BOS) -> %d tokens: ", (int)ids.size());
+    for (size_t i = 0; i < ids.size() && i < 8; i++) std::printf("%d ", ids[i]);
+    std::printf("\n");
+    auto tpl = tok.encode(prompt, true);
+    std::printf("encode(chat template) -> %d tokens: ", (int)tpl.size());
+    for (size_t i = 0; i < tpl.size() && i < 8; i++) std::printf("%d ", tpl[i]);
+    std::printf("\n");
+    std::printf("TOKENIZER: PASS\n");
     return 0;
 }
 
@@ -4581,6 +4606,8 @@ int main(int argc, char** argv) {
         return gemma3_fwd_test_cmd(argv[2], argv[3]);
     if (mode == "--gemma3-e2e-test" && argc > 3)
         return gemma3_e2e_test_cmd(argv[2], argv[3]);
+    if (mode == "--tokenizer-test" && argc > 3)
+        return tokenizer_test_cmd(argv[2], argv[3]);
     if (mode == "--textproj-test" && argc > 3)
         return textproj_test_cmd(argv[2], argv[3]);
     if (mode == "--ditmodel-test" && argc > 3)
