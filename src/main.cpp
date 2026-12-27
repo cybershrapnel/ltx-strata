@@ -1914,7 +1914,7 @@ int gemma3_fwd_test_cmd(const std::string& st_path, const std::string& prompt) {
 
 // --gemma3-e2e-test: wire gemma3 forward -> dual-linear text projection -> v_context/a_context.
 // Verifies the full text path (tokens -> 49 taps -> projection) end-to-end on the GPU.
-int gemma3_e2e_test_cmd(const std::string& gemma3_st_path, const std::string& textproj_st_path) {
+int gemma3_e2e_test_cmd(const std::string& gemma3_st_path, const std::string& textproj_st_path, const std::string& prompt, bool chat_template) {
     SafetensorsFile gst;
     if (gst.open(gemma3_st_path) != ErrorCode::OK) { std::printf("e2e: gemma3 open FAIL\n"); return 1; }
     Gemma3Weights gw;
@@ -1927,10 +1927,13 @@ int gemma3_e2e_test_cmd(const std::string& gemma3_st_path, const std::string& te
     if (text_projection_load(tst, tpw) != ErrorCode::OK) { std::printf("e2e: textproj load FAIL\n"); return 1; }
     std::printf("textproj loaded: L=%d D=%d out_v=%d out_a=%d\n", tpw.L, tpw.D, tpw.out_v, tpw.out_a);
 
-    // Placeholder token sequence (real SentencePiece tokenizer is the next step).
-    std::vector<int32_t> tokens = {2, 107, 3048, 659, 496, 11045, 16326, 236761, 106, 107, 105, 4368, 107};
+    // Real SentencePiece tokenizer (embedded spiece_model proto), BOS prepended.
+    Gemma3Tokenizer tok;
+    std::string terr;
+    if (!tok.load(gst, &terr)) { std::printf("e2e: tokenizer load FAIL: %s\n", terr.c_str()); return 1; }
+    std::vector<int32_t> tokens = tok.encode(prompt, chat_template);
     int S = (int)tokens.size();
-    std::printf("S=%d tokens (placeholder)\n", S);
+    std::printf("S=%d tokens (chat_template=%d)\n", S, (int)chat_template);
 
     if (lt_init_workspace(64ull * 1024 * 1024) != KernelStatus::OK) { std::printf("lt ws FAIL\n"); return 1; }
 
@@ -4604,8 +4607,10 @@ int main(int argc, char** argv) {
         return gemma3_test_cmd(argv[2]);
     if (mode == "--gemma3-fwd-test" && argc > 3)
         return gemma3_fwd_test_cmd(argv[2], argv[3]);
-    if (mode == "--gemma3-e2e-test" && argc > 3)
-        return gemma3_e2e_test_cmd(argv[2], argv[3]);
+    if (mode == "--gemma3-e2e-test" && argc > 4) {
+        bool chat_tpl = (argc > 5) && (std::string(argv[5]) == "1" || std::string(argv[5]) == "true");
+        return gemma3_e2e_test_cmd(argv[2], argv[3], argv[4], chat_tpl);
+    }
     if (mode == "--tokenizer-test" && argc > 3)
         return tokenizer_test_cmd(argv[2], argv[3]);
     if (mode == "--textproj-test" && argc > 3)
