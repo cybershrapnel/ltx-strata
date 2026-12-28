@@ -4557,28 +4557,34 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
     std::filesystem::create_directories(out_dir);
 
     // ---- VRAM preflight: fail BEFORE any compute when this duration's peak
-    // scratch cannot fit. Dominated by PHASE 4 decode (3x full-frame arenas +
-    // blend + tile outputs) and PHASE 3 refine (attention scores ~ Tv^2).
+    // scratch cannot fit. PHASE 4 decode is now TEMPORALLY CHUNKED (window-bounded
+    // arenas), so it no longer scales with duration; the binding constraint at long
+    // durations is PHASE 3 refine (attention scores ~ Tv^2 + the ada_v expansion).
     // Geometry re-derived here (mirrors the block after PHASE 0) so the check
-    // runs before the 2.3-min encoder. Conservative: refine side counts base+
-    // refine scratch together, phase 4 counts the full-W arena the code allocs.
+    // runs before the 2.3-min encoder. Refine side counts refine-only scratch
+    // (base scratch is freed before refine allocates) INCLUDING ada_v = 14*Tv*VD*2.
     {
         auto peak_for = [](int D) -> double {
             const size_t FB = 3ull * (size_t)D + 1;       // base latent frames
             const size_t TvB = FB * 8 * 12, TvR = FB * 16 * 24;
-            const double refine_side = (double)TvR * TvR * 6.0 + (double)TvR * 65536.0
-                                     + (double)TvB * TvB * 6.0 + (double)TvB * 65536.0;
-            const size_t t5 = 8ull * FB - 7;               // decoded frames = 24D+1
-            const size_t maxact = t5 * 128 * 192 * 128;    // ub7/ub8 term (H=16, W=24)
-            const size_t NW = 3ull * t5 * 512 * 768;
+            // refine scratch: scores+probs = TvR^2*6, work = TvR*65536,
+            // ada_v = 14*Tv*VD*2 = Tv*114688 (VD=4096). base is freed before refine.
+            const double refine_side = (double)TvR * TvR * 6.0
+                                     + (double)TvR * (65536.0 + 114688.0);
+            // PHASE 4 video decode is window-bounded (matches the chunked decode):
+            const size_t CARRY = 17, CHUNK_LAT = 16, TWIN = CHUNK_LAT + 2 * CARRY;
+            const size_t maxact_w = vae_max_act_numel(TWIN, 16, 16);  // window arena, tile W=16
+            const size_t Tout_w = 8 * TWIN - 7;
+            const size_t NWC = 3ull * Tout_w * 512 * 768;
+            const double video_window = (double)maxact_w * 6.0          // act/act2/act3 bf16
+                                  + 268435456.0 * 2.0                   // col arena
+                                  + 4096.0 * 1024.0 * 27.0 * 2.0        // weight-tile arena
+                                  + (double)NWC * 4.0                   // window blend f32
+                                  + (double)(3ull * Tout_w * 512 * 512 * 2 + 3ull * Tout_w * 512 * 320 * 2);
             const size_t Ta = 25ull * (size_t)D + 1;
-            const double phase4 = (double)maxact * 6.0                    // act/act2/act3 bf16
-                                + 268435456.0 * 2.0                       // col arena
-                                + 4096.0 * 1024.0 * 27.0 * 2.0            // weight-tile arena
-                                + (double)NW * 4.0                        // blend f32
-                                + (double)(3ull * t5 * 512 * 512 * 2 + 3ull * t5 * 512 * 320 * 2)
-                                + (double)audio_vae_max_act_numel(Ta, 16) * 6.0  // audio act x3 (co-resident)
-                                + (double)audio_vae_max_col_numel(Ta) * 2.0;     // audio col (co-resident)
+            const double audio = (double)audio_vae_max_act_numel(Ta, 16) * 6.0  // co-resident
+                               + (double)audio_vae_max_col_numel(Ta) * 2.0;
+            const double phase4 = video_window + audio;
             double peak = refine_side > phase4 ? refine_side : phase4;
             return peak + 1.5e9;   // + weights/latents/PE/CUDA context
         };
@@ -4597,7 +4603,7 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
                 std::printf("generate: VRAM preflight FAIL - duration %d s needs ~%.1f GB peak scratch, but only %.1f GB of %.1f GB is free.\n",
                             Dv, need / 1e9, freeb / 1e9, totalb / 1e9);
                 if (best > 0)
-                    std::printf("generate: max duration that fits right now: %d s. Longer videos need the temporal-tiled decode work item.\n", best);
+                    std::printf("generate: max duration that fits right now: %d s. The decode is now temporally chunked; going past this needs a chunked refine attention (Tv^2 scores + adaLN buffers), not yet built.\n", best);
                 else
                     std::printf("generate: even 1 s does not fit - close other GPU apps and retry.\n");
                 return 1;
@@ -5246,7 +5252,24 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
     for (size_t k = 0; k < NVR; k++) h_lat[k] = ltx::f32_to_bf16_rne(rx_h[k]);
     VaeW vw;
     if (vw.load(vst) != ErrorCode::OK) { std::printf("generate: video vae load FAIL\n"); return 1; }
-    const size_t maxact = vae_max_act_numel(T, H, W);
+    // ---- TEMPORAL CHUNKED DECODE (the long-video fix) ----
+    // The decoder upsamples time 8x (T -> 8T-7) and DROPS frame 0 at each of its 3
+    // depth-to-space stages, so a naive time-chunk is frame-shifted. For a window that
+    // starts at latent frame a, window output frame s maps to global output frame 8a+s.
+    // Each window carries CARRY true-neighbour latent frames on both sides; only the
+    // interior is kept, so the chunk's artificial frame-0 drop never reaches the output.
+    // The first window starts at a=0 (its frame 0 IS global frame 0 -> drop is correct).
+    // Arena/col/blend are sized for the WINDOW (not full T) at tile width -> the 721-frame
+    // 13.6 GB activation monster becomes a ~50-frame ~5 GB window.
+    size_t CARRY = 17;        // carry latent frames (>= decoder temporal receptive field)
+    size_t CHUNK_LAT = 16;    // kept latent frames per chunk
+    if (const char* e = std::getenv("LTX_TWIN_CARRY")) { int v = std::atoi(e); if (v > 0) CARRY = (size_t)v; }
+    if (const char* e = std::getenv("LTX_TWIN_CHUNK")) { int v = std::atoi(e); if (v > 0) CHUNK_LAT = (size_t)v; }
+    const size_t TWIN = CHUNK_LAT + 2 * CARRY;        // max window latent frames (50)
+    const size_t Tout_w_max = 8 * TWIN - 7;
+    std::printf("  temporal chunks: carry=%zu chunk=%zu window<=%zu latent frames\n", CARRY, CHUNK_LAT, TWIN);
+
+    const size_t maxact = vae_max_act_numel(TWIN, H, TW1);   // WINDOW-sized, tile width
     const size_t col_n = 268435456, vwt_n = 4096ull * 1024 * 27, vbt_n = 8192;
     uint16_t *d_act = nullptr, *d_act2 = nullptr, *d_act3 = nullptr, *d_col = nullptr,
             *d_w = nullptr, *d_b = nullptr, *d_lat = nullptr;
@@ -5259,32 +5282,61 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
     VaeScratch sc;
     if (sc.bind(d_act, maxact, d_act2, maxact, d_act3, maxact, d_col, col_n, d_w, vwt_n, d_b, vbt_n)
         != ErrorCode::OK) { std::printf("generate: vae bind FAIL\n"); return 1; }
-    // tiled decode (production VAEDecodeTiled path): two W tiles + feather blend
-    std::vector<uint16_t> lat1(128 * T * H * TW1), lat2(128 * T * H * TW2);
-    for (size_t c = 0; c < 128; c++)
-        for (size_t t = 0; t < T; t++)
-            for (size_t h = 0; h < H; h++) {
-                const size_t src = ((c * T + t) * H + h) * W;
-                const size_t d1 = ((c * T + t) * H + h) * TW1;
-                const size_t d2 = ((c * T + t) * H + h) * TW2;
-                for (size_t w = 0; w < (size_t)TW1; w++) lat1[d1 + w] = h_lat[src + w];
-                for (size_t w = 0; w < (size_t)TW2; w++) lat2[d2 + w] = h_lat[src + 14 + w];
-            }
+
+    // window-sized tile buffers (reused across chunks); production W tiles [0:16)+[14:24)
+    std::vector<uint16_t> lat1(128 * TWIN * H * TW1), lat2(128 * TWIN * H * TW2);
     uint16_t *d_lat1 = nullptr, *d_lat2 = nullptr, *d_out1 = nullptr, *d_out2 = nullptr;
     float *d_blend = nullptr;
-    const size_t NO1 = 3 * Tout * Hout * OW1, NO2 = 3 * Tout * Hout * OW2;
+    const size_t NO1 = 3 * Tout_w_max * Hout * OW1, NO2 = 3 * Tout_w_max * Hout * OW2;
+    const size_t NWC = 3 * Tout_w_max * Hout * Wout;
     if (cudaMalloc(&d_lat1, lat1.size() * 2) || cudaMalloc(&d_lat2, lat2.size() * 2) ||
-        cudaMalloc(&d_out1, NO1 * 2) || cudaMalloc(&d_out2, NO2 * 2) || cudaMalloc(&d_blend, NW * 4)) {
+        cudaMalloc(&d_out1, NO1 * 2) || cudaMalloc(&d_out2, NO2 * 2) || cudaMalloc(&d_blend, NWC * 4)) {
         std::printf("generate: tile alloc FAIL\n"); return 1;
     }
-    cudaMemcpy(d_lat1, lat1.data(), lat1.size() * 2, cudaMemcpyHostToDevice);
-    cudaMemcpy(d_lat2, lat2.data(), lat2.size() * 2, cudaMemcpyHostToDevice);
-    if (vae_video_decode(vw, sc, d_lat1, T, H, TW1, d_out1) != ErrorCode::OK) { std::printf("generate: tile1 decode FAIL\n"); return 1; }
-    if (vae_video_decode(vw, sc, d_lat2, T, H, TW2, d_out2) != ErrorCode::OK) { std::printf("generate: tile2 decode FAIL\n"); return 1; }
-    tile_blend_w_gpu(d_out1, d_out2, d_blend, NW, Wout, OW1, OW2, SEAM, FEATHER);
-    if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("generate: tile blend FAIL\n"); return 1; }
-    std::vector<float> blend(NW);
-    cudaMemcpy(blend.data(), d_blend, NW * 4, cudaMemcpyDeviceToHost);
+
+    // global host output [3, Tout, Hout, Wout] f32, assembled from chunk interiors
+    std::vector<float> blend(NW, 0.0f);
+    std::vector<float> chunk_blend(NWC);
+    const size_t SP = Hout * Wout;
+    for (size_t t0 = 0; t0 < T; t0 += CHUNK_LAT) {
+        const size_t t1 = (t0 + CHUNK_LAT < T) ? t0 + CHUNK_LAT : T;
+        const size_t a = (t0 >= CARRY) ? (t0 - CARRY) : (size_t)0;   // window latent start (clamp >= 0)
+        const size_t b = (t1 + CARRY < T) ? t1 + CARRY : T;     // window latent end
+        const size_t L = b - a;
+        const size_t Tout_w = 8 * L - 7;
+        // kept GLOBAL output range: t0==0 -> [0, 8*t1-7); t0>0 -> [8*t0-7, 8*t1-7)
+        const size_t g_lo = (t0 == 0) ? 0 : (8 * t0 - 7);
+        const size_t g_hi = 8 * t1 - 7;
+        const size_t s_lo = g_lo - 8 * a;                       // window-output keep range
+        const size_t s_hi = g_hi - 8 * a;
+        // gather window [a,b) into contiguous lat1/lat2 (host), then H2D
+        for (size_t c = 0; c < 128; c++)
+            for (size_t t = 0; t < L; t++)
+                for (size_t h = 0; h < H; h++) {
+                    const size_t src = ((c * T + (a + t)) * H + h) * W;
+                    const size_t d1 = ((c * L + t) * H + h) * TW1;
+                    const size_t d2 = ((c * L + t) * H + h) * TW2;
+                    for (size_t w = 0; w < (size_t)TW1; w++) lat1[d1 + w] = h_lat[src + w];
+                    for (size_t w = 0; w < (size_t)TW2; w++) lat2[d2 + w] = h_lat[src + 14 + w];
+                }
+        cudaMemcpy(d_lat1, lat1.data(), 128 * L * H * TW1 * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_lat2, lat2.data(), 128 * L * H * TW2 * 2, cudaMemcpyHostToDevice);
+        if (vae_video_decode(vw, sc, d_lat1, L, H, TW1, d_out1) != ErrorCode::OK) { std::printf("generate: chunk %zu tile1 decode FAIL\n", t0); return 1; }
+        if (vae_video_decode(vw, sc, d_lat2, L, H, TW2, d_out2) != ErrorCode::OK) { std::printf("generate: chunk %zu tile2 decode FAIL\n", t0); return 1; }
+        const size_t NWC_c = 3 * Tout_w * Hout * Wout;
+        tile_blend_w_gpu(d_out1, d_out2, d_blend, NWC_c, Wout, OW1, OW2, SEAM, FEATHER);
+        if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("generate: chunk %zu tile blend FAIL\n", t0); return 1; }
+        cudaMemcpy(chunk_blend.data(), d_blend, NWC_c * 4, cudaMemcpyDeviceToHost);
+        // assemble interior: chunk_blend [3,Tout_w,Hout,Wout] -> blend [3,Tout,Hout,Wout]
+        for (size_t s = s_lo; s < s_hi; s++) {
+            const size_t g = 8 * a + s;
+            for (size_t c = 0; c < 3; c++)
+                for (size_t px = 0; px < SP; px++)
+                    blend[c * Tout * SP + g * SP + px] = chunk_blend[c * Tout_w * SP + s * SP + px];
+        }
+        std::printf("  decode chunk latent [%zu,%zu) window [%zu,%zu) -> global frames [%zu,%zu)\n",
+                    t0, t1, a, b, g_lo, g_hi);
+    }
     {   // process_output ((x+1)/2 clamp [0,1]) -> rgb24 u8, HWC frame-major
         const std::string fpath = out_dir + "/frames.rgb24";
         FILE* f = std::fopen(fpath.c_str(), "wb");
@@ -5339,7 +5391,29 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
         for (size_t f = 0; f < 64; f++)
             for (size_t t = 0; t < mel_frames; t++)
                 voc_in[(c * 64 + f) * mel_frames + t] = h_mel[(c * mel_frames + t) * 64 + f];
-    const size_t BUFN = 8u * 1024 * 1024, vcn_wt = 13000000, vcn_bt = 2048;
+    // Load vocoders FIRST so the scratch can be sized from the real stage math (below).
+    VocoderW w_base, w_bwe;
+    if (w_base.load(ast) != ErrorCode::OK) { std::printf("generate: vocoder load FAIL\n"); return 1; }
+    if (w_bwe.load_bwe(ast) != ErrorCode::OK) { std::printf("generate: bwe load FAIL\n"); return 1; }
+    // Vocoder scratch holds the largest stage activation [ch, T]; T grows by rate at each of the
+    // NS upsamples. The BWE generator runs on F48 frames and its last stage (FC*T48 = 16*T48)
+    // binds: 16*480480=7.69M fit the old fixed 8M at D=10, but 16*528480=8.46M overflows at
+    // D=11 - same fixed-arena disease as the audio col. Size from the stage loop, floor 8M.
+    auto voc_max_act = [](const VocoderW& w, size_t Tm) -> size_t {
+        const int NS = w.cfg.num_upsamples, IC = w.cfg.init_ch;
+        size_t T = Tm, mx = (size_t)IC * Tm;                 // conv_pre output [IC, Tm]
+        for (int i = 0; i < NS; ++i) {
+            int ch = IC >> (i + 1);
+            T *= (size_t)w.cfg.up_rates[i];
+            size_t need = (size_t)ch * T;
+            if (need > mx) mx = need;
+        }
+        return mx;
+    };
+    size_t BUFN = voc_max_act(w_base, mel_frames);
+    { const size_t bn = voc_max_act(w_bwe, F48); if (bn > BUFN) BUFN = bn; }
+    if (BUFN < (8u * 1024 * 1024)) BUFN = 8u * 1024 * 1024;
+    const size_t vcn_wt = 13000000, vcn_bt = 2048;
     std::vector<uint16_t*> hbuf(16, nullptr);
     VocoderScratch vsc;
     for (int i = 0; i < 16; ++i) {
@@ -5356,9 +5430,6 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
         std::printf("generate: audio io alloc FAIL\n"); return 1;
     }
     cudaMemcpy(d_vocin, voc_in.data(), 128 * mel_frames * 2, cudaMemcpyHostToDevice);
-    VocoderW w_base, w_bwe;
-    if (w_base.load(ast) != ErrorCode::OK) { std::printf("generate: vocoder load FAIL\n"); return 1; }
-    if (w_bwe.load_bwe(ast) != ErrorCode::OK) { std::printf("generate: bwe load FAIL\n"); return 1; }
     if (vocoder_forward(w_base, vsc, d_vocin, 64, (int)mel_frames, d_wav16) != ErrorCode::OK) { std::printf("generate: vocoder_forward FAIL\n"); return 1; }
     if (bwe_mel_forward(w_bwe, vsc, d_wav16, 2, T16, d_mel48) != ErrorCode::OK) { std::printf("generate: bwe_mel FAIL\n"); return 1; }
     if (vocoder_forward(w_bwe, vsc, d_mel48, 64, F48, d_res) != ErrorCode::OK) { std::printf("generate: bwe gen FAIL\n"); return 1; }
