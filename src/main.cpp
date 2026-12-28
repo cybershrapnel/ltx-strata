@@ -4781,7 +4781,7 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
     float *d_x = nullptr, *d_x0 = nullptr, *d_noise = nullptr;
     cudaMalloc((void**)&d_x, NPB * 4); cudaMalloc((void**)&d_x0, NPB * 4); cudaMalloc((void**)&d_noise, NPB * 4);
     std::vector<float> x_init(NPB);
-    ltx::initial_noise_packed_f32(x_init.data(), seed);
+    ltx::initial_noise_packed_f32_sz(x_init.data(), NVB, NA, seed);
     cudaMemcpy(d_x, x_init.data(), NPB * 4, cudaMemcpyHostToDevice);
     std::vector<float> x_h(NPB), x0_h(NPB);
     std::vector<uint16_t> ev_h(4096), ea_h(2048);
@@ -4798,8 +4798,9 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
         for (size_t k = 0; k < NVB; k++) lat_v[k] = ltx::f32_to_bf16_rne(x_h[k]);
         for (size_t k = 0; k < NA; k++) lat_a[k] = ltx::f32_to_bf16_rne(x_h[NVB + k]);
         scm.act.vx = tok_v; scm.act.ax = tok_a;
-        if (dit_patchify_video(lat_v.data(), FB, HB, WB, pvw, pvb, 4096, tok_v, stg, lpv) != 0) return 1;
-        if (dit_patchify_audio(lat_a.data(), (int)Ta, paw, pab, 2048, tok_a, stg, lpaw) != 0) return 1;
+        int rc = 0;
+        if ((rc = dit_patchify_video(lat_v.data(), FB, HB, WB, pvw, pvb, 4096, tok_v, stg, lpv)) != 0) { std::printf("generate: base step %d patchify_video FAIL rc=%d\n", i + 1, rc); return 1; }
+        if ((rc = dit_patchify_audio(lat_a.data(), (int)Ta, paw, pab, 2048, tok_a, stg, lpaw)) != 0) { std::printf("generate: base step %d patchify_audio FAIL rc=%d\n", i + 1, rc); return 1; }
         DitModelCtx ctx;
         ctx.vctx = d_vctx; ctx.actx = d_actx;
         ctx.v_t = { eout[0], 9, TvB };
@@ -4825,8 +4826,8 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
         for (size_t k = 0; k < NA; k++) vpack[NVB + k] = lat_a[k];
         ltx_denoise_f32(x_h.data(), vpack.data(), sig_base[i], x0_h.data(), NPB);
         cudaMemcpy(d_x0, x0_h.data(), NPB * 4, cudaMemcpyHostToDevice);
-        if (ltx_noise_cuda(d_noise, NPB, seed, (uint64_t)i) != 0) return 1;
-        if (ltx_rf_step(d_x, d_x0, d_noise, sig_base[i], sig_base[i + 1], 1.0f, 1.0f, NPB) != 0) return 1;
+        if ((rc = ltx_noise_cuda(d_noise, NPB, seed, (uint64_t)i)) != 0) { std::printf("generate: base step %d noise FAIL rc=%d\n", i + 1, rc); return 1; }
+        if ((rc = ltx_rf_step(d_x, d_x0, d_noise, sig_base[i], sig_base[i + 1], 1.0f, 1.0f, NPB)) != 0) { std::printf("generate: base step %d rf_step FAIL rc=%d\n", i + 1, rc); return 1; }
         std::printf("  base step %d/8 done (%.1f min)\n", i + 1, mins());
     }
     cudaMemcpy(x_h.data(), d_x, NPB * 4, cudaMemcpyDeviceToHost);
@@ -4904,8 +4905,9 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
         for (size_t k = 0; k < NVR; k++) rlat_v[k] = ltx::f32_to_bf16_rne(rx_h[k]);
         for (size_t k = 0; k < NA; k++) rlat_a[k] = ltx::f32_to_bf16_rne(rx_h[NVR + k]);
         scm2.act.vx = rtok_v; scm2.act.ax = rtok_a;
-        if (dit_patchify_video(rlat_v.data(), FR, HR, WR, pvw, pvb, 4096, rtok_v, rstg, lpv) != 0) return 1;
-        if (dit_patchify_audio(rlat_a.data(), (int)Ta, paw, pab, 2048, rtok_a, rstg, lpaw) != 0) return 1;
+        int rc = 0;
+        if ((rc = dit_patchify_video(rlat_v.data(), FR, HR, WR, pvw, pvb, 4096, rtok_v, rstg, lpv)) != 0) { std::printf("generate: refine step %d patchify_video FAIL rc=%d\n", i + 1, rc); return 1; }
+        if ((rc = dit_patchify_audio(rlat_a.data(), (int)Ta, paw, pab, 2048, rtok_a, rstg, lpaw)) != 0) { std::printf("generate: refine step %d patchify_audio FAIL rc=%d\n", i + 1, rc); return 1; }
         DitModelCtx ctx;
         ctx.vctx = d_vctx; ctx.actx = d_actx;
         ctx.v_t = { eout[0], 9, TvR };
@@ -4931,8 +4933,8 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
         for (size_t k = 0; k < NA; k++) rvpack[NVR + k] = rlat_a[k];
         ltx_denoise_f32(rx_h.data(), rvpack.data(), sig_ref[i], rx0_h.data(), NPR);
         cudaMemcpy(rx0, rx0_h.data(), NPR * 4, cudaMemcpyHostToDevice);
-        if (ltx_noise_cuda(rnoise, NPR, seed, (uint64_t)i) != 0) return 1;
-        if (ltx_rf_step(rx, rx0, rnoise, sig_ref[i], sig_ref[i + 1], 1.0f, 1.0f, NPR) != 0) return 1;
+        if ((rc = ltx_noise_cuda(rnoise, NPR, seed, (uint64_t)i)) != 0) { std::printf("generate: refine step %d noise FAIL rc=%d\n", i + 1, rc); return 1; }
+        if ((rc = ltx_rf_step(rx, rx0, rnoise, sig_ref[i], sig_ref[i + 1], 1.0f, 1.0f, NPR)) != 0) { std::printf("generate: refine step %d rf_step FAIL rc=%d\n", i + 1, rc); return 1; }
         cudaMemcpy(rx_h.data(), rx, NPR * 4, cudaMemcpyDeviceToHost);
         std::printf("  refine step %d/3 done (%.1f min)\n", i + 1, mins());
     }
