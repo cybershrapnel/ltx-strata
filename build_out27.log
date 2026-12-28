@@ -1,0 +1,137 @@
+'vswhere.exe' is not recognized as an internal or external command,
+operable program or batch file.
+**********************************************************************
+** Visual Studio 2022 Developer Command Prompt v17.0
+** Copyright (c) 2025 Microsoft Corporation
+**********************************************************************
+[vcvarsall.bat] Environment initialized for: 'x64'
+-- Configuring done (1.7s)
+-- Generating done (0.3s)
+-- Build files have been written to: C:/Users/shrap/ltx-strata/build
+=== CONFIGURE OK ===
+[  4%] Building CXX object CMakeFiles/ltx-strata.dir/src/main.cpp.obj
+main.cpp
+C:\Users\shrap\ltx-strata\src\main.cpp(93): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(275): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(313): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(331): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(355): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(617): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(629): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(640): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(650): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(651): warning C4996: 'fscanf': This function or variable may be unsafe. Consider using fscanf_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(718): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(719): warning C4996: 'fscanf': This function or variable may be unsafe. Consider using fscanf_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(763): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(764): warning C4996: 'fscanf': This function or variable may be unsafe. Consider using fscanf_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(770): warning C4996: 'fscanf': This function or variable may be unsafe. Consider using fscanf_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(829): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(832): warning C4996: 'fscanf': This function or variable may be unsafe. Consider using fscanf_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(1038): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(1040): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(1058): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(1198): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(1270): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(1280): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(1221): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(1502): warning C4244: 'argument': conversion from 'float' to 'uint16_t', possible loss of data
+C:\Users\shrap\ltx-strata\src\main.cpp(1517): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(1590): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(1663): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(1746): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(1760): warning C4189: 'nf': local variable is initialized but not referenced
+C:\Users\shrap\ltx-strata\src\main.cpp(1832): warning C4189: 'rel_res': local variable is initialized but not referenced
+C:\Users\shrap\ltx-strata\src\main.cpp(1760): warning C4189: 'nfft': local variable is initialized but not referenced
+C:\Users\shrap\ltx-strata\src\main.cpp(1894): warning C4267: 'initializing': conversion from 'size_t' to 'int', possible loss of data
+C:\Users\shrap\ltx-strata\src\main.cpp(1970): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(2033): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(2016): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(2117): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(2101): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(2215): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(2340): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(2299): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(2431): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(2434): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(2498): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(2505): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(2476): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(2537): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(2541): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(2812): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(2944): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(2950): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(2912): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(3175): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(3309): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(3398): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(3404): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(3647): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(3690): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(3729): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(3754): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(3776): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(3841): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(3847): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(4153): warning C4996: 'getenv': This function or variable may be unsafe. Consider using _dupenv_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(4158): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(4160): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(4203): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(4453): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(4323): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(4526): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(4703): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(4725): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(5363): warning C4267: 'argument': conversion from 'size_t' to 'int', possible loss of data
+C:\Users\shrap\ltx-strata\src\main.cpp(5365): warning C4267: 'argument': conversion from 'size_t' to 'int', possible loss of data
+C:\Users\shrap\ltx-strata\src\main.cpp(4611): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(4700): warning C4996: 'getenv': This function or variable may be unsafe. Consider using _dupenv_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(4721): warning C4996: 'getenv': This function or variable may be unsafe. Consider using _dupenv_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(5290): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(5373): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(5851): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\main.cpp(5910): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+[  8%] Linking CXX executable ltx-strata.exe
+[100%] Built target ltx-strata
+=== BUILD OK ===
+ltx-strata (Step 4 build)
+  --selftest-arena [auto|12|16|24]   arena contract self-test on real GPU
+  --ktest [file.gguf]                kernel validation battery (dequant/LN/modulate/GEMM)
+  --inspect <file>                   dump safetensors/GGUF summary
+  --dump-names <file> <out.txt>      one tensor name per line (sorted)
+  --dequant <file.gguf> <tensor> <out.f32>   dequantize tensor to fp32 + stats
+  --nvfp4-dequant <file.st> <prefix> <out> [--bf16]  NVFP4 text-encoder weight dequant
+  --kops-test <dir>             run Step5b stateless ops on dir inputs (x/scale/shift/w/g.bf16 + dims.txt)
+  --rope-test <dir>             split-half rope gate on dir inputs (x_sv/x_sa/rot_sv/rot_sa + dims.txt)
+  --attn-test <dir>             attention gate: per-head GEMM+softmax vs torch flash/math refs
+  --bf16gemm-test <dir>         bf16-out GEMM gate vs torch CPU ref (shapes.txt + a_/b_/ref_ files)
+  --ditblock-test <dir> [gguf]  synthetic one-block forward (finite check) + optional resolver check
+  --sched-test <dir> <gguf>     scheduler gate: 8 embedders + ada expand + PE builds (real weights)
+  --act5d-test <dir> <gguf>     5d: block-0 forward on real comfy dumps (dir = build/dump5d)
+  --lora-merge-test <lora>           8d-2 merge-kernel gate (vs host f32 reference)
+  --lora-singles-test <lora> <gguf>  8d-3 single-shot LoRA coverage gate
+  --dump-tensor <file.st> <tensor> <out.bin> raw safetensors tensor bytes
+
+  Generate (end-to-end prompt -> video + audio, ref_ltx23_121f workflow):
+  --generate <gemma3_st> <textproj_st> <prompt_file> <out_dir> <gguf>
+           <ups_st> <video_vae_st> <audio_vae_st> [lora_st] [seed] [duration_s]
+           [img1_st] [str1] [pos1] [img2_st] [str2] [pos2] [img3_st] [str3] [pos3]
+           (pos = first|middle|last; each image pinned into the latent)
+        encoder -> 8-step base -> x2 upscaler -> 3-step refine -> tiled
+        VAE decode -> frames.rgb24 + audio.wav (+ video.mp4 via ffmpeg).
+        121f @ 24fps, 512x768. Env LTX_PE_CHECK=<dump5d> diffs built PEs.
+
+  Desktop app (native window) + optional web interface:
+  (no args)                        open the native desktop GUI window
+  --gui                            same as no-args (native window)
+  --serve [--port N]               headless web instance (no window)
+  --status [--port N]              query a running instance
+  --run <mode> [args...] [--port N]  start a job on a running instance
+  --logs [--port N]                fetch a running instance's job output
+  --stop [--port N]                stop the running job on an instance
+  --help                           show this message
+
+  The native window runs jobs directly. Tick 'Enable web interface' in the
+  window (or use --serve) to also expose the browser console + this CLI.
+=== RUN EXIT: 0 ===

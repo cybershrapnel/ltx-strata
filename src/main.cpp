@@ -4786,14 +4786,15 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
     if (cudaMalloc(&scs.wtile, wtile_n * 2) != cudaSuccess ||
         cudaMalloc(&scs.btile, btile_n * 2) != cudaSuccess ||
         cudaMalloc(&scs.raw, raw_n) != cudaSuccess ||
-        cudaMalloc(&scs.proj, 64 * 256 * 2) != cudaSuccess ||
-        cudaMalloc(&scs.h1, 64 * 4096 * 2) != cudaSuccess) { std::printf("generate: sched scratch FAIL\n"); return 1; }
+        cudaMalloc(&scs.proj, ((size_t)FB * 256 + 256) * 2) != cudaSuccess ||
+        cudaMalloc(&scs.h1, ((size_t)FB * 4096 + 4096) * 2) != cudaSuccess) { std::printf("generate: sched scratch FAIL\n"); return 1; }
     scs.wtile_elems = wtile_n; scs.btile_elems = btile_n; scs.raw_bytes = raw_n;
-    scs.proj_elems = 64 * 256; scs.h1_elems = 64 * 4096;
+    scs.proj_elems = (size_t)FB * 256 + 256; scs.h1_elems = (size_t)FB * 4096 + 4096;   // per-frame embedder headroom
     uint16_t* eemb[8] = {}; uint16_t* eout[8] = {};
     for (int i = 0; i < 8; i++) {
-        if (cudaMalloc((void**)&eemb[i], edim[i] * 2) != cudaSuccess ||
-            cudaMalloc((void**)&eout[i], ecoeff[i] * edim[i] * 2) != cudaSuccess) return 1;
+        const size_t rows = (i == 0 || i == 4 || i == 6) ? (size_t)FB : 1;   // video embedders: FB per-frame rows
+        if (cudaMalloc((void**)&eemb[i], rows * edim[i] * 2) != cudaSuccess ||
+            cudaMalloc((void**)&eout[i], rows * ecoeff[i] * edim[i] * 2) != cudaSuccess) return 1;
     }
     // ---- video VAE per-channel stats ----
     SafetensorsFile vst;
@@ -4974,6 +4975,15 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
         std::printf("generate: I2V encode OK: %zu pin(s), base latent %zux%zu, refine %zux%zu (%.1f min)\n",
                     img_pins.size(), (size_t)HB, (size_t)WB, HBx, WBx, mins());
     }
+    // Per-frame denoise mask (production noise_mask parity): 1.0 = free (fully denoised),
+    // pin.mask = 1-strength on pinned frames. It multiplies into the timestep (process_timestep,
+    // model_base.py:1305-1312) so a pinned frame is projected at t=(1-strength)*sigma -- the clean
+    // anchor the model continues FROM -- instead of the full sigma. Without this the model sees the
+    // pinned frame as just another noisy frame and ignores it ("image flashes for 2-3 frames").
+    std::vector<float> mask_v((size_t)FB, 1.0f);
+    for (const auto& pin : img_pins)
+        if (pin.lidx < (size_t)FB) mask_v[pin.lidx] = pin.mask;
+    const bool pf_ts = !img_pins.empty();   // per-frame timestep only when image conditioning exists
 
     // ================= PHASE 1: base sampler (8 steps) =================
     std::printf("generate: PHASE 1 base sampler, 8 steps, Tv=%zu (%.1f min)\n", TvB, mins());
@@ -4996,10 +5006,22 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
     std::vector<uint16_t> ov_h(TvB * 128), oa_h(Ta * 128);
     for (int i = 0; i < 8; i++) {
         float t_scaled = sig_base[i] * 1000.0f;
-        for (int e = 0; e < 8; e++)
-            if (adaln_single_run(singles[e], edim[e], ecoeff[e], &t_scaled, 1, eemb[e], eout[e], scs)
+        // Per-frame video timestep (av_model.py:753-770 CompressedTimestep per-frame): pinned frames
+        // get t=(1-strength)*sigma, free frames t=sigma. Video embedders (0 v_t, 4 av_sv, 6 av_a2v)
+        // run per-frame N=FB; audio (1,5,7) + prompt (2,3) stay scalar. T2V (no pins): scalar, unchanged.
+        std::vector<float> t_frames(FB);
+        for (int f = 0; f < FB; f++) t_frames[f] = t_scaled * mask_v[f];
+        for (int e = 0; e < 8; e++) {
+            const bool vpf = pf_ts && (e == 0 || e == 4 || e == 6);
+            if (adaln_single_run(singles[e], edim[e], ecoeff[e], vpf ? t_frames.data() : &t_scaled,
+                                 vpf ? (size_t)FB : 1, eemb[e], eout[e], scs)
                 != ErrorCode::OK) { std::printf("generate: embedder %d step %d FAIL\n", e, i); return 1; }
-        cudaMemcpy(ev_h.data(), eemb[0], 4096 * 2, cudaMemcpyDeviceToHost);
+        }
+        // Output-path video emb: a FREE frame's embedding (t=sigma) so free-frame tokens get correct
+        // modulation; pinned-frame outputs are overwritten by the pin blend anyway. T2V: frame 0.
+        size_t ev_row = 0;
+        if (pf_ts) for (size_t f = 0; f < (size_t)FB; f++) if (mask_v[f] > 0.5f) { ev_row = f; break; }
+        cudaMemcpy(ev_h.data(), eemb[0] + ev_row * edim[0], 4096 * 2, cudaMemcpyDeviceToHost);
         cudaMemcpy(ea_h.data(), eemb[1], 2048 * 2, cudaMemcpyDeviceToHost);
         cudaMemcpy(x_h.data(), d_x, NPB * 4, cudaMemcpyDeviceToHost);
         for (const auto& pin : img_pins) {   // KSamplerX0Inpaint parity: blend each pinned latent frame
@@ -5019,12 +5041,13 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
         if ((rc = dit_patchify_audio(lat_a.data(), (int)Ta, paw, pab, 2048, tok_a, stg, lpaw)) != 0) { std::printf("generate: base step %d patchify_audio FAIL rc=%d\n", i + 1, rc); return 1; }
         DitModelCtx ctx;
         ctx.vctx = d_vctx; ctx.actx = d_actx;
-        ctx.v_t = { eout[0], 9, TvB };
+        const size_t ppf_v = pf_ts ? TvB / (size_t)FB : TvB;   // per-frame: tokens per latent frame
+        ctx.v_t = { eout[0], 9, ppf_v };
         ctx.a_t = { eout[1], 9, Ta };
         ctx.v_pt = { eout[2], 2, Tp_v };
         ctx.a_pt = { eout[3], 2, Tp_a };
-        ctx.av_sv = { eout[4], 4, TvB };
-        ctx.av_a2v = { eout[6], 1, TvB };
+        ctx.av_sv = { eout[4], 4, ppf_v };
+        ctx.av_a2v = { eout[6], 1, ppf_v };
         ctx.av_ss = { eout[5], 4, Ta };
         ctx.av_v2a = { eout[7], 1, Ta };
         ctx.v_pe = d_vpe; ctx.a_pe = d_ape; ctx.v_cross_pe = d_xvp; ctx.a_cross_pe = d_xap;
@@ -5125,10 +5148,17 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
     std::vector<uint16_t> rov_h(TvR * 128), roa_h(Ta * 128);
     for (int i = 0; i < 3; i++) {
         float t_scaled = sig_ref[i] * 1000.0f;
-        for (int e = 0; e < 8; e++)
-            if (adaln_single_run(singles[e], edim[e], ecoeff[e], &t_scaled, 1, eemb[e], eout[e], scs)
+        std::vector<float> t_frames(FB);
+        for (int f = 0; f < FB; f++) t_frames[f] = t_scaled * mask_v[f];
+        for (int e = 0; e < 8; e++) {
+            const bool vpf = pf_ts && (e == 0 || e == 4 || e == 6);
+            if (adaln_single_run(singles[e], edim[e], ecoeff[e], vpf ? t_frames.data() : &t_scaled,
+                                 vpf ? (size_t)FB : 1, eemb[e], eout[e], scs)
                 != ErrorCode::OK) { std::printf("generate: embedder %d rstep %d FAIL\n", e, i); return 1; }
-        cudaMemcpy(ev_h.data(), eemb[0], 4096 * 2, cudaMemcpyDeviceToHost);
+        }
+        size_t ev_row = 0;
+        if (pf_ts) for (size_t f = 0; f < (size_t)FB; f++) if (mask_v[f] > 0.5f) { ev_row = f; break; }
+        cudaMemcpy(ev_h.data(), eemb[0] + ev_row * edim[0], 4096 * 2, cudaMemcpyDeviceToHost);
         cudaMemcpy(ea_h.data(), eemb[1], 2048 * 2, cudaMemcpyDeviceToHost);
         cudaMemcpy(rx_h.data(), rx, NPR * 4, cudaMemcpyDeviceToHost);
         for (const auto& pin : img_pins) {   // refine stage: full-res encode pins (second Inplace parity)
@@ -5148,12 +5178,13 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
         if ((rc = dit_patchify_audio(rlat_a.data(), (int)Ta, paw, pab, 2048, rtok_a, rstg, lpaw)) != 0) { std::printf("generate: refine step %d patchify_audio FAIL rc=%d\n", i + 1, rc); return 1; }
         DitModelCtx ctx;
         ctx.vctx = d_vctx; ctx.actx = d_actx;
-        ctx.v_t = { eout[0], 9, TvR };
+        const size_t ppf_r = pf_ts ? TvR / (size_t)FB : TvR;   // per-frame: tokens per latent frame
+        ctx.v_t = { eout[0], 9, ppf_r };
         ctx.a_t = { eout[1], 9, Ta };
         ctx.v_pt = { eout[2], 2, Tp_v };
         ctx.a_pt = { eout[3], 2, Tp_a };
-        ctx.av_sv = { eout[4], 4, TvR };
-        ctx.av_a2v = { eout[6], 1, TvR };
+        ctx.av_sv = { eout[4], 4, ppf_r };
+        ctx.av_a2v = { eout[6], 1, ppf_r };
         ctx.av_ss = { eout[5], 4, Ta };
         ctx.av_v2a = { eout[7], 1, Ta };
         ctx.v_pe = d_vpeR; ctx.a_pe = d_apeR; ctx.v_cross_pe = d_xvpR; ctx.a_cross_pe = d_xapR;
