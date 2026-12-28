@@ -143,6 +143,7 @@ enum {
 
 HWND g_hMode, g_hPrompt, g_hNeg, g_hSeed, g_hDur, g_hRun, g_hStop, g_hOpenOut, g_hLog, g_hStatus;
 HWND g_hPgGen = nullptr, g_hPgOpt = nullptr, g_hTogGen = nullptr, g_hTogOpt = nullptr;
+HWND g_hMain = nullptr;   // main window: page controls forward WM_COMMAND here
 HWND g_hWebChk, g_hWebPort, g_hSave;
 HWND g_hOpt[IDC_OPT_N];
 HFONT g_gui_font = nullptr, g_mono_font = nullptr, g_big_font = nullptr;
@@ -367,9 +368,24 @@ bool gui_drawitem(LPDRAWITEMSTRUCT di) {
     COLORREF fill, text, border;
     if (id == IDC_PG_GEN || id == IDC_PG_OPT) {
         bool sel = (id == IDC_PG_GEN) == (g_page == 0);
-        fill   = sel ? RGB(50, 56, 68) : RGB(33, 36, 43);
-        text   = sel ? RGB(240, 243, 248) : RGB(150, 156, 168);
-        border = sel ? RGB(37, 99, 235) : RGB(58, 63, 74);
+        if (sel) {
+            // Tab look (not a button): page-colored fill + accent underline,
+            // no border — reads as "you are on this page", never as an action.
+            RECT r = di->rcItem;
+            HBRUSH b = CreateSolidBrush(RGB(28, 30, 36));
+            FillRect(di->hDC, &r, b); DeleteObject(b);
+            RECT acc{ r.left, r.bottom - 3, r.right, r.bottom };
+            HBRUSH ab = CreateSolidBrush(RGB(37, 99, 235));
+            FillRect(di->hDC, &acc, ab); DeleteObject(ab);
+            SetBkMode(di->hDC, TRANSPARENT);
+            SetTextColor(di->hDC, RGB(240, 243, 248));
+            char t2[80]; GetWindowTextA((HWND)di->hwndItem, t2, 80);
+            DrawTextA(di->hDC, t2, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            return true;
+        }
+        fill   = RGB(33, 36, 43);
+        text   = RGB(150, 156, 168);
+        border = RGB(58, 63, 74);
     } else if (id == IDC_RUN) {
         fill   = disabled ? RGB(38, 41, 48) : (pressed ? RGB(29, 78, 216) : RGB(37, 99, 235));
         text   = disabled ? RGB(110, 115, 125) : RGB(255, 255, 255);
@@ -484,6 +500,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 // goes to the direct parent, which is the page, not the main window).
 LRESULT CALLBACK PageProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
+    case WM_COMMAND:
+        // Clicks/notifications from controls ON THIS PAGE belong to the main
+        // window's WndProc: WM_COMMAND goes to the control's DIRECT parent, so
+        // without this forward every page-resident button is dead.
+        if (g_hMain) return SendMessageA(g_hMain, m, w, l);
+        break;
     case WM_CTLCOLORSTATIC: {
         HDC dc = (HDC)w;
         if ((HWND)l == g_hLog) {
@@ -674,6 +696,7 @@ int win_gui_run() {
                     rc.right - rc.left, rc.bottom - rc.top,
                     nullptr, nullptr, GetModuleHandleA(nullptr), nullptr);
     if (!hwnd) return 1;
+    g_hMain = hwnd;
 
     create_controls(hwnd);
     ShowWindow(hwnd, SW_SHOW);
