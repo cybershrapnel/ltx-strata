@@ -1,6 +1,6 @@
 # ltx-strata — Status & Handoff
 
-_Last updated: 2026-12-26. Decision: **SHIP IT** (Option 1). Bug hunt stood down by owner._
+_Last updated: 2026-12-28. `--generate` VERIFIED vs production; GUI rev 3 (dark theme, Options page, duration field) shipped; duration parameterization verified (D=5 bit-identical to the reference run, D=3 end-to-end coherent). Bug hunt stood down by owner._
 
 ## What this is
 `ltx-strata.exe` — a standalone, zero-Python C++/CUDA inference engine for the
@@ -139,28 +139,31 @@ Pipeline: `--pipe-test <d5> <d6> <gguf> <ups_st> <vae_st> [lora]`,
 `--refine-test`, `--ups-test`, `--handoff-test`, `--decode-test`, `--rng-refine-test`.
 Inspect: `--inspect`, `--dump-names`, `--dequant`, `--dump-tensor`, `--nvfp4-dequant`.
 
-## Desktop app — native window primary, web optional (2026-12-26, rev 2)
-Owner feedback on rev 1 (web-only console): confusing ("what does mode on the
-first line mean?"), wanted a **real C++ Windows interface**, and the web
-interface should be **optional**. Rev 2 delivers that.
+## Desktop app — native window primary, web optional (2026-12-28, rev 3)
+Rev 2 was rejected by the owner ("crappy white ui", no prompt field, model
+paths not on an options page). Rev 3 is the accepted shape — screenshot-verified:
 
-- **No args** (double-click) or `--gui` → **native Win32 window** (primary).
-  `src/win_gui.cpp` + `include/win_gui.hpp`. Friendly labeled form: an
-  **Operation** dropdown (Generate video ±LoRA, self-test, kernels, inspect),
-  labeled input fields prefilled with the real J: model paths, **Run/Stop**
-  buttons, a live **Output** log pane, and a status line. No CLI jargon.
-- **Web interface is optional**: a **"Enable web interface"** checkbox (+ port
-  field) in the window starts/stops the embedded HTTP server on demand
-  (`web_server_start/stop` in `server.cpp`). Off by default.
-- **`--serve [--port N]`** → headless web instance (no window), for the browser
-  console + CLI client without the GUI.
-- **Existing flags** → headless, unchanged. **CLI client** (`--status`, `--run`,
-  `--logs`, `--stop`) talks to a running web instance.
-
-The native window runs jobs as child processes itself (same capture approach as
-the web server); `FreeConsole()` on launch so double-clicking shows only the
-window. Verified: builds clean, window opens with title "ltx-strata - LTX-Video
-2.3 Engine" and stays responsive.
+- **No args** (double-click) or `--gui` → **native Win32 window**, dark theme,
+  owner-drawn buttons/checkbox/page toggles. `src/win_gui.cpp`.
+- **Generate page**: mode combo (T2V / I2V / V2V / A2V / Last-frame / Mid-frame
+  — only T2V runs; the rest are engine work items and say so in the log),
+  prompt + negative prompt fields (persisted to `gui_prompt.txt` /
+  `gui_negative.txt`), seed, **Duration (sec)** (integer D 1..30 →
+  frames=24D+1, FB=3D+1, Ta=25D+1, mel=100D+1; D=5 bit-identical to the
+  verified reference, D=3 verified end-to-end), live **streaming** log
+  (engine stdout `_IONBF`), Generate/Stop/Open-output buttons.
+- **Options page**: every model path + output folder (persisted to
+  `gui_config.ini`; defaults = the J: model files), optional web-interface
+  checkbox + port (off by default), Save settings. Run validates that the
+  model files exist and lists any missing ones in the log.
+- Win32 pitfalls hit & fixed: `WM_DRAWITEM` goes to the control's **direct
+  parent** (page-resident owner-drawn buttons need routing there — shared
+  `gui_drawitem()`); MSVC `setvbuf(NULL,…)` fastfails (0xC0000409) and
+  `_IOLBF` didn't flush per-line → `_IONBF` with a valid static buffer.
+- A running GUI **locks `build\ltx-strata.exe`** — close it before rebuilding.
+- **`--serve [--port N]`** → headless web instance; **existing flags** unchanged;
+  **CLI client** (`--status`, `--run`, `--logs`, `--stop`) talks to a running
+  web instance. Jobs run as child processes; `FreeConsole()` on launch.
 
 ### Rev 1 (web console) — still present, now secondary
 `src/server.cpp` serves a dark-theme single-page console + JSON API
