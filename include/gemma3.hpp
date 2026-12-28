@@ -77,7 +77,10 @@ void gemma3_free(Gemma3Weights& w);
 // (device) — the 49 layer taps the DualLinearProjection consumes. Exact tap
 // order (embedding / per-layer / final-norm) is pinned against ComfyUI's
 // v_context during bring-up. Caller provides device scratch.
+// pad_start: index of the first REAL token (left-pad rows are [0, pad_start)).
+//   Keys j < pad_start are masked out of attention (comfy masks pad tokens via
+//   attention_mask; lt.py trims to sum(mask)). 0 = no padding (pure causal).
 Gemma3Status gemma3_forward(const Gemma3Weights& w, const int32_t* tokens, int S,
-                            uint16_t* hidden_out, cudaStream_t stream = 0);
+                            uint16_t* hidden_out, cudaStream_t stream = 0, int pad_start = 0);
 
 } // namespace ltx_strata

@@ -1923,10 +1923,12 @@ struct EncodedContext {
     std::vector<uint16_t> v_ctx;  // [S, 4096] host bf16
     std::vector<uint16_t> a_ctx;  // [S, 2048] host bf16
     int S = 0;
+    int S_real = 0;  // token count before padding (real tokens occupy the last S_real rows)
 };
 bool encode_prompt_to_context(const std::string& gemma3_st, const std::string& textproj_st,
                               const std::string& prompt, bool chat_template,
-                              EncodedContext& out, std::string* err) {
+                              EncodedContext& out, std::string* err, int pad_to = 0,
+                              const std::string& dump_hidden_path = "") {
     SafetensorsFile gst;
     if (gst.open(gemma3_st) != ErrorCode::OK) { if (err) *err = "gemma3 open FAIL"; return false; }
     Gemma3Weights gw;
@@ -1938,14 +1940,32 @@ bool encode_prompt_to_context(const std::string& gemma3_st, const std::string& t
     Gemma3Tokenizer tok;
     if (!tok.load(gst, err)) { gemma3_free(gw); return false; }
     std::vector<int32_t> tokens = tok.encode(prompt, chat_template);
+    out.S_real = (int)tokens.size();
+    // ComfyUI gemma3: min_length=1024, pad_left=True, pad_token=0 -> left-pad with id 0.
+    if (pad_to > 0 && (int)tokens.size() < pad_to)
+        tokens.insert(tokens.begin(), (size_t)(pad_to - tokens.size()), 0);
     int S = (int)tokens.size();
     out.S = S;
     if (lt_init_workspace(64ull * 1024 * 1024) != KernelStatus::OK) { if (err) *err = "lt ws FAIL"; gemma3_free(gw); return false; }
 
     uint16_t* d_hidden = nullptr;
     cudaMalloc(&d_hidden, (size_t)49 * S * gw.hidden * 2);
-    bool ok = (gemma3_forward(gw, tokens.data(), S, d_hidden, 0) == Gemma3Status::OK);
+    int pad_start = S - out.S_real;  // first real token; left-pad rows are [0, pad_start)
+    if (pad_start < 0) pad_start = 0;
+    bool ok = (gemma3_forward(gw, tokens.data(), S, d_hidden, 0, pad_start) == Gemma3Status::OK);
     if (!ok && err) *err = "gemma3 fwd FAIL";
+    if (ok && !dump_hidden_path.empty()) {
+        std::vector<uint16_t> hid((size_t)49 * S * gw.hidden);
+        cudaMemcpy(hid.data(), d_hidden, hid.size() * 2, cudaMemcpyDeviceToHost);
+        FILE* df = std::fopen(dump_hidden_path.c_str(), "wb");
+        if (df) {
+            std::fwrite(hid.data(), 2, hid.size(), df);
+            std::fclose(df);
+            std::printf("dump: hidden [49,%d,%d] -> %s\n", S, gw.hidden, dump_hidden_path.c_str());
+        } else {
+            std::printf("dump: cannot write %s\n", dump_hidden_path.c_str());
+        }
+    }
 
     uint16_t *d_wv=nullptr,*d_bv=nullptr,*d_wa=nullptr,*d_ba=nullptr;
     uint16_t *d_video=nullptr,*d_audio=nullptr,*d_aggv=nullptr,*d_agga=nullptr; float* d_rstd=nullptr;
@@ -1973,6 +1993,126 @@ bool encode_prompt_to_context(const std::string& gemma3_st, const std::string& t
     cudaFree(d_hidden);
     gemma3_free(gw);
     return ok;
+}
+
+// --gemma3-parity: encode the reference prompt (exact bytes from a file), left-pad
+// to 1024, run the full encoder, and diff v_context/a_context against the production
+// dump5d capture. Decisive gate for the front half: proves the C++ encoder reproduces
+// what ComfyUI fed the DiT.
+int gemma3_parity_cmd(const std::string& gemma3_st, const std::string& textproj_st,
+                      const std::string& prompt_file, const std::string& dump_dir) {
+    std::string prompt;
+    {
+        FILE* f = std::fopen(prompt_file.c_str(), "rb");
+        if (!f) { std::printf("parity: cannot open prompt file %s\n", prompt_file.c_str()); return 1; }
+        char buf[4096]; size_t n;
+        while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) prompt.append(buf, n);
+        std::fclose(f);
+    }
+    std::printf("parity: prompt %zu bytes\n", prompt.size());
+
+    EncodedContext ctx;
+    std::string err;
+    if (!encode_prompt_to_context(gemma3_st, textproj_st, prompt, false, ctx, &err, 1024)) {
+        std::printf("parity: encode FAIL: %s\n", err.c_str());
+        return 1;
+    }
+    std::printf("parity: encoded S=%d v_ctx=%zu a_ctx=%zu\n", ctx.S, ctx.v_ctx.size(), ctx.a_ctx.size());
+
+    auto load_u16 = [&](const std::string& path, std::vector<uint16_t>& out) -> bool {
+        FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) return false;
+        std::fseek(f, 0, SEEK_END); long sz = std::ftell(f); std::fseek(f, 0, SEEK_SET);
+        out.resize((size_t)sz / 2);
+        size_t rd = (out.empty()) ? 0 : std::fread(out.data(), 2, out.size(), f);
+        std::fclose(f);
+        return rd == out.size() && !out.empty();
+    };
+    std::vector<uint16_t> ref_v, ref_a;
+    if (!load_u16(dump_dir + "/v_context.u16", ref_v)) { std::printf("parity: no v_context.u16 in %s\n", dump_dir.c_str()); return 1; }
+    if (!load_u16(dump_dir + "/a_context.u16", ref_a)) { std::printf("parity: no a_context.u16 in %s\n", dump_dir.c_str()); return 1; }
+    std::printf("parity: dump v=%zu a=%zu\n", ref_v.size(), ref_a.size());
+
+    int Sr = ctx.S_real, S = ctx.S;
+    std::printf("parity: S=%d S_real=%d pad_rows=%d real_rows=[%d,%d)\n", S, Sr, S - Sr, S - Sr, S);
+    // bf16 -> f32 by BIT REINTERPRETATION (bf16 is the top 16 bits of f32).
+    auto bf = [](uint16_t u) {
+        uint32_t bits = ((uint32_t)u) << 16;
+        float f; std::memcpy(&f, &bits, sizeof(f));
+        return f;
+    };
+    for (int r = 0; r < 2; ++r) {
+        int row = (r == 0) ? 0 : S - 1;
+        std::printf("parity: v row %4d mine:", row);
+        for (int c = 0; c < 4; ++c) std::printf(" %.4f", bf(ctx.v_ctx[(size_t)row * 4096 + c]));
+        std::printf(" | dump:");
+        for (int c = 0; c < 4; ++c) std::printf(" %.4f", bf(ref_v[(size_t)row * 4096 + c]));
+        std::printf("\n");
+    }
+    auto cmp_rows = [&](const std::vector<uint16_t>& mine, const std::vector<uint16_t>& ref,
+                        int D, int r0, int r1, const char* name) -> double {
+        size_t n = (size_t)(r1 - r0) * (size_t)D;
+        if (n == 0) return 0.0;
+        size_t off = (size_t)r0 * (size_t)D;
+        size_t bitexact = 0;
+        double se = 0.0, sr = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            uint16_t a = mine[off + i], b = ref[off + i];
+            if (a == b) ++bitexact;
+            double df = (double)bf(a) - (double)bf(b);
+            se += df * df;
+            sr += (double)bf(b) * (double)bf(b);
+        }
+        double relL2 = std::sqrt(se / (sr + 1e-30));
+        std::printf("parity: %-10s rows[%4d,%4d) bitexact=%6.2f%% relL2=%.4e\n",
+                    name, r0, r1, 100.0 * (double)bitexact / (double)n, relL2);
+        return relL2;
+    };
+    double rv = cmp_rows(ctx.v_ctx, ref_v, 4096, 0, S, "v ALL");
+    if (S - Sr > 0) cmp_rows(ctx.v_ctx, ref_v, 4096, 0, S - Sr, "v PAD");
+    cmp_rows(ctx.v_ctx, ref_v, 4096, S - Sr, S, "v REAL");
+    double ra = cmp_rows(ctx.a_ctx, ref_a, 2048, 0, S, "a ALL");
+    if (S - Sr > 0) cmp_rows(ctx.a_ctx, ref_a, 2048, 0, S - Sr, "a PAD");
+    cmp_rows(ctx.a_ctx, ref_a, 2048, S - Sr, S, "a REAL");
+
+    bool ok = (rv <= 5e-2 && ra <= 5e-2);
+    std::printf("GEMMA3 PARITY: %s (v=%.4e a=%.4e)\n", ok ? "PASS" : "FAIL", rv, ra);
+    return ok ? 0 : 1;
+}
+
+// --gemma3-dump-hidden: run the C++ encoder on the reference prompt and dump the raw
+// 49-tap hidden states ([49,S,3840] bf16) so they can be diffed against the production
+// dump (scratch/prod_hidden/hidden*.u16). Isolates the core forward math from the
+// projection/mask layers. Usage: --gemma3-dump-hidden <gemma3_st> <textproj_st> <prompt_file> <out.u16>
+int gemma3_dump_hidden_cmd(const std::string& gemma3_st, const std::string& textproj_st,
+                           const std::string& prompt_file, const std::string& out_path) {
+    std::string prompt;
+    {
+        FILE* f = std::fopen(prompt_file.c_str(), "rb");
+        if (!f) { std::printf("dump: cannot open prompt file %s\n", prompt_file.c_str()); return 1; }
+        char buf[4096]; size_t n;
+        while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) prompt.append(buf, n);
+        std::fclose(f);
+    }
+    std::printf("dump: prompt %zu bytes\n", prompt.size());
+    EncodedContext ctx;
+    std::string err;
+    if (!encode_prompt_to_context(gemma3_st, textproj_st, prompt, false, ctx, &err, 1024, out_path)) {
+        std::printf("dump: encode FAIL: %s\n", err.c_str());
+        return 1;
+    }
+    // Also save the projected contexts ([S,4096]/[S,2048] bf16) so the projection
+    // can be verified against the production ground truth (gt_*_context.f32).
+    auto save_u16 = [&](const std::string& path, const std::vector<uint16_t>& v) {
+        FILE* f = std::fopen(path.c_str(), "wb");
+        if (f) { std::fwrite(v.data(), 2, v.size(), f); std::fclose(f);
+                 std::printf("dump: saved %s (%zu elems)\n", path.c_str(), v.size()); }
+        else std::printf("dump: cannot write %s\n", path.c_str());
+    };
+    save_u16(out_path + ".vctx.u16", ctx.v_ctx);
+    save_u16(out_path + ".actx.u16", ctx.a_ctx);
+    std::printf("DUMP HIDDEN: OK (S=%d S_real=%d)\n", ctx.S, ctx.S_real);
+    return 0;
 }
 
 int gemma3_e2e_test_cmd(const std::string& gemma3_st_path, const std::string& textproj_st_path, const std::string& prompt, bool chat_template) {
@@ -4672,6 +4812,10 @@ int main(int argc, char** argv) {
         bool chat_tpl = (argc > 5) && (std::string(argv[5]) == "1" || std::string(argv[5]) == "true");
         return gemma3_e2e_test_cmd(argv[2], argv[3], argv[4], chat_tpl);
     }
+    if (mode == "--gemma3-parity" && argc > 5)
+        return gemma3_parity_cmd(argv[2], argv[3], argv[4], argv[5]);
+    if (mode == "--gemma3-dump-hidden" && argc > 5)
+        return gemma3_dump_hidden_cmd(argv[2], argv[3], argv[4], argv[5]);
     if (mode == "--tokenizer-test" && argc > 3)
         return tokenizer_test_cmd(argv[2], argv[3]);
     if (mode == "--textproj-test" && argc > 3)

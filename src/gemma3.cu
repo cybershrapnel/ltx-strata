@@ -55,52 +55,51 @@ __global__ void gemma3_gqa_attention_kernel(const uint16_t* __restrict__ q,
                                             const uint16_t* __restrict__ k,
                                             const uint16_t* __restrict__ v,
                                             uint16_t* __restrict__ out,
-                                            int S, int sliding_window) {
+                                            int S, int sliding_window, int pad_start) {
     const int NH = 16, NKV = 8, HD = 256;
     int h = blockIdx.x;                 // query head 0..15
-    int kv = h / (NH / NKV);            // GQA: h -> h/2
-    const float scale = rsqrtf((float)HD);
+    int kv = h / (NH / NKV);            // GQA: h -> h/2 (matches SDPA enable_gqa repeat)
+    const float scale = rsqrtf((float)HD);  // 1/sqrt(head_dim), matches SDPA
 
-    extern __shared__ float sh[];       // scores [S, S]
-    float* scores = sh;
+    // ONE row of scores [S] is enough: each query row's softmax is independent and
+    // rows are processed sequentially below. (A previous version allocated S*S floats
+    // = 4 MB of dynamic shared memory, which exceeds any GPU's per-block limit and
+    // made the launch fail SILENTLY — no cudaFuncSetAttribute opt-in, no error check.)
+    extern __shared__ float scores[];   // [S]
 
     int tid = threadIdx.x;
-    // Load this query head's q rows and the kv head's k/v into shared as f32.
-    // q row s: q[s*NH*HD + h*HD + d]; k/v row s: k[s*NKV*HD + kv*HD + d].
-    // We recompute scores row-by-row to bound shared memory to S*S floats.
     for (int i = 0; i < S; i++) {
-        // q_i [HD]
+        // q row i for head h (read straight from global; L1/L2 caches it across j).
         const uint16_t* qp = q + (size_t)i * NH * HD + (size_t)h * HD;
-        float qloc[HD];
-        #pragma unroll
-        for (int d = 0; d < HD; d++) qloc[d] = d_bf16_to_f32(qp[d]);
-        // scores[i, j] for j in 0..S-1
+        // scores[j] for j in 0..S-1, parallel over j.
         for (int j = tid; j < S; j += blockDim.x) {
-            bool ok = (j <= i);
+            // causal (j<=i) AND key is a real token (j>=pad_start): comfy masks the
+            // left-pad tokens out of attention via attention_mask (llama.py:1097).
+            bool ok = (j <= i) && (j >= pad_start);
             if (sliding_window > 0 && S > sliding_window) ok = ok && (j >= i - sliding_window);
-            if (!ok) { scores[(size_t)i * S + j] = -1e30f; continue; }
+            if (!ok) { scores[j] = -1e30f; continue; }
             const uint16_t* kp = k + (size_t)j * NKV * HD + (size_t)kv * HD;
             float acc = 0.f;
             #pragma unroll
-            for (int d = 0; d < HD; d++) acc += qloc[d] * d_bf16_to_f32(kp[d]);
-            scores[(size_t)i * S + j] = acc * scale;
+            for (int d = 0; d < HD; d++) acc += d_bf16_to_f32(qp[d]) * d_bf16_to_f32(kp[d]);
+            scores[j] = acc * scale;
         }
         __syncthreads();
-        // softmax over row i
+        // softmax over the row (single thread; S=1024 -> cheap vs the dot products)
         if (tid == 0) {
             float mx = -1e30f;
-            for (int j = 0; j < S; j++) mx = fmaxf(mx, scores[(size_t)i * S + j]);
+            for (int j = 0; j < S; j++) mx = fmaxf(mx, scores[j]);
             float sum = 0.f;
-            for (int j = 0; j < S; j++) { scores[(size_t)i * S + j] = __expf(scores[(size_t)i * S + j] - mx); sum += scores[(size_t)i * S + j]; }
+            for (int j = 0; j < S; j++) { scores[j] = __expf(scores[j] - mx); sum += scores[j]; }
             float inv = (sum > 0.f) ? (1.f / sum) : 0.f;
-            for (int j = 0; j < S; j++) scores[(size_t)i * S + j] *= inv;
+            for (int j = 0; j < S; j++) scores[j] *= inv;
         }
         __syncthreads();
-        // out[i, h, :] = sum_j P[i,j] * v[j, kv, :]
+        // out[i, h, :] = sum_j P[j] * v[j, kv, :]
         for (int d = tid; d < HD; d += blockDim.x) {
             float acc = 0.f;
             for (int j = 0; j < S; j++) {
-                float p = scores[(size_t)i * S + j];
+                float p = scores[j];
                 if (p != 0.f) acc += p * d_bf16_to_f32(v[(size_t)j * NKV * HD + (size_t)kv * HD + d]);
             }
             out[(size_t)i * NH * HD + (size_t)h * HD + d] = d_f32_to_bf16(acc);
@@ -167,7 +166,7 @@ static bool lin_fwd(const uint16_t* w_host, size_t w_n,  // true = error
 }
 
 Gemma3Status gemma3_forward(const Gemma3Weights& w, const int32_t* tokens, int S,
-                            uint16_t* hidden_out, cudaStream_t stream) {
+                            uint16_t* hidden_out, cudaStream_t stream, int pad_start) {
     if (S <= 0 || !tokens || !hidden_out) return Gemma3Status::ERR_ARG;
     const int H = w.hidden, I = w.intermediate, NL = w.n_layers;
     const int NH = w.n_heads, NKV = w.n_kv_heads, HD = w.head_dim;
@@ -239,7 +238,7 @@ Gemma3Status gemma3_forward(const Gemma3Weights& w, const int32_t* tokens, int S
     // We stream each linear's host bf16 weight straight through lin_fwd (malloc/copy/free
     // inside), which keeps device peak low. zero_bias sized for the largest N (QO).
 
-    size_t shmem = (size_t)S * S * sizeof(float);
+    size_t shmem = (size_t)S * sizeof(float);  // ONE row of scores (was S*S = 4 MB -> silent launch failure)
     for (int i = 0; i < NL; i++) {
         const Gemma3LayerW& L = w.layers[i];
         // tap i = x BEFORE layer i
@@ -265,9 +264,14 @@ Gemma3Status gemma3_forward(const Gemma3Weights& w, const int32_t* tokens, int S
             rope_split_half_bf16_gpu(k, rk, tk, (size_t)S*NKV, HD);
             cudaMemcpy(k, tk, (size_t)S*KVO*2, cudaMemcpyDeviceToDevice); cudaFree(tk);
         }
-        // GQA causal attention
+        // GQA causal attention (+ pad-key mask)
         gemma3_gqa_attention_kernel<<<NH, 256, shmem, stream>>>(q, k, v, attn, S,
-            (L.sliding_window > 0) ? L.sliding_window : 0);
+            (L.sliding_window > 0) ? L.sliding_window : 0, pad_start);
+        { cudaError_t lerr = cudaGetLastError();
+          if (lerr != cudaSuccess) {
+              std::fprintf(stderr, "gemma3 attn kernel launch FAIL (layer %d): %s\n",
+                           i, cudaGetErrorString(lerr));
+              free_all(); return Gemma3Status::ERR_CUDA; } }
         // o projection
         if (lin_fwd(L.o.bf16, (size_t)L.o.out*L.o.in, attn, o, S, QO, H, zero_bias, stream)) { free_all(); return Gemma3Status::ERR_CUDA; }
         rms_norm_weighted_bf16_gpu(o, d_post_attn_ln[i], o, S, H, w.rms_eps);
