@@ -39,6 +39,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <chrono>
 
 using namespace ltx_strata;
 
@@ -63,6 +64,13 @@ int usage() {
         "  --lora-merge-test <lora>           8d-2 merge-kernel gate (vs host f32 reference)\n"
         "  --lora-singles-test <lora> <gguf>  8d-3 single-shot LoRA coverage gate\n"
         "  --dump-tensor <file.st> <tensor> <out.bin> raw safetensors tensor bytes\n"
+        "\n"
+        "  Generate (end-to-end prompt -> video + audio, ref_ltx23_121f workflow):\n"
+        "  --generate <gemma3_st> <textproj_st> <prompt_file> <out_dir> <gguf>\n"
+        "           <ups_st> <video_vae_st> <audio_vae_st> [lora_st] [seed]\n"
+        "        encoder -> 8-step base -> x2 upscaler -> 3-step refine -> tiled\n"
+        "        VAE decode -> frames.rgb24 + audio.wav (+ video.mp4 via ffmpeg).\n"
+        "        121f @ 24fps, 512x768. Env LTX_PE_CHECK=<dump5d> diffs built PEs.\n"
         "\n"
         "  Desktop app (native window) + optional web interface:\n"
         "  (no args)                        open the native desktop GUI window\n"
@@ -4457,6 +4465,591 @@ int decode_test_cmd(const std::string& d8, const std::string& vae_st, const std:
     return all_ok ? 0 : 1;
 }
 
+// ============================================================================
+// --generate: end-to-end prompt -> video (+ audio).
+//
+// Chains the two verified halves into the ref_ltx23_121f workflow:
+//   PHASE 0  gemma3 encoder + dual-linear projection (verified 0.55%/0.66%
+//            relL2 vs production), trimmed to the S_real real tokens (lt.py:189)
+//   PHASE 1  8-step base sampler (euler_ancestral/RF, ManualSigmas
+//            1.0 -> 0.0); workflow CFGGuider cfg=1.0 -> single conditional pass
+//   PHASE 2  un-normalize -> x2 spatial upscaler -> normalize -> AV concat
+//   PHASE 3  3-step refine sampler (sigmas 0.8025/0.6332/0.3425/0)
+//   PHASE 4  tiled video VAE decode (production tiler: W tiles 16+10, feather
+//            64) + audio VAE -> vocoder -> BWE chain
+//   PHASE 5  frames.rgb24 + audio.wav -> ffmpeg -> video.mp4 (h264/yuv420p/
+//            crf 14, matching VHS_VideoCombine) when an ffmpeg binary is found
+//
+// Geometry is fixed to the reference workflow: 121 frames @ 24 fps, base
+// latent 16x8x12 (512x768 out), refine latent 16x16x24, Ta=126 audio tokens.
+//
+// Usage: --generate <gemma3_st> <textproj_st> <prompt_file> <out_dir> <gguf>
+//            <ups_st> <video_vae_st> <audio_vae_st> [lora_st] [seed]
+// Env:   LTX_PE_CHECK=<dump5d dir> -> diff geometry-built PEs vs that capture
+// ============================================================================
+int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
+                 const std::string& prompt_file, const std::string& out_dir,
+                 const std::string& gguf_path, const std::string& ups_st,
+                 const std::string& vae_st, const std::string& aud_st,
+                 const std::string& lora = "", int seed = 42) {
+    using namespace ltx_strata;
+    const auto t_start = std::chrono::steady_clock::now();
+    auto mins = [&]() {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() / 60.0;
+    };
+    std::filesystem::create_directories(out_dir);
+
+    // ---- prompt ----
+    std::string prompt;
+    {
+        FILE* f = std::fopen(prompt_file.c_str(), "rb");
+        if (!f) { std::printf("generate: cannot open prompt file %s\n", prompt_file.c_str()); return 1; }
+        char buf[4096]; size_t n;
+        while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) prompt.append(buf, n);
+        std::fclose(f);
+    }
+    std::printf("generate: prompt %zu bytes, seed %d, out %s\n", prompt.size(), seed, out_dir.c_str());
+
+    // ================= PHASE 0: text encoder =================
+    EncodedContext enc;
+    std::string err;
+    if (!encode_prompt_to_context(gemma3_st, textproj_st, prompt, false, enc, &err, 1024)) {
+        std::printf("generate: PHASE 0 encode FAIL: %s\n", err.c_str());
+        return 1;
+    }
+    const size_t Tp = (size_t)enc.S_real;          // production trims to the real tokens
+    if (enc.S_real <= 0 || enc.S_real > enc.S) {
+        std::printf("generate: bad S_real %d (S=%d)\n", enc.S_real, enc.S); return 1;
+    }
+    const size_t pad0 = (size_t)(enc.S - enc.S_real);
+    std::vector<uint16_t> h_vctx(Tp * 4096), h_actx(Tp * 2048);
+    std::memcpy(h_vctx.data(), enc.v_ctx.data() + pad0 * 4096, Tp * 4096 * 2);
+    std::memcpy(h_actx.data(), enc.a_ctx.data() + pad0 * 2048, Tp * 2048 * 2);
+    std::printf("generate: PHASE 0 OK  S=%d S_real=%zu -> Tp_v=Tp_a=%zu (%.1f min)\n",
+                enc.S, Tp, Tp, mins());
+
+    // ---- geometry + schedules (ref_ltx23_121f) ----
+    const int FB = 16, HB = 8, WB = 12;                   // base latent
+    const size_t TvB = (size_t)FB * HB * WB;             // 1536
+    const size_t Ta = 126;
+    const size_t NVB = 128 * TvB;
+    const size_t NA = 8 * Ta * 16;                       // 16128
+    const size_t NPB = NVB + NA;
+    const int FR = 16, HR = 16, WR = 24;                 // refine latent
+    const size_t TvR = (size_t)FR * HR * WR;             // 6144
+    const size_t NVR = 128 * TvR;
+    const size_t NPR = NVR + NA;
+    const size_t Tp_v = Tp, Tp_a = Tp;
+    const float sig_base[9] = {1.0f, 0.99375f, 0.9875f, 0.98125f, 0.975f,
+                               0.909375f, 0.725f, 0.421875f, 0.0f};
+    const float sig_ref[4] = {0.8025f, 0.6332f, 0.3425f, 0.0f};
+    const float s0 = sig_ref[0], om = 1.0f - sig_ref[0];
+
+    // ---- position embeddings from geometry (pe_build verified on the refine
+    // phase; av_cross_audio == a_pe confirmed identical in the dump5d capture)
+    SchedGeometry gb; gb.F = (size_t)FB; gb.H = (size_t)HB; gb.W = (size_t)WB; gb.Ta = Ta; gb.frame_rate = 24.0f;
+    SchedGeometry gr; gr.F = (size_t)FR; gr.H = (size_t)HR; gr.W = (size_t)WR; gr.Ta = Ta; gr.frame_rate = 24.0f;
+    uint16_t *d_vpe = nullptr, *d_ape = nullptr, *d_xvp = nullptr, *d_xap = nullptr;
+    uint16_t *d_vpeR = nullptr, *d_apeR = nullptr, *d_xvpR = nullptr, *d_xapR = nullptr;
+    if (pe_build_video(gb, &d_vpe) != ErrorCode::OK ||
+        pe_build_audio(gb, &d_ape) != ErrorCode::OK ||
+        pe_build_cross_video(gb, &d_xvp) != ErrorCode::OK ||
+        pe_build_video(gr, &d_vpeR) != ErrorCode::OK ||
+        pe_build_audio(gr, &d_apeR) != ErrorCode::OK ||
+        pe_build_cross_video(gr, &d_xvpR) != ErrorCode::OK) {
+        std::printf("generate: pe_build FAIL\n"); return 1;
+    }
+    d_xap = d_ape;    // av_cross_audio_freq_cis aliases the audio self rope
+    d_xapR = d_apeR;
+    if (const char* pechk = std::getenv("LTX_PE_CHECK"); pechk && *pechk) {
+        auto cmp_u16 = [&](const char* name, uint16_t* dev, size_t n) {
+            std::vector<uint16_t> a(n), b(n);
+            cudaMemcpy(a.data(), dev, n * 2, cudaMemcpyDeviceToHost);
+            FILE* f = std::fopen((std::string(pechk) + "/" + name + ".u16").c_str(), "rb");
+            if (!f) { std::printf("pecheck: %s missing\n", name); return; }
+            size_t rd = std::fread(b.data(), 2, n, f); std::fclose(f);
+            if (rd != n) { std::printf("pecheck: %s short read\n", name); return; }
+            size_t diff = 0; for (size_t i = 0; i < n; i++) diff += (a[i] != b[i]);
+            std::printf("pecheck: %-26s mismatch %zu/%zu (%.4f%%)\n",
+                        name, diff, n, 100.0 * (double)diff / (double)n);
+        };
+        cmp_u16("v_pe", d_vpe, TvB * 32 * 64 * 2 * 2);
+        cmp_u16("a_pe", d_ape, Ta * 32 * 32 * 2 * 2);
+        cmp_u16("av_cross_video_freq_cis", d_xvp, TvB * 32 * 32 * 2 * 2);
+        cmp_u16("av_cross_audio_freq_cis", d_xap, Ta * 32 * 32 * 2 * 2);
+    }
+
+    // ---- DiT weights + embedders (+ optional LoRA) ----
+    GGUFFile g;
+    if (g.open(gguf_path) != GgufStatus::OK) { std::printf("generate: gguf open FAIL\n"); return 1; }
+    if (lt_init_workspace(64ull * 1024 * 1024) != KernelStatus::OK) { std::printf("generate: lt ws FAIL\n"); return 1; }
+    const size_t STAGE = 320ull * 1024 * 1024;
+    void* stage = nullptr;
+    if (cudaMalloc(&stage, STAGE) != cudaSuccess) { std::printf("generate: stage alloc FAIL\n"); return 1; }
+    auto dw = [&](const char* name, size_t ne) -> uint16_t* {
+        uint16_t* d = nullptr;
+        if (cudaMalloc((void**)&d, ne * 2) != cudaSuccess) { std::printf("generate: alloc FAIL %s\n", name); return nullptr; }
+        if (!dw_load_bf16(g, name, d, stage, STAGE)) { std::printf("generate: load FAIL %s\n", name); return nullptr; }
+        return d;
+    };
+    uint16_t *pvw = dw("patchify_proj.weight", 4096 * 128), *pvb = dw("patchify_proj.bias", 4096),
+             *paw = dw("audio_patchify_proj.weight", 2048 * 128), *pab = dw("audio_patchify_proj.bias", 2048),
+             *prw = dw("proj_out.weight", 128 * 4096), *prb = dw("proj_out.bias", 128),
+             *parw = dw("audio_proj_out.weight", 128 * 2048), *parb = dw("audio_proj_out.bias", 128);
+    if (!pvw || !pvb || !paw || !pab || !prw || !prb || !parw || !parb) return 1;
+    std::vector<uint16_t> sst_v(2 * 4096), sst_a(2 * 2048);
+    { uint16_t* d = dw("scale_shift_table", 2 * 4096);
+      cudaMemcpy(sst_v.data(), d, 2 * 4096 * 2, cudaMemcpyDeviceToHost); cudaFree(d);
+      d = dw("audio_scale_shift_table", 2 * 2048);
+      cudaMemcpy(sst_a.data(), d, 2 * 2048 * 2, cudaMemcpyDeviceToHost); cudaFree(d); }
+    const char* enames[8] = {"adaln_single", "audio_adaln_single", "prompt_adaln_single",
+                             "audio_prompt_adaln_single", "av_ca_video_scale_shift_adaln_single",
+                             "av_ca_audio_scale_shift_adaln_single", "av_ca_a2v_gate_adaln_single",
+                             "av_ca_v2a_gate_adaln_single"};
+    SingleW singles[8];
+    LoraModel lm;
+    const LoraModel* lp = nullptr;
+    if (!lora.empty()) {
+        if (lm.open(lora, 1.0f) != ErrorCode::OK || lm.empty()) { std::printf("generate: lora open FAIL\n"); return 1; }
+        lp = &lm;
+    }
+    const LoraLayer *lpv = lp ? lp->find("patchify_proj.weight") : nullptr,
+                   *lpaw = lp ? lp->find("audio_patchify_proj.weight") : nullptr,
+                   *lpo = lp ? lp->find("proj_out.weight") : nullptr,
+                   *lpao = lp ? lp->find("audio_proj_out.weight") : nullptr;
+    size_t edim[8] = {4096, 2048, 4096, 2048, 4096, 2048, 4096, 2048};
+    size_t ecoeff[8] = {9, 9, 2, 2, 4, 4, 1, 1};
+    for (int i = 0; i < 8; i++) {
+        size_t d = 0, c = 0;
+        if (resolve_single(g, enames[i], singles[i], d, c, lp) != ErrorCode::OK) return 1;
+        if (d != edim[i] || c != ecoeff[i]) { std::printf("generate: embedder %d shape mismatch\n", i); return 1; }
+    }
+    SchedScratch scs{};
+    const size_t wtile_n = 152u * 1024u * 1024u, btile_n = 40960, raw_n = 700u * 1024u * 1024u;
+    if (cudaMalloc(&scs.wtile, wtile_n * 2) != cudaSuccess ||
+        cudaMalloc(&scs.btile, btile_n * 2) != cudaSuccess ||
+        cudaMalloc(&scs.raw, raw_n) != cudaSuccess ||
+        cudaMalloc(&scs.proj, 64 * 256 * 2) != cudaSuccess ||
+        cudaMalloc(&scs.h1, 64 * 4096 * 2) != cudaSuccess) { std::printf("generate: sched scratch FAIL\n"); return 1; }
+    scs.wtile_elems = wtile_n; scs.btile_elems = btile_n; scs.raw_bytes = raw_n;
+    scs.proj_elems = 64 * 256; scs.h1_elems = 64 * 4096;
+    uint16_t* eemb[8] = {}; uint16_t* eout[8] = {};
+    for (int i = 0; i < 8; i++) {
+        if (cudaMalloc((void**)&eemb[i], edim[i] * 2) != cudaSuccess ||
+            cudaMalloc((void**)&eout[i], ecoeff[i] * edim[i] * 2) != cudaSuccess) return 1;
+    }
+    // ---- video VAE per-channel stats ----
+    SafetensorsFile vst;
+    if (vst.open(vae_st) != ErrorCode::OK) { std::printf("generate: vae open FAIL\n"); return 1; }
+    std::vector<uint16_t> stdm(128), meanm(128);
+    auto read_stat = [&](const char* name, std::vector<uint16_t>& dst) -> bool {
+        const STTensorInfo* ti = vst.find_tensor(name);
+        if (!ti || ti->dtype != STDType::BF16 || ti->shape.size() != 1 || ti->shape[0] != 128) {
+            std::printf("generate: bad stat tensor %s\n", name); return false;
+        }
+        std::memcpy(dst.data(), vst.tensor_data(*ti), 128 * 2);
+        return true;
+    };
+    if (!read_stat("per_channel_statistics.std-of-means", stdm) ||
+        !read_stat("per_channel_statistics.mean-of-means", meanm)) return 1;
+    // ---- contexts + stats H2D ----
+    auto dup = [&](const std::vector<uint16_t>& h) -> uint16_t* {
+        void* d = nullptr;
+        if (cudaMalloc(&d, h.size() * 2) != cudaSuccess ||
+            cudaMemcpy(d, h.data(), h.size() * 2, cudaMemcpyHostToDevice) != cudaSuccess) return nullptr;
+        return (uint16_t*)d;
+    };
+    uint16_t *d_vctx = dup(h_vctx), *d_actx = dup(h_actx), *d_std = dup(stdm), *d_mean = dup(meanm);
+    if (!d_vctx || !d_actx || !d_std || !d_mean) { std::printf("generate: ctx H2D FAIL\n"); return 1; }
+
+    // ================= PHASE 1: base sampler (8 steps) =================
+    std::printf("generate: PHASE 1 base sampler, 8 steps, Tv=%zu (%.1f min)\n", TvB, mins());
+    DitModelScratch scm;
+    if (dit_model_scratch_alloc(TvB, Ta, Tp_v, Tp_a, scm) != ErrorCode::OK) { std::printf("generate: base scratch FAIL\n"); return 1; }
+    uint16_t *tok_v = nullptr, *tok_a = nullptr, *stg = nullptr, *out_v = nullptr, *mod_v = nullptr,
+             *out_a = nullptr, *mod_a = nullptr;
+    cudaMalloc((void**)&tok_v, TvB * 4096 * 2); cudaMalloc((void**)&stg, TvB * 128 * 2);
+    cudaMalloc((void**)&tok_a, Ta * 2048 * 2);
+    cudaMalloc((void**)&out_v, TvB * 128 * 2); cudaMalloc((void**)&mod_v, TvB * 4096 * 2);
+    cudaMalloc((void**)&out_a, Ta * 128 * 2); cudaMalloc((void**)&mod_a, Ta * 2048 * 2);
+    float *d_x = nullptr, *d_x0 = nullptr, *d_noise = nullptr;
+    cudaMalloc((void**)&d_x, NPB * 4); cudaMalloc((void**)&d_x0, NPB * 4); cudaMalloc((void**)&d_noise, NPB * 4);
+    std::vector<float> x_init(NPB);
+    ltx::initial_noise_packed_f32(x_init.data(), seed);
+    cudaMemcpy(d_x, x_init.data(), NPB * 4, cudaMemcpyHostToDevice);
+    std::vector<float> x_h(NPB), x0_h(NPB);
+    std::vector<uint16_t> ev_h(4096), ea_h(2048);
+    std::vector<uint16_t> lat_v(NVB), lat_a(NA), vpack(NPB);
+    std::vector<uint16_t> ov_h(TvB * 128), oa_h(Ta * 128);
+    for (int i = 0; i < 8; i++) {
+        float t_scaled = sig_base[i] * 1000.0f;
+        for (int e = 0; e < 8; e++)
+            if (adaln_single_run(singles[e], edim[e], ecoeff[e], &t_scaled, 1, eemb[e], eout[e], scs)
+                != ErrorCode::OK) { std::printf("generate: embedder %d step %d FAIL\n", e, i); return 1; }
+        cudaMemcpy(ev_h.data(), eemb[0], 4096 * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(ea_h.data(), eemb[1], 2048 * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(x_h.data(), d_x, NPB * 4, cudaMemcpyDeviceToHost);
+        for (size_t k = 0; k < NVB; k++) lat_v[k] = ltx::f32_to_bf16_rne(x_h[k]);
+        for (size_t k = 0; k < NA; k++) lat_a[k] = ltx::f32_to_bf16_rne(x_h[NVB + k]);
+        scm.act.vx = tok_v; scm.act.ax = tok_a;
+        if (dit_patchify_video(lat_v.data(), FB, HB, WB, pvw, pvb, 4096, tok_v, stg, lpv) != 0) return 1;
+        if (dit_patchify_audio(lat_a.data(), (int)Ta, paw, pab, 2048, tok_a, stg, lpaw) != 0) return 1;
+        DitModelCtx ctx;
+        ctx.vctx = d_vctx; ctx.actx = d_actx;
+        ctx.v_t = { eout[0], 9, TvB };
+        ctx.a_t = { eout[1], 9, Ta };
+        ctx.v_pt = { eout[2], 2, Tp_v };
+        ctx.a_pt = { eout[3], 2, Tp_a };
+        ctx.av_sv = { eout[4], 4, TvB };
+        ctx.av_a2v = { eout[6], 1, TvB };
+        ctx.av_ss = { eout[5], 4, Ta };
+        ctx.av_v2a = { eout[7], 1, Ta };
+        ctx.v_pe = d_vpe; ctx.a_pe = d_ape; ctx.v_cross_pe = d_xvp; ctx.a_cross_pe = d_xap;
+        scm.act.vctx = d_vctx; scm.act.actx = d_actx;
+        if (dit_blocks_forward(g, ctx, scm, TvB, Ta, Tp_v, Tp_a, 48, lp) != ErrorCode::OK) {
+            std::printf("generate: base blocks step %d FAIL\n", i); return 1;
+        }
+        dit_output_path(scm.act.vx, (int)TvB, 4096, ev_h.data(), sst_v.data(), prw, prb, 128, out_v, mod_v, lpo);
+        cudaMemcpy(ov_h.data(), out_v, TvB * 128 * 2, cudaMemcpyDeviceToHost);
+        dit_unpatchify_video(ov_h.data(), FB, HB, WB, lat_v.data());
+        dit_output_path(scm.act.ax, (int)Ta, 2048, ea_h.data(), sst_a.data(), parw, parb, 128, out_a, mod_a, lpao);
+        cudaMemcpy(oa_h.data(), out_a, Ta * 128 * 2, cudaMemcpyDeviceToHost);
+        dit_unpatchify_audio(oa_h.data(), (int)Ta, lat_a.data());
+        for (size_t k = 0; k < NVB; k++) vpack[k] = lat_v[k];
+        for (size_t k = 0; k < NA; k++) vpack[NVB + k] = lat_a[k];
+        ltx_denoise_f32(x_h.data(), vpack.data(), sig_base[i], x0_h.data(), NPB);
+        cudaMemcpy(d_x0, x0_h.data(), NPB * 4, cudaMemcpyHostToDevice);
+        if (ltx_noise_cuda(d_noise, NPB, seed, (uint64_t)i) != 0) return 1;
+        if (ltx_rf_step(d_x, d_x0, d_noise, sig_base[i], sig_base[i + 1], 1.0f, 1.0f, NPB) != 0) return 1;
+        std::printf("  base step %d/8 done (%.1f min)\n", i + 1, mins());
+    }
+    cudaMemcpy(x_h.data(), d_x, NPB * 4, cudaMemcpyDeviceToHost);
+    std::vector<float> x_base = x_h;
+    dit_model_scratch_free(scm);
+    cudaFree(tok_v); cudaFree(tok_a); cudaFree(stg); cudaFree(out_v); cudaFree(mod_v);
+    cudaFree(out_a); cudaFree(mod_a); cudaFree(d_x); cudaFree(d_x0); cudaFree(d_noise);
+
+    // ================= PHASE 2: upscale + handoff =================
+    std::printf("generate: PHASE 2 un-normalize -> upscaler x2 -> normalize -> concat (%.1f min)\n", mins());
+    std::vector<uint16_t> base_bf16(NVB);
+    for (size_t i = 0; i < NVB; i++) base_bf16[i] = ltx::f32_to_bf16_rne(x_base[i]);
+    uint16_t *d_bv = nullptr, *d_upin = nullptr, *d_upout = nullptr;
+    cudaMalloc((void**)&d_bv, NVB * 2); cudaMalloc((void**)&d_upin, NVB * 2); cudaMalloc((void**)&d_upout, NVR * 2);
+    cudaMemcpy(d_bv, base_bf16.data(), NVB * 2, cudaMemcpyHostToDevice);
+    unnormalize_ct_gpu(d_bv, d_upin, NVB, 128, TvB, d_std, d_mean);
+    SafetensorsFile ust;
+    if (ust.open(ups_st) != ErrorCode::OK) { std::printf("generate: upscaler open FAIL\n"); return 1; }
+    UpsW uw;
+    if (uw.load(ust) != ErrorCode::OK) { std::printf("generate: upscaler load FAIL\n"); return 1; }
+    const size_t actn = 8u * 1024 * 1024, coln = 16u * 1024 * 1024,
+                 wtn = 40u * 1024 * 1024, btn = 65536;
+    if (ups_max_act_numel(FB, HB, WB) > actn) { std::printf("generate: actn too small\n"); return 1; }
+    VaeScratch usc;
+    uint16_t *u_act = nullptr, *u_act2 = nullptr, *u_act3 = nullptr,
+             *u_col = nullptr, *u_wt = nullptr, *u_bt = nullptr;
+    if (cudaMalloc((void**)&u_act, actn * 2) || cudaMalloc((void**)&u_act2, actn * 2) ||
+        cudaMalloc((void**)&u_act3, actn * 2) || cudaMalloc((void**)&u_col, coln * 2) ||
+        cudaMalloc((void**)&u_wt, wtn * 2) || cudaMalloc((void**)&u_bt, btn * 2)) {
+        std::printf("generate: ups scratch FAIL\n"); return 1;
+    }
+    if (usc.bind(u_act, actn, u_act2, actn, u_act3, actn, u_col, coln, u_wt, wtn, u_bt, btn) != ErrorCode::OK) {
+        std::printf("generate: ups bind FAIL\n"); return 1;
+    }
+    if (latent_upsampler_forward(uw, usc, d_upin, FB, HB, WB, d_upout) != ErrorCode::OK) {
+        std::printf("generate: upsampler forward FAIL\n"); return 1;
+    }
+    normalize_ct_gpu(d_upout, d_upout, NVR, 128, TvR, d_std, d_mean);
+    if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("generate: phase2 kernel FAIL\n"); return 1; }
+    std::vector<uint16_t> upsc(NVR);
+    cudaMemcpy(upsc.data(), d_upout, NVR * 2, cudaMemcpyDeviceToHost);
+    // refine input: lat = [normalized upscaled video | base audio]; x_in = s0*noise + om*lat
+    std::vector<float> lat(NPR), noise(NPR), x_in(NPR);
+    for (size_t i = 0; i < NVR; i++) lat[i] = ltx::bf16_to_f32_bits(upsc[i]);
+    for (size_t j = 0; j < NA; j++) lat[NVR + j] = x_base[NVB + j];
+    ltx::initial_noise_packed_f32_sz(noise.data(), NVR, NA, seed);
+    for (size_t i = 0; i < NPR; i++) x_in[i] = s0 * noise[i] + om * lat[i];
+    cudaFree(u_act); cudaFree(u_act2); cudaFree(u_act3); cudaFree(u_col); cudaFree(u_wt); cudaFree(u_bt);
+    cudaFree(d_bv); cudaFree(d_upin); cudaFree(d_upout);
+
+    // ================= PHASE 3: refine sampler (3 steps) =================
+    std::printf("generate: PHASE 3 refine sampler, 3 steps, Tv=%zu (%.1f min)\n", TvR, mins());
+    DitModelScratch scm2;
+    if (dit_model_scratch_alloc(TvR, Ta, Tp_v, Tp_a, scm2) != ErrorCode::OK) { std::printf("generate: refine scratch FAIL\n"); return 1; }
+    uint16_t *rtok_v = nullptr, *rtok_a = nullptr, *rstg = nullptr, *rout_v = nullptr, *rmod_v = nullptr,
+             *rout_a = nullptr, *rmod_a = nullptr;
+    cudaMalloc((void**)&rtok_v, TvR * 4096 * 2); cudaMalloc((void**)&rstg, TvR * 128 * 2);
+    cudaMalloc((void**)&rtok_a, Ta * 2048 * 2);
+    cudaMalloc((void**)&rout_v, TvR * 128 * 2); cudaMalloc((void**)&rmod_v, TvR * 4096 * 2);
+    cudaMalloc((void**)&rout_a, Ta * 128 * 2); cudaMalloc((void**)&rmod_a, Ta * 2048 * 2);
+    float *rx = nullptr, *rx0 = nullptr, *rnoise = nullptr;
+    cudaMalloc((void**)&rx, NPR * 4); cudaMalloc((void**)&rx0, NPR * 4); cudaMalloc((void**)&rnoise, NPR * 4);
+    cudaMemcpy(rx, x_in.data(), NPR * 4, cudaMemcpyHostToDevice);
+    std::vector<float> rx_h(NPR), rx0_h(NPR);
+    std::vector<uint16_t> rlat_v(NVR), rlat_a(NA), rvpack(NPR);
+    std::vector<uint16_t> rov_h(TvR * 128), roa_h(Ta * 128);
+    for (int i = 0; i < 3; i++) {
+        float t_scaled = sig_ref[i] * 1000.0f;
+        for (int e = 0; e < 8; e++)
+            if (adaln_single_run(singles[e], edim[e], ecoeff[e], &t_scaled, 1, eemb[e], eout[e], scs)
+                != ErrorCode::OK) { std::printf("generate: embedder %d rstep %d FAIL\n", e, i); return 1; }
+        cudaMemcpy(ev_h.data(), eemb[0], 4096 * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(ea_h.data(), eemb[1], 2048 * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(rx_h.data(), rx, NPR * 4, cudaMemcpyDeviceToHost);
+        for (size_t k = 0; k < NVR; k++) rlat_v[k] = ltx::f32_to_bf16_rne(rx_h[k]);
+        for (size_t k = 0; k < NA; k++) rlat_a[k] = ltx::f32_to_bf16_rne(rx_h[NVR + k]);
+        scm2.act.vx = rtok_v; scm2.act.ax = rtok_a;
+        if (dit_patchify_video(rlat_v.data(), FR, HR, WR, pvw, pvb, 4096, rtok_v, rstg, lpv) != 0) return 1;
+        if (dit_patchify_audio(rlat_a.data(), (int)Ta, paw, pab, 2048, rtok_a, rstg, lpaw) != 0) return 1;
+        DitModelCtx ctx;
+        ctx.vctx = d_vctx; ctx.actx = d_actx;
+        ctx.v_t = { eout[0], 9, TvR };
+        ctx.a_t = { eout[1], 9, Ta };
+        ctx.v_pt = { eout[2], 2, Tp_v };
+        ctx.a_pt = { eout[3], 2, Tp_a };
+        ctx.av_sv = { eout[4], 4, TvR };
+        ctx.av_a2v = { eout[6], 1, TvR };
+        ctx.av_ss = { eout[5], 4, Ta };
+        ctx.av_v2a = { eout[7], 1, Ta };
+        ctx.v_pe = d_vpeR; ctx.a_pe = d_apeR; ctx.v_cross_pe = d_xvpR; ctx.a_cross_pe = d_xapR;
+        scm2.act.vctx = d_vctx; scm2.act.actx = d_actx;
+        if (dit_blocks_forward(g, ctx, scm2, TvR, Ta, Tp_v, Tp_a, 48, lp) != ErrorCode::OK) {
+            std::printf("generate: refine blocks step %d FAIL\n", i); return 1;
+        }
+        dit_output_path(scm2.act.vx, (int)TvR, 4096, ev_h.data(), sst_v.data(), prw, prb, 128, rout_v, rmod_v, lpo);
+        cudaMemcpy(rov_h.data(), rout_v, TvR * 128 * 2, cudaMemcpyDeviceToHost);
+        dit_unpatchify_video(rov_h.data(), FR, HR, WR, rlat_v.data());
+        dit_output_path(scm2.act.ax, (int)Ta, 2048, ea_h.data(), sst_a.data(), parw, parb, 128, rout_a, rmod_a, lpao);
+        cudaMemcpy(roa_h.data(), rout_a, Ta * 128 * 2, cudaMemcpyDeviceToHost);
+        dit_unpatchify_audio(roa_h.data(), (int)Ta, rlat_a.data());
+        for (size_t k = 0; k < NVR; k++) rvpack[k] = rlat_v[k];
+        for (size_t k = 0; k < NA; k++) rvpack[NVR + k] = rlat_a[k];
+        ltx_denoise_f32(rx_h.data(), rvpack.data(), sig_ref[i], rx0_h.data(), NPR);
+        cudaMemcpy(rx0, rx0_h.data(), NPR * 4, cudaMemcpyHostToDevice);
+        if (ltx_noise_cuda(rnoise, NPR, seed, (uint64_t)i) != 0) return 1;
+        if (ltx_rf_step(rx, rx0, rnoise, sig_ref[i], sig_ref[i + 1], 1.0f, 1.0f, NPR) != 0) return 1;
+        cudaMemcpy(rx_h.data(), rx, NPR * 4, cudaMemcpyDeviceToHost);
+        std::printf("  refine step %d/3 done (%.1f min)\n", i + 1, mins());
+    }
+
+    // ---- free the sampler side before the decode side (VRAM headroom) ----
+    dit_model_scratch_free(scm2);
+    cudaFree(rtok_v); cudaFree(rtok_a); cudaFree(rstg); cudaFree(rout_v); cudaFree(rmod_v);
+    cudaFree(rout_a); cudaFree(rmod_a); cudaFree(rx); cudaFree(rx0); cudaFree(rnoise);
+    cudaFree(pvw); cudaFree(pvb); cudaFree(paw); cudaFree(pab);
+    cudaFree(prw); cudaFree(prb); cudaFree(parw); cudaFree(parb);
+    cudaFree(stage);
+    cudaFree(scs.wtile); cudaFree(scs.btile); cudaFree(scs.raw); cudaFree(scs.proj); cudaFree(scs.h1);
+    for (int i = 0; i < 8; i++) { cudaFree(eemb[i]); cudaFree(eout[i]); }
+    cudaFree(d_vpe); cudaFree(d_ape); cudaFree(d_xvp);
+    cudaFree(d_vpeR); cudaFree(d_apeR); cudaFree(d_xvpR);   // d_xap/d_xapR alias the ape buffers
+    cudaFree(d_vctx); cudaFree(d_actx); cudaFree(d_std); cudaFree(d_mean);
+
+    // ================= PHASE 4: decode =================
+    std::printf("generate: PHASE 4 tiled video decode + audio chain (%.1f min)\n", mins());
+    const size_t T = (size_t)FR, H = (size_t)HR, W = (size_t)WR;   // refine latent
+    size_t Tout = 0, Hout = 0, Wout = 0;
+    vae_decode_output_shape(T, H, W, &Tout, &Hout, &Wout);          // 121, 512, 768
+    const size_t NW = 3 * Tout * Hout * Wout;
+    const int TW1 = 16, TW2 = 10;                                   // production W tiles [0:16)+[14:24)
+    const size_t OW1 = (size_t)TW1 * 32, OW2 = (size_t)TW2 * 32;
+    const int FEATHER = 64;
+    const size_t SEAM = OW1 - (size_t)FEATHER;
+    std::printf("  latent [1,128,%zu,%zu,%zu] -> [%zu,%zu,%zu] | tiles W %d/%d feather %d\n",
+                T, H, W, Tout, Hout, Wout, TW1, TW2, FEATHER);
+    std::vector<uint16_t> h_lat(NVR);
+    for (size_t k = 0; k < NVR; k++) h_lat[k] = ltx::f32_to_bf16_rne(rx_h[k]);
+    VaeW vw;
+    if (vw.load(vst) != ErrorCode::OK) { std::printf("generate: video vae load FAIL\n"); return 1; }
+    const size_t maxact = vae_max_act_numel(T, H, W);
+    const size_t col_n = 268435456, vwt_n = 4096ull * 1024 * 27, vbt_n = 8192;
+    uint16_t *d_act = nullptr, *d_act2 = nullptr, *d_act3 = nullptr, *d_col = nullptr,
+            *d_w = nullptr, *d_b = nullptr, *d_lat = nullptr;
+    if (cudaMalloc(&d_act, maxact * 2) || cudaMalloc(&d_act2, maxact * 2) || cudaMalloc(&d_act3, maxact * 2) ||
+        cudaMalloc(&d_col, col_n * 2) || cudaMalloc(&d_w, vwt_n * 2) || cudaMalloc(&d_b, vbt_n * 2) ||
+        cudaMalloc(&d_lat, NVR * 2)) {
+        std::printf("generate: video scratch FAIL (maxact=%zu)\n", maxact); return 1;
+    }
+    cudaMemcpy(d_lat, h_lat.data(), NVR * 2, cudaMemcpyHostToDevice);
+    VaeScratch sc;
+    if (sc.bind(d_act, maxact, d_act2, maxact, d_act3, maxact, d_col, col_n, d_w, vwt_n, d_b, vbt_n)
+        != ErrorCode::OK) { std::printf("generate: vae bind FAIL\n"); return 1; }
+    // tiled decode (production VAEDecodeTiled path): two W tiles + feather blend
+    std::vector<uint16_t> lat1(128 * T * H * TW1), lat2(128 * T * H * TW2);
+    for (size_t c = 0; c < 128; c++)
+        for (size_t t = 0; t < T; t++)
+            for (size_t h = 0; h < H; h++) {
+                const size_t src = ((c * T + t) * H + h) * W;
+                const size_t d1 = ((c * T + t) * H + h) * TW1;
+                const size_t d2 = ((c * T + t) * H + h) * TW2;
+                for (size_t w = 0; w < (size_t)TW1; w++) lat1[d1 + w] = h_lat[src + w];
+                for (size_t w = 0; w < (size_t)TW2; w++) lat2[d2 + w] = h_lat[src + 14 + w];
+            }
+    uint16_t *d_lat1 = nullptr, *d_lat2 = nullptr, *d_out1 = nullptr, *d_out2 = nullptr;
+    float *d_blend = nullptr;
+    const size_t NO1 = 3 * Tout * Hout * OW1, NO2 = 3 * Tout * Hout * OW2;
+    if (cudaMalloc(&d_lat1, lat1.size() * 2) || cudaMalloc(&d_lat2, lat2.size() * 2) ||
+        cudaMalloc(&d_out1, NO1 * 2) || cudaMalloc(&d_out2, NO2 * 2) || cudaMalloc(&d_blend, NW * 4)) {
+        std::printf("generate: tile alloc FAIL\n"); return 1;
+    }
+    cudaMemcpy(d_lat1, lat1.data(), lat1.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_lat2, lat2.data(), lat2.size() * 2, cudaMemcpyHostToDevice);
+    if (vae_video_decode(vw, sc, d_lat1, T, H, TW1, d_out1) != ErrorCode::OK) { std::printf("generate: tile1 decode FAIL\n"); return 1; }
+    if (vae_video_decode(vw, sc, d_lat2, T, H, TW2, d_out2) != ErrorCode::OK) { std::printf("generate: tile2 decode FAIL\n"); return 1; }
+    tile_blend_w_gpu(d_out1, d_out2, d_blend, NW, Wout, OW1, OW2, SEAM, FEATHER);
+    if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("generate: tile blend FAIL\n"); return 1; }
+    std::vector<float> blend(NW);
+    cudaMemcpy(blend.data(), d_blend, NW * 4, cudaMemcpyDeviceToHost);
+    {   // process_output ((x+1)/2 clamp [0,1]) -> rgb24 u8, HWC frame-major
+        const std::string fpath = out_dir + "/frames.rgb24";
+        FILE* f = std::fopen(fpath.c_str(), "wb");
+        if (!f) { std::printf("generate: cannot write %s\n", fpath.c_str()); return 1; }
+        const size_t THW = Tout * Hout * Wout;
+        std::vector<uint8_t> rgb(NW);
+        for (size_t t = 0; t < Tout; t++)
+            for (size_t h = 0; h < Hout; h++)
+                for (size_t w = 0; w < Wout; w++) {
+                    const size_t px = (t * Hout + h) * Wout + w;
+                    for (size_t c = 0; c < 3; c++) {
+                        float v = (blend[c * THW + px] + 1.0f) * 0.5f;
+                        v = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+                        rgb[px * 3 + c] = (uint8_t)(v * 255.0f + 0.5f);
+                    }
+                }
+        std::fwrite(rgb.data(), 1, rgb.size(), f);
+        std::fclose(f);
+        std::printf("  frames.rgb24 -> %s (%zu bytes, %zux%zu, %zu frames)\n",
+                    fpath.c_str(), rgb.size(), Wout, Hout, Tout);
+    }
+    // ---- audio: VAE -> vocoder -> BWE -> wav48 ----
+    std::vector<uint16_t> h_alat(NA);
+    for (size_t j = 0; j < NA; j++) h_alat[j] = ltx::f32_to_bf16_rne(rx_h[NVR + j]);
+    SafetensorsFile ast;
+    if (ast.open(aud_st) != ErrorCode::OK) { std::printf("generate: audio vae open FAIL\n"); return 1; }
+    AudioVaeW aw;
+    if (aw.load(ast) != ErrorCode::OK) { std::printf("generate: audio vae load FAIL\n"); return 1; }
+    const size_t amaxact = audio_vae_max_act_numel(126, 16);
+    const size_t acol_n = 80u * 1024 * 1024, awt_n = 2400ull * 1024, abt_n = 1024;
+    uint16_t *a_act = nullptr, *a_act2 = nullptr, *a_act3 = nullptr, *a_col = nullptr,
+            *a_w = nullptr, *a_b = nullptr, *a_lat = nullptr, *a_mel = nullptr;
+    if (cudaMalloc(&a_act, amaxact * 2) || cudaMalloc(&a_act2, amaxact * 2) || cudaMalloc(&a_act3, amaxact * 2) ||
+        cudaMalloc(&a_col, acol_n * 2) || cudaMalloc(&a_w, awt_n * 2) || cudaMalloc(&a_b, abt_n * 2) ||
+        cudaMalloc(&a_lat, NA * 2) || cudaMalloc(&a_mel, 2 * 501 * 64 * 2)) {
+        std::printf("generate: audio scratch FAIL\n"); return 1;
+    }
+    cudaMemcpy(a_lat, h_alat.data(), NA * 2, cudaMemcpyHostToDevice);
+    AudioVaeScratch asc;
+    if (asc.bind(a_act, amaxact, a_act2, amaxact, a_act3, amaxact, a_col, acol_n, a_w, awt_n, a_b, abt_n)
+        != ErrorCode::OK) { std::printf("generate: audio bind FAIL\n"); return 1; }
+    if (audio_vae_decode(aw, asc, a_lat, 126, 16, a_mel) != ErrorCode::OK) { std::printf("generate: audio_vae_decode FAIL\n"); return 1; }
+    if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("generate: audio_vae kernel FAIL\n"); return 1; }
+    // mel [1,2,501,64] -> voc_in [128,501] (cat ch0,ch1 after transpose(2,3))
+    std::vector<uint16_t> h_mel(2 * 501 * 64), voc_in(128 * 501);
+    cudaMemcpy(h_mel.data(), a_mel, h_mel.size() * 2, cudaMemcpyDeviceToHost);
+    for (size_t c = 0; c < 2; c++)
+        for (size_t f = 0; f < 64; f++)
+            for (size_t t = 0; t < 501; t++)
+                voc_in[(c * 64 + f) * 501 + t] = h_mel[(c * 501 + t) * 64 + f];
+    const size_t BUFN = 8u * 1024 * 1024, vcn_wt = 13000000, vcn_bt = 2048;
+    std::vector<uint16_t*> hbuf(16, nullptr);
+    VocoderScratch vsc;
+    for (int i = 0; i < 16; ++i) {
+        if (cudaMalloc(&hbuf[i], BUFN * 2)) { std::printf("generate: voc buf FAIL %d\n", i); return 1; }
+        vsc.buf[i] = hbuf[i]; vsc.buf_numel[i] = BUFN;
+    }
+    if (cudaMalloc(&vsc.wtile, vcn_wt * 2) || cudaMalloc(&vsc.btile, vcn_bt * 2)) { std::printf("generate: voc tile FAIL\n"); return 1; }
+    vsc.wtile_numel = vcn_wt; vsc.btile_numel = vcn_bt;
+    uint16_t *d_vocin = nullptr, *d_wav16 = nullptr, *d_mel48 = nullptr,
+            *d_res = nullptr, *d_skip = nullptr, *d_wav48 = nullptr;
+    const size_t T16 = 80160, F48 = 1002, T48 = 240480;
+    if (cudaMalloc(&d_vocin, 128 * 501 * 2) || cudaMalloc(&d_wav16, 2 * T16 * 2) ||
+        cudaMalloc(&d_mel48, 2 * 64 * F48 * 2) || cudaMalloc(&d_res, 2 * T48 * 2) ||
+        cudaMalloc(&d_skip, 2 * T48 * 2) || cudaMalloc(&d_wav48, 2 * T48 * 2)) {
+        std::printf("generate: audio io alloc FAIL\n"); return 1;
+    }
+    cudaMemcpy(d_vocin, voc_in.data(), 128 * 501 * 2, cudaMemcpyHostToDevice);
+    VocoderW w_base, w_bwe;
+    if (w_base.load(ast) != ErrorCode::OK) { std::printf("generate: vocoder load FAIL\n"); return 1; }
+    if (w_bwe.load_bwe(ast) != ErrorCode::OK) { std::printf("generate: bwe load FAIL\n"); return 1; }
+    if (vocoder_forward(w_base, vsc, d_vocin, 64, 501, d_wav16) != ErrorCode::OK) { std::printf("generate: vocoder_forward FAIL\n"); return 1; }
+    if (bwe_mel_forward(w_bwe, vsc, d_wav16, 2, T16, d_mel48) != ErrorCode::OK) { std::printf("generate: bwe_mel FAIL\n"); return 1; }
+    if (vocoder_forward(w_bwe, vsc, d_mel48, 64, F48, d_res) != ErrorCode::OK) { std::printf("generate: bwe gen FAIL\n"); return 1; }
+    if (bwe_resampler_forward(w_bwe, vsc, d_wav16, 2, T16, d_skip) != ErrorCode::OK) { std::printf("generate: bwe resample FAIL\n"); return 1; }
+    add_bf16_gpu(d_res, d_skip, d_wav48, 2 * T48);
+    clamp_bf16_gpu(d_wav48, d_wav48, 2 * T48, -1.0f, 1.0f);
+    if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("generate: audio chain kernel FAIL\n"); return 1; }
+    {   // audio.wav: 48 kHz stereo 16-bit PCM
+        std::vector<uint16_t> hwav(2 * T48);
+        cudaMemcpy(hwav.data(), d_wav48, 2 * T48 * 2, cudaMemcpyDeviceToHost);
+        const std::string fpath = out_dir + "/audio.wav";
+        FILE* f = std::fopen(fpath.c_str(), "wb");
+        if (!f) { std::printf("generate: cannot write %s\n", fpath.c_str()); return 1; }
+        const uint32_t datasz = (uint32_t)(T48 * 2 * 2);
+        auto u32 = [](uint8_t* p, uint32_t v) { p[0] = v & 255; p[1] = (v >> 8) & 255; p[2] = (v >> 16) & 255; p[3] = (v >> 24) & 255; };
+        auto u16w = [](uint8_t* p, uint16_t v) { p[0] = v & 255; p[1] = (v >> 8) & 255; };
+        uint8_t hdr[44];
+        std::memcpy(hdr, "RIFF", 4); u32(hdr + 4, 36 + datasz); std::memcpy(hdr + 8, "WAVE", 4);
+        std::memcpy(hdr + 12, "fmt ", 4); u32(hdr + 16, 16); u16w(hdr + 20, 1); u16w(hdr + 22, 2);
+        u32(hdr + 24, 48000); u32(hdr + 28, 48000 * 4); u16w(hdr + 32, 4); u16w(hdr + 34, 16);
+        std::memcpy(hdr + 36, "data", 4); u32(hdr + 40, datasz);
+        std::fwrite(hdr, 1, 44, f);
+        std::vector<int16_t> pcm((size_t)T48 * 2);
+        for (size_t t = 0; t < T48; t++)
+            for (int c = 0; c < 2; c++) {
+                float v = ltx::bf16_to_f32_bits(hwav[(size_t)c * T48 + t]);
+                v = v < -1.0f ? -1.0f : (v > 1.0f ? 1.0f : v);
+                pcm[t * 2 + c] = (int16_t)std::lrintf(v * 32767.0f);
+            }
+        std::fwrite(pcm.data(), 2, pcm.size(), f);
+        std::fclose(f);
+        std::printf("  audio.wav -> %s (%.2f s @ 48 kHz stereo)\n", fpath.c_str(), T48 / 48000.0);
+    }
+
+    // ================= PHASE 5: mp4 mux =================
+    {
+        const char* cands[] = {
+            "J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\.venv\\Lib\\site-packages\\imageio_ffmpeg\\binaries\\ffmpeg-win-x86_64-v9.0.2.exe",
+            "ffmpeg",
+        };
+        const std::string fframes = out_dir + "/frames.rgb24";
+        const std::string fwav = out_dir + "/audio.wav";
+        const std::string fmp4 = out_dir + "/video.mp4";
+        bool done = false;
+        for (const char* ff : cands) {
+            const std::string ffs(ff);
+            if (ffs != "ffmpeg" && !std::filesystem::exists(ffs)) continue;
+            std::string cmd = "\"" + ffs + "\" -y -loglevel error"
+                " -f rawvideo -pix_fmt rgb24 -s " + std::to_string(Wout) + "x" + std::to_string(Hout) +
+                " -r 24 -i \"" + fframes + "\""
+                " -i \"" + fwav + "\""
+                " -c:v libx264 -pix_fmt yuv420p -crf 14 -preset medium"
+                " -c:a aac -b:a 192k \"" + fmp4 + "\"";
+            std::printf("  mux: %s\n", cmd.c_str());
+            int rc = std::system(cmd.c_str());
+            if (rc == 0 && std::filesystem::exists(fmp4)) {
+                std::printf("generate: PHASE 5 OK -> %s (%lld bytes)\n", fmp4.c_str(),
+                            (long long)std::filesystem::file_size(fmp4));
+                done = true;
+                break;
+            }
+            std::printf("  mux with %s failed (rc=%d), trying next\n", ffs.c_str(), rc);
+        }
+        if (!done) std::printf("generate: PHASE 5 SKIPPED (no working ffmpeg) - frames.rgb24 + audio.wav kept\n");
+    }
+
+    // ---- cleanup ----
+    cudaFree(d_act); cudaFree(d_act2); cudaFree(d_act3); cudaFree(d_col); cudaFree(d_w); cudaFree(d_b);
+    cudaFree(d_lat);
+    cudaFree(d_lat1); cudaFree(d_lat2); cudaFree(d_out1); cudaFree(d_out2); cudaFree(d_blend);
+    cudaFree(a_act); cudaFree(a_act2); cudaFree(a_act3); cudaFree(a_col); cudaFree(a_w); cudaFree(a_b);
+    cudaFree(a_lat); cudaFree(a_mel);
+    for (int i = 0; i < 16; ++i) cudaFree(hbuf[i]);
+    cudaFree(vsc.wtile); cudaFree(vsc.btile);
+    cudaFree(d_vocin); cudaFree(d_wav16); cudaFree(d_mel48); cudaFree(d_res); cudaFree(d_skip); cudaFree(d_wav48);
+    lt_destroy_workspace();
+    std::printf("generate: DONE in %.1f min -> %s\n", mins(), out_dir.c_str());
+    return 0;
+}
+
 // 8d-1 gate: load the distilled LoRA and verify every layer's mapped engine name
 // resolves to a real GGUF tensor (key-mapping correctness). Also sanity-checks the
 // scale range (this LoRA has alpha==rank or absent => alpha_eff==1 => scale==strength).
@@ -4848,6 +5441,12 @@ int main(int argc, char** argv) {
     }
     if (mode == "--decode-test" && argc > 4)
         return decode_test_cmd(argv[2], argv[3], argv[4]);
+    if (mode == "--generate" && argc > 9) {
+        std::string lora = argc > 10 ? argv[10] : "";
+        int seed = argc > 11 ? std::atoi(argv[11]) : 42;
+        return generate_cmd(argv[2], argv[3], argv[4], argv[5], argv[6],
+                            argv[7], argv[8], argv[9], lora, seed);
+    }
     if (mode == "--lora-test" && argc > 3)
         return lora_test_cmd(argv[2], argv[3]);
     if (mode == "--lora-merge-test" && argc > 2)
