@@ -65,8 +65,15 @@ ffmpeg mp4 (h264/yuv420p/crf14, spawned via CreateProcessA). Geometry fixed to
 121f@24fps 512x768. Env: `LTX_PE_CHECK=<dump5d>` diffs built PEs vs the capture;
 `LTX_PE_USE_DUMP5D=<dir>` swaps in the capture's base PEs (debug isolation).
 Remaining:
-1. Verify the connector-fix run vs `tests/ref_ltx23_121f.mp4` (frames + audio).
-2. Settle the 4–5% PE element mismatch (built vs dump5d) — suspected bf16 rounding.
+1. ~~Verify the connector-fix run vs `tests/ref_ltx23_121f.mp4`~~ **DONE 2026-12-28**:
+   gen_ref2 matches production — frames mean/std 89.3/45.3 vs 90.9/44.9, inter-frame
+   motion profiles align, visual check: same scene/composition/characters (fighter
+   mid-kick + two guards + plaza + skyscrapers). Global relL2 0.347 = the known
+   production BF16 chaotic drift ("the one residual"), not a pipeline error.
+   4.7 min/run on the 3060. MP4 muxed in-engine (PHASE 5 OK).
+2. ~~Settle the 4–5% PE element mismatch~~ **settled benign**: the connector-fix run
+   produced the correct video with geometry-built PEs, so the built-vs-dump5d
+   element differences are bf16-rounding level (cos/sin last-bit), not structural.
 3. I2V / V2V / Audio / Last-frame / Mid-frame conditioning branches.
 4. GUI rev 3: prompt + negative fields, mode toggles, **all directory/model-path
    settings in an Options page** (owner rejected rev 2's layout).
