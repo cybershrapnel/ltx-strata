@@ -35,25 +35,40 @@ had been failing is now explained and passed.
   Ground truth = production masked hidden + trim (`lt.py:189`) + dual-linear
   projection in fp32 (`scratch/compute_gt.py` → `gt_v/a_context.f32`).
 
-### Context length = the REAL-token count, NOT 1024 (settled)
+### Context path: encoder [S_real] → connector → DiT [1024] (settled, corrected 2026-12-28)
 `lt.py:189` trims the hidden to `-sum(attention_mask):` = **real tokens only**
-(350 for the reference prompt), and the DiT's `_prepare_context`
-(`comfy/ldm/lightricks/model.py:895`) does `view(batch,-1,hidden)` with **no
-padding**. So the DiT consumes a `[S_real, ...]` context that varies per prompt.
-**`build/dump5d`'s `v_context [1024]` is a stale/bad capture** (direction
-uncorrelated with any projection of ref_prompt; per-row RMS forced to 1.0) —
-retired as a parity target. `pipe_test`'s hardcoded `Tp_v=1024` mirrors that bad
-capture; the generate path must use `Tp_v = S_real`.
+(350 for the reference prompt), and `DualLinearProjection` emits
+`v[S,4096]`/`a[S,2048]` (std≈5). But the DiT does **not** consume those directly:
+`preprocess_text_embeds` (av_model.py:585-602) cats them into `cond_in [S,6144]`,
+caption_projection is the **identity** (no caption weights in the GGUF), then
+**Embeddings1DConnector ×2** (embeddings_connector.py:113-313, gate 7d PASS):
+register-pad rows `[S,1024)` with the 128 learnable registers → 8×(rms_norm →
+gated self-attn, 1D split rope → residual → rms_norm → gelu MLP → residual) per
+stream → final rms_norm ⇒ **DiT v_context [1024,4096] + a_context [1024,2048],
+per-row RMS=1**.
 
-## Next — the generate pipeline (NOT yet wired)
-Back half (DiT→upscaler→refine→VAE) and front half (encoder) are each validated,
-but **no command chains prompt→video yet**. Remaining:
-1. `--generate`: prompt → encoder `[S_real]` contexts → build DiT inputs
-   (vx/ax noise + timesteps + PE + audio/video conditioning) → euler_ancestral
-   8 base steps (+distilled LoRA) → spatial upscaler x2 → 3 refine steps →
-   VAE decode → mp4 (+audio). Must use `Tp_v = S_real`, not 1024.
-2. I2V / V2V / Audio / Last-frame / Mid-frame conditioning branches.
-3. GUI rev 3: prompt + negative fields, mode toggles, **all directory/model-path
+So `build/dump5d`'s `v_context [1024]` is the **connector output** — correct, not
+stale (its RMS=1.0 rows and "uncorrelated with the projection" are exactly what
+the connector produces). `pipe_test`'s `Tp_v=1024` was right. The first
+`--generate` run fed the raw projection output instead (5× scale saturated the
+cross-attention softmax → mottled noise; frames.std 13.5 vs production 44.9);
+fixed by wiring the connector in as PHASE 0.5 (commit `165fd34`). The encoder-side
+ground truth (`gt_*.f32`) remains valid for the projection gate — it simply is
+not the DiT's input.
+
+## Current state — `--generate` wired (T2V); verification run in flight
+`--generate <gemma3_st> <textproj_st> <prompt_file> <out_dir> <gguf> <ups_st>
+<video_vae_st> <audio_vae_st> [lora_st] [seed]` chains the full ref_ltx23_121f
+workflow: encoder → connector → 8-step base (+distilled LoRA) → x2 upscaler →
+3-step refine → tiled VAE decode + audio chain → frames.rgb24 + audio.wav →
+ffmpeg mp4 (h264/yuv420p/crf14, spawned via CreateProcessA). Geometry fixed to
+121f@24fps 512x768. Env: `LTX_PE_CHECK=<dump5d>` diffs built PEs vs the capture;
+`LTX_PE_USE_DUMP5D=<dir>` swaps in the capture's base PEs (debug isolation).
+Remaining:
+1. Verify the connector-fix run vs `tests/ref_ltx23_121f.mp4` (frames + audio).
+2. Settle the 4–5% PE element mismatch (built vs dump5d) — suspected bf16 rounding.
+3. I2V / V2V / Audio / Last-frame / Mid-frame conditioning branches.
+4. GUI rev 3: prompt + negative fields, mode toggles, **all directory/model-path
    settings in an Options page** (owner rejected rev 2's layout).
 
 ## Current state — back half + weights DONE and validated
