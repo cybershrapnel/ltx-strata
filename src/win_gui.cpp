@@ -309,20 +309,17 @@ void load_settings() {
 void do_run(HWND hwnd) {
     if (g_job.running) return;
     save_settings();
-    // Conditioning: Image 1 at ANY position is WIRED (image pinned into the latent
-    // at that frame, both sampler stages, KSamplerX0Inpaint parity + LTXVPreprocess
-    // x264 compression round-trip). Video (V2V), audio (A2V) and extra image slots
+    // Conditioning: Image slots 1-3 at ANY position are WIRED (each image pinned
+    // into the latent at its frame, both sampler stages, KSamplerX0Inpaint parity
+    // + LTXVPreprocess x264 compression round-trip). Video (V2V) and audio (A2V)
     // are pending engine paths - refuse plainly, never silently fall back to T2V.
     std::string pend;
     if (g_vidOn) pend += "Video (video-to-video)  ";
     if (g_audOn) pend += "Audio (audio-to-video)  ";
-    for (int i = 1; i < 3; i++)
-        if (g_imgOn[i]) pend += "Image " + std::to_string(i + 1) + "  ";
-    const int pos0 = (int)SendMessageA(g_hImgPos[0], CB_GETCURSEL, 0, 0);
     if (!pend.empty()) {
         log_extra("Selected but not wired in the engine yet: " + pend + "\n");
-        log_extra("Wired now: Image 1 at first/middle/last (image pinned into the latent).\n");
-        log_extra("Pending engine paths: V2V video drive, A2V audio drive, Image 2/3 slots.\n\n");
+        log_extra("Wired now: Image 1/2/3 at first/middle/last (pinned into the latent).\n");
+        log_extra("Pending engine paths: V2V video drive, A2V audio drive.\n\n");
         set_status("Some conditioning paths not implemented yet - see log.");
         return;
     }
@@ -358,8 +355,9 @@ void do_run(HWND hwnd) {
     std::string lora = get_text(g_hOpt[3]);
     if (!lora.empty() && !file_exists(lora))
         missing += std::string("  - LoRA: ") + lora + "\n";
-    if (g_imgOn[0] && !file_exists(get_text(g_hImgP[0])))
-        missing += std::string("  - Image 1: ") + get_text(g_hImgP[0]) + "\n";
+    for (int i = 0; i < 3; i++)
+        if (g_imgOn[i] && !file_exists(get_text(g_hImgP[i])))
+            missing += std::string("  - Image ") + std::to_string(i + 1) + ": " + get_text(g_hImgP[i]) + "\n";
     if (!missing.empty()) {
         log_extra("These files were not found (fix them on the Options page):\n" + missing + "\n");
         set_status("Missing model files - see the Options page.");
@@ -385,15 +383,19 @@ void do_run(HWND hwnd) {
         dur_s,
     };
     { std::lock_guard<std::mutex> lk(g_log_mtx); g_log_extra.clear(); }
-    if (g_imgOn[0]) {   // I2V: image path + strength + position (latent-frame pinning)
+    {   // I2V: every enabled image slot = (path, strength, position) triple -> latent-frame pin
         static const char* const pos_names[3] = { "first", "middle", "last" };
-        const int p = (pos0 >= 0 && pos0 <= 2) ? pos0 : 0;
-        std::string str_s = get_text(g_hImgStr[0]);
-        if (str_s.empty()) str_s = "1.0";
-        args.push_back(get_text(g_hImgP[0]));
-        args.push_back(str_s);
-        args.push_back(pos_names[p]);
-        log_extra("I2V: Image 1 @ " + std::string(pos_names[p]) + ", strength " + str_s + "\n");
+        for (int i = 0; i < 3; i++) {
+            if (!g_imgOn[i]) continue;
+            int p = (int)SendMessageA(g_hImgPos[i], CB_GETCURSEL, 0, 0);
+            if (p < 0 || p > 2) p = 0;
+            std::string str_s = get_text(g_hImgStr[i]);
+            if (str_s.empty()) str_s = "1.0";
+            args.push_back(get_text(g_hImgP[i]));
+            args.push_back(str_s);
+            args.push_back(pos_names[p]);
+            log_extra("I2V: Image " + std::to_string(i + 1) + " @ " + pos_names[p] + ", strength " + str_s + "\n");
+        }
     }
     if (rnd_seed) log_extra("Random seed this run: " + std::to_string(seed) + "\n");
     if (!start_job(args)) {

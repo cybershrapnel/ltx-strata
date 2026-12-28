@@ -68,7 +68,8 @@ int usage() {
         "  Generate (end-to-end prompt -> video + audio, ref_ltx23_121f workflow):\n"
         "  --generate <gemma3_st> <textproj_st> <prompt_file> <out_dir> <gguf>\n"
         "           <ups_st> <video_vae_st> <audio_vae_st> [lora_st] [seed] [duration_s]\n"
-        "           [image_st] [strength] [first|middle|last]  (image pinned into the latent)\n"
+        "           [img1_st] [str1] [pos1] [img2_st] [str2] [pos2] [img3_st] [str3] [pos3]\n"
+        "           (pos = first|middle|last; each image pinned into the latent)\n"
         "        encoder -> 8-step base -> x2 upscaler -> 3-step refine -> tiled\n"
         "        VAE decode -> frames.rgb24 + audio.wav (+ video.mp4 via ffmpeg).\n"
         "        121f @ 24fps, 512x768. Env LTX_PE_CHECK=<dump5d> diffs built PEs.\n"
@@ -4547,8 +4548,7 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
                  const std::string& gguf_path, const std::string& ups_st,
                  const std::string& vae_st, const std::string& aud_st,
                  const std::string& lora = "", int seed = 42, double duration = 5.0,
-                 const std::string& img_path = "", float img_strength = 1.0f,
-                 const std::string& img_pos = "first") {
+                 const std::vector<std::string>& img_args = {}) {
     using namespace ltx_strata;
     const auto t_start = std::chrono::steady_clock::now();
     auto mins = [&]() {
@@ -4874,34 +4874,21 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
     cudaFree(c_rope_v); cudaFree(c_rope_a);
     std::printf("generate: PHASE 0.5 connector OK -> vctx [1024,4096] actx [1024,2048] (%.1f min)\n", mins());
 
-    // ---- I2V conditioning: LTXVImgToVideoInplace x2 (base + refine stages) ----
-    // Image -> ffmpeg bilinear center-resize to latent*32 -> VAE encode (parity-verified
-    // relL2 0.0092) -> enc_pin/enc_pinR f32 CT [128][1*H*W]. Both sampler stages blend the
-    // first latent frame toward these every step = KSamplerX0Inpaint parity (noise_mask ->
-    // denoise_mask: x = x*mask + latent_image*(1-mask), out likewise; mask = 1 - strength).
-    std::vector<float> enc_pin, enc_pinR;
-    float img_mask = 0.0f;
-    size_t img_lidx = 0;   // latent frame the guide is pinned to (first/middle/last)
-    if (!img_path.empty()) {
-        if (img_pos == "middle") img_lidx = (size_t)FB / 2;
-        else if (img_pos == "last") img_lidx = (size_t)FB - 1;
-        else if (img_pos != "first") {
-            std::printf("generate: image position '%s' invalid (first|middle|last)\n", img_pos.c_str());
+    // ---- I2V conditioning: one latent-frame pin per enabled image slot ----
+    // Each (image, strength, position) triple: ffmpeg bilinear center-resize ->
+    // LTXVPreprocess x264 crf-35 round-trip -> VAE encode (parity-verified relL2
+    // 0.0092) at base + refine res -> pin {lidx, mask, encB, encR}. Samplers blend
+    // each pinned latent frame every step = KSamplerX0Inpaint parity (noise_mask ->
+    // denoise_mask: x = x*mask + latent_image*(1-mask), out likewise; mask = 1-strength).
+    // Multiple slots stack: same-position pins blend in slot order (later wins).
+    struct ImgPin { size_t lidx = 0; float mask = 0.f; std::vector<float> encB, encR; };
+    std::vector<ImgPin> img_pins;
+    if (!img_args.empty()) {
+        if (img_args.size() % 3 != 0) {
+            std::printf("generate: image args must be triples (path strength pos), got %zu\n", img_args.size());
             return 1;
         }
-        if (img_lidx >= FB) {
-            std::printf("generate: guide latent idx %zu out of range (FB=%zu)\n", img_lidx, (size_t)FB);
-            return 1;
-        }
-        std::printf("generate: guide pinned at latent frame %zu of %zu (%s)\n",
-                    img_lidx, (size_t)FB, img_pos.c_str());
-        float str = img_strength;
-        if (str < 0.0f) str = 0.0f;
-        if (str > 1.0f) str = 1.0f;
-        img_mask = 1.0f - str;
-        const size_t HBx = (size_t)HB * 2, WBx = (size_t)WB * 2;   // refine latent dims (x2 spatial)
-        std::printf("generate: I2V conditioning: %s (strength %.2f, first frame)\n",
-                    img_path.c_str(), str);
+        const size_t nimg = img_args.size() / 3;
         const char* ffc[] = {
             "J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\.venv\\Lib\\site-packages\\imageio_ffmpeg\\binaries\\ffmpeg-win-x86_64-v9.0.2.exe",
             "ffmpeg",
@@ -4913,12 +4900,7 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
             break;
         }
         if (ff.empty()) { std::printf("generate: no ffmpeg binary found for image decode\n"); return 1; }
-        std::vector<uint16_t> pxR, pxB;
-        if (!image_to_pixels_pl(ff, img_path, out_dir + "/enc_raw_R.raw", (int)WBx * 32, (int)HBx * 32, pxR) ||
-            !image_to_pixels_pl(ff, img_path, out_dir + "/enc_raw_B.raw", (int)WB * 32, (int)HB * 32, pxB)) {
-            std::printf("generate: image decode/resize FAIL\n");
-            return 1;
-        }
+        const size_t HBx = (size_t)HB * 2, WBx = (size_t)WB * 2;   // refine latent dims (x2 spatial)
         SafetensorsFile vst_e;
         if (vst_e.open(vae_st) != ErrorCode::OK) { std::printf("generate: encode vae open FAIL\n"); return 1; }
         VaeW vw_e;
@@ -4951,15 +4933,46 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
             for (size_t i = 0; i < hl.size(); ++i) { B2F b; b.u = (uint32_t)hl[i] << 16; dst[i] = b.f; }
             return true;
         };
-        if (!enc_to_f32(pxR, HBx * 32, WBx * 32, HBx * WBx, enc_pinR) ||
-            !enc_to_f32(pxB, (size_t)HB * 32, (size_t)WB * 32, (size_t)HB * WB, enc_pin)) {
-            std::printf("generate: VAE encode FAIL (I2V conditioning)\n");
-            return 1;
+        for (size_t k = 0; k < nimg; k++) {
+            const std::string& path = img_args[k * 3];
+            const std::string& pos = img_args[k * 3 + 2];
+            float str = (float)std::atof(img_args[k * 3 + 1].c_str());
+            if (str < 0.0f) str = 0.0f;
+            if (str > 1.0f) str = 1.0f;
+            size_t lidx = 0;
+            if (pos == "middle") lidx = (size_t)FB / 2;
+            else if (pos == "last") lidx = (size_t)FB - 1;
+            else if (pos != "first") {
+                std::printf("generate: image position '%s' invalid (first|middle|last)\n", pos.c_str());
+                return 1;
+            }
+            if (lidx >= FB) {
+                std::printf("generate: image %zu guide latent idx %zu out of range (FB=%zu)\n", k + 1, lidx, (size_t)FB);
+                return 1;
+            }
+            std::printf("generate: image %zu pinned at latent frame %zu of %zu (%s, strength %.2f)\n",
+                        k + 1, lidx, (size_t)FB, pos.c_str(), str);
+            std::vector<uint16_t> pxR, pxB;
+            const std::string tag = "/enc_raw_" + std::to_string(k);
+            if (!image_to_pixels_pl(ff, path, out_dir + tag + "_R.raw", (int)WBx * 32, (int)HBx * 32, pxR) ||
+                !image_to_pixels_pl(ff, path, out_dir + tag + "_B.raw", (int)WB * 32, (int)HB * 32, pxB)) {
+                std::printf("generate: image %zu decode/resize FAIL\n", k + 1);
+                return 1;
+            }
+            ImgPin pin;
+            pin.lidx = lidx;
+            pin.mask = 1.0f - str;
+            if (!enc_to_f32(pxR, HBx * 32, WBx * 32, HBx * WBx, pin.encR) ||
+                !enc_to_f32(pxB, (size_t)HB * 32, (size_t)WB * 32, (size_t)HB * WB, pin.encB)) {
+                std::printf("generate: image %zu VAE encode FAIL\n", k + 1);
+                return 1;
+            }
+            img_pins.push_back(std::move(pin));
         }
         cudaFree(e_px); cudaFree(e_lat); cudaFree(e_a); cudaFree(e_a2); cudaFree(e_a3);
         cudaFree(e_col); cudaFree(e_wt); cudaFree(e_bt);
-        std::printf("generate: I2V encode OK: base latent %zux%zu, refine %zux%zu (%.1f min)\n",
-                    (size_t)HB, (size_t)WB, HBx, WBx, mins());
+        std::printf("generate: I2V encode OK: %zu pin(s), base latent %zux%zu, refine %zux%zu (%.1f min)\n",
+                    img_pins.size(), (size_t)HB, (size_t)WB, HBx, WBx, mins());
     }
 
     // ================= PHASE 1: base sampler (8 steps) =================
@@ -4989,13 +5002,13 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
         cudaMemcpy(ev_h.data(), eemb[0], 4096 * 2, cudaMemcpyDeviceToHost);
         cudaMemcpy(ea_h.data(), eemb[1], 2048 * 2, cudaMemcpyDeviceToHost);
         cudaMemcpy(x_h.data(), d_x, NPB * 4, cudaMemcpyDeviceToHost);
-        if (!enc_pin.empty()) {   // KSamplerX0Inpaint parity: blend guide latent frame toward encoded image
+        for (const auto& pin : img_pins) {   // KSamplerX0Inpaint parity: blend each pinned latent frame
             const size_t HW = (size_t)HB * WB;
             for (size_t c = 0; c < 128; c++) {
-                float* xp = x_h.data() + c * TvB + img_lidx * HW;
-                const float* ep = enc_pin.data() + c * HW;
+                float* xp = x_h.data() + c * TvB + pin.lidx * HW;
+                const float* ep = pin.encB.data() + c * HW;
                 for (size_t t = 0; t < HW; t++)
-                    xp[t] = img_mask * xp[t] + (1.0f - img_mask) * ep[t];
+                    xp[t] = pin.mask * xp[t] + (1.0f - pin.mask) * ep[t];
             }
         }
         for (size_t k = 0; k < NVB; k++) lat_v[k] = ltx::f32_to_bf16_rne(x_h[k]);
@@ -5028,13 +5041,13 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
         for (size_t k = 0; k < NVB; k++) vpack[k] = lat_v[k];
         for (size_t k = 0; k < NA; k++) vpack[NVB + k] = lat_a[k];
         ltx_denoise_f32(x_h.data(), vpack.data(), sig_base[i], x0_h.data(), NPB);
-        if (!enc_pin.empty()) {   // pin the x0 prediction on conditioned frames (out*mask + lat*(1-mask))
+        for (const auto& pin : img_pins) {   // pin the x0 prediction on conditioned frames (out*mask + lat*(1-mask))
             const size_t HW = (size_t)HB * WB;
             for (size_t c = 0; c < 128; c++) {
-                float* op = x0_h.data() + c * TvB + img_lidx * HW;
-                const float* ep = enc_pin.data() + c * HW;
+                float* op = x0_h.data() + c * TvB + pin.lidx * HW;
+                const float* ep = pin.encB.data() + c * HW;
                 for (size_t t = 0; t < HW; t++)
-                    op[t] = img_mask * op[t] + (1.0f - img_mask) * ep[t];
+                    op[t] = pin.mask * op[t] + (1.0f - pin.mask) * ep[t];
             }
         }
         cudaMemcpy(d_x0, x0_h.data(), NPB * 4, cudaMemcpyHostToDevice);
@@ -5118,13 +5131,13 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
         cudaMemcpy(ev_h.data(), eemb[0], 4096 * 2, cudaMemcpyDeviceToHost);
         cudaMemcpy(ea_h.data(), eemb[1], 2048 * 2, cudaMemcpyDeviceToHost);
         cudaMemcpy(rx_h.data(), rx, NPR * 4, cudaMemcpyDeviceToHost);
-        if (!enc_pinR.empty()) {   // refine stage: second LTXVImgToVideoInplace (full-res encode)
+        for (const auto& pin : img_pins) {   // refine stage: full-res encode pins (second Inplace parity)
             const size_t HW = (size_t)HR * WR;
             for (size_t c = 0; c < 128; c++) {
-                float* xp = rx_h.data() + c * TvR + img_lidx * HW;
-                const float* ep = enc_pinR.data() + c * HW;
+                float* xp = rx_h.data() + c * TvR + pin.lidx * HW;
+                const float* ep = pin.encR.data() + c * HW;
                 for (size_t t = 0; t < HW; t++)
-                    xp[t] = img_mask * xp[t] + (1.0f - img_mask) * ep[t];
+                    xp[t] = pin.mask * xp[t] + (1.0f - pin.mask) * ep[t];
             }
         }
         for (size_t k = 0; k < NVR; k++) rlat_v[k] = ltx::f32_to_bf16_rne(rx_h[k]);
@@ -5157,13 +5170,13 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
         for (size_t k = 0; k < NVR; k++) rvpack[k] = rlat_v[k];
         for (size_t k = 0; k < NA; k++) rvpack[NVR + k] = rlat_a[k];
         ltx_denoise_f32(rx_h.data(), rvpack.data(), sig_ref[i], rx0_h.data(), NPR);
-        if (!enc_pinR.empty()) {   // pin the x0 prediction on conditioned frames (refine stage)
+        for (const auto& pin : img_pins) {   // pin the x0 prediction on conditioned frames (refine stage)
             const size_t HW = (size_t)HR * WR;
             for (size_t c = 0; c < 128; c++) {
-                float* op = rx0_h.data() + c * TvR + img_lidx * HW;
-                const float* ep = enc_pinR.data() + c * HW;
+                float* op = rx0_h.data() + c * TvR + pin.lidx * HW;
+                const float* ep = pin.encR.data() + c * HW;
                 for (size_t t = 0; t < HW; t++)
-                    op[t] = img_mask * op[t] + (1.0f - img_mask) * ep[t];
+                    op[t] = pin.mask * op[t] + (1.0f - pin.mask) * ep[t];
             }
         }
         cudaMemcpy(rx0, rx0_h.data(), NPR * 4, cudaMemcpyHostToDevice);
@@ -5876,11 +5889,14 @@ int main(int argc, char** argv) {
         std::string lora = argc > 10 ? argv[10] : "";
         int seed = argc > 11 ? std::atoi(argv[11]) : 42;
         double dur = argc > 12 ? std::atof(argv[12]) : 5.0;
-        std::string img = argc > 13 ? argv[13] : "";
-        float istr = argc > 14 ? (float)std::atof(argv[14]) : 1.0f;
-        std::string ipos = argc > 15 ? argv[15] : "first";
+        std::vector<std::string> img_args;
+        for (int a = 13; a + 2 < argc; a += 3) {
+            img_args.push_back(argv[a]);
+            img_args.push_back(argv[a + 1]);
+            img_args.push_back(argv[a + 2]);
+        }
         return generate_cmd(argv[2], argv[3], argv[4], argv[5], argv[6],
-                            argv[7], argv[8], argv[9], lora, seed, dur, img, istr, ipos);
+                            argv[7], argv[8], argv[9], lora, seed, dur, img_args);
     }
     if (mode == "--lora-test" && argc > 3)
         return lora_test_cmd(argv[2], argv[3]);
