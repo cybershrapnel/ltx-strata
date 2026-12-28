@@ -136,12 +136,12 @@ bool stop_job() {
 enum {
     IDC_PG_GEN = 10, IDC_PG_OPT = 11,
     IDC_MODE = 20, IDC_PROMPT = 21, IDC_NEG = 22, IDC_SEED = 23,
-    IDC_RUN = 24, IDC_STOP = 25, IDC_OPENOUT = 26, IDC_LOG = 27,
+    IDC_RUN = 24, IDC_STOP = 25, IDC_OPENOUT = 26, IDC_LOG = 27, IDC_DUR = 28,
     IDC_OPT0 = 40, IDC_OPT_N = 9,
     IDC_WEBCHK = 60, IDC_WEBPORT = 61, IDC_SAVE = 62,
 };
 
-HWND g_hMode, g_hPrompt, g_hNeg, g_hSeed, g_hRun, g_hStop, g_hOpenOut, g_hLog, g_hStatus;
+HWND g_hMode, g_hPrompt, g_hNeg, g_hSeed, g_hDur, g_hRun, g_hStop, g_hOpenOut, g_hLog, g_hStatus;
 HWND g_hPgGen = nullptr, g_hPgOpt = nullptr, g_hTogGen = nullptr, g_hTogOpt = nullptr;
 HWND g_hWebChk, g_hWebPort, g_hSave;
 HWND g_hOpt[IDC_OPT_N];
@@ -237,6 +237,7 @@ void cfg_set(const char* key, const std::string& v) {
 
 void save_settings() {
     cfg_set("seed", get_text(g_hSeed));
+    cfg_set("duration", get_text(g_hDur));
     cfg_set("mode", std::to_string((int)SendMessageA(g_hMode, CB_GETCURSEL, 0, 0)));
     for (int i = 0; i < IDC_OPT_N; i++) cfg_set(g_opts[i].key, get_text(g_hOpt[i]));
     cfg_set("webport", get_text(g_hWebPort));
@@ -251,6 +252,7 @@ void load_settings() {
         set_text(g_hOpt[i], cfg_get(g_opts[i].key, def.c_str()));
     }
     set_text(g_hSeed, cfg_get("seed", "42"));
+    set_text(g_hDur, cfg_get("duration", "5"));
     int m = atoi(cfg_get("mode", "0").c_str());
     if (m < 0 || m > 5) m = 0;
     SendMessageA(g_hMode, CB_SETCURSEL, m, 0);
@@ -276,6 +278,8 @@ void do_run(HWND hwnd) {
     }
     std::string seed_s = get_text(g_hSeed);
     int seed = seed_s.empty() ? 42 : atoi(seed_s.c_str());
+    std::string dur_s = get_text(g_hDur);
+    if (dur_s.empty() || atof(dur_s.c_str()) <= 0.0) dur_s = "5";
     std::string outdir = get_text(g_hOpt[8]);
     if (outdir.empty()) outdir = exe_dir() + "\\output";
 
@@ -310,6 +314,7 @@ void do_run(HWND hwnd) {
         get_text(g_hOpt[6]),      // audio VAE
         lora,                     // "" when unused
         std::to_string(seed),
+        dur_s,
     };
     { std::lock_guard<std::mutex> lk(g_log_mtx); g_log_extra.clear(); }
     if (!start_job(args)) {
@@ -317,7 +322,7 @@ void do_run(HWND hwnd) {
         set_status("Could not start the job.");
         return;
     }
-    set_status("Generating... (~5 min on an RTX 3060). video.mp4 will land in: " + outdir);
+    set_status("Generating... video.mp4 will land in: " + outdir);
 }
 
 // Owner-draw rendering for buttons/checkboxes. WM_DRAWITEM goes to the
@@ -455,7 +460,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         InvalidateRect(g_hRun, nullptr, TRUE);
         InvalidateRect(g_hStop, nullptr, TRUE);
         if (running) {
-            if (last_shown != id) { set_status("Generating... output streams below (~5 min on an RTX 3060)."); last_shown = id; }
+            if (last_shown != id) { set_status("Generating... output streams below."); last_shown = id; }
         } else if (id > 0 && last_shown != id) {
             if (ec == 0) set_status("Done! video.mp4 + audio.wav are in the output folder (press \"Open output folder\").");
             else { std::string s = "Job exited with error (code " + std::to_string(ec) + ") - see the log above."; set_status(s); }
@@ -498,7 +503,7 @@ LRESULT CALLBACK PageProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_DRAWITEM:
         // owner-drawn buttons/checkboxes that live on this page
-        if (gui_drawitem((LPDRAWITEMSTRUCT)lParam)) return TRUE;
+        if (gui_drawitem((LPDRAWITEMSTRUCT)l)) return TRUE;
         break;
     }
     WNDPROC orig = (WNDPROC)GetWindowLongPtrA(h, GWLP_USERDATA);
@@ -555,16 +560,22 @@ void create_controls(HWND hwnd) {
     CreateWindowExA(0, "STATIC", "Seed:", WS_CHILD | WS_VISIBLE | SS_LEFT,
                     8, 278, 40, 20, P, nullptr, hi, nullptr);
     g_hSeed = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "42",
-                    WS_CHILD | WS_VISIBLE | ES_NUMBER | ES_AUTOHSCROLL,
-                    52, 274, 80, 26, P, (HMENU)IDC_SEED, hi, nullptr);
+                    WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+                    52, 274, 64, 26, P, (HMENU)IDC_SEED, hi, nullptr);
     use_font(g_hSeed, g_gui_font);
+    CreateWindowExA(0, "STATIC", "Duration (sec):", WS_CHILD | WS_VISIBLE | SS_LEFT,
+                    126, 278, 100, 20, P, nullptr, hi, nullptr);
+    g_hDur = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "5",
+                    WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+                    230, 274, 64, 26, P, (HMENU)IDC_DUR, hi, nullptr);
+    use_font(g_hDur, g_gui_font);
 
     g_hRun = CreateWindowExA(0, "BUTTON", "Generate video", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                    150, 268, 160, 38, P, (HMENU)IDC_RUN, hi, nullptr);
+                    310, 268, 160, 38, P, (HMENU)IDC_RUN, hi, nullptr);
     g_hStop = CreateWindowExA(0, "BUTTON", "Stop", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_DISABLED,
-                    322, 268, 100, 38, P, (HMENU)IDC_STOP, hi, nullptr);
+                    482, 268, 100, 38, P, (HMENU)IDC_STOP, hi, nullptr);
     g_hOpenOut = CreateWindowExA(0, "BUTTON", "Open output folder", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                    434, 268, 170, 38, P, (HMENU)IDC_OPENOUT, hi, nullptr);
+                    594, 268, 170, 38, P, (HMENU)IDC_OPENOUT, hi, nullptr);
     use_font(g_hRun, g_gui_font); use_font(g_hStop, g_gui_font); use_font(g_hOpenOut, g_gui_font);
 
     CreateWindowExA(0, "STATIC", "Output log:", WS_CHILD | WS_VISIBLE | SS_LEFT,

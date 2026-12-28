@@ -67,7 +67,7 @@ int usage() {
         "\n"
         "  Generate (end-to-end prompt -> video + audio, ref_ltx23_121f workflow):\n"
         "  --generate <gemma3_st> <textproj_st> <prompt_file> <out_dir> <gguf>\n"
-        "           <ups_st> <video_vae_st> <audio_vae_st> [lora_st] [seed]\n"
+        "           <ups_st> <video_vae_st> <audio_vae_st> [lora_st] [seed] [duration_s]\n"
         "        encoder -> 8-step base -> x2 upscaler -> 3-step refine -> tiled\n"
         "        VAE decode -> frames.rgb24 + audio.wav (+ video.mp4 via ffmpeg).\n"
         "        121f @ 24fps, 512x768. Env LTX_PE_CHECK=<dump5d> diffs built PEs.\n"
@@ -4491,7 +4491,7 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
                  const std::string& prompt_file, const std::string& out_dir,
                  const std::string& gguf_path, const std::string& ups_st,
                  const std::string& vae_st, const std::string& aud_st,
-                 const std::string& lora = "", int seed = 42) {
+                 const std::string& lora = "", int seed = 42, double duration = 5.0) {
     using namespace ltx_strata;
     const auto t_start = std::chrono::steady_clock::now();
     auto mins = [&]() {
@@ -4536,17 +4536,35 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
     std::printf("generate: PHASE 0 OK  S=%d S_real=%zu -> cond_in [%zu,6144] (%.1f min)\n",
                 enc.S, S_real, S_real, mins());
 
-    // ---- geometry + schedules (ref_ltx23_121f) ----
-    const int FB = 16, HB = 8, WB = 12;                   // base latent
-    const size_t TvB = (size_t)FB * HB * WB;             // 1536
-    const size_t Ta = 126;
+    // ---- geometry + schedules (ref_ltx23_121f, duration-parameterized) ----
+    // Production derivations (nodes_lt_audio.py:154 + audio_vae.py:182,217):
+    //   frames = dur*fps + 1 ; FB = (frames-1)/8 + 1 = 3*dur+1   (fps = 24)
+    //   Ta = round((frames/fps) * latents_per_second), LPS = 16000/160/4 = 25
+    //        => Ta = 25*dur+1 ; mel_frames = (Ta-1)*4+1 = 100*dur+1
+    //   T16 = mel*160 (16 kHz) ; F48 = T16/80 ; T48 = 3*T16 (48 kHz)
+    int D = (int)std::lround(duration);
+    if (D < 1) D = 1;
+    if (D > 30) D = 30;
+    if ((double)D != duration)
+        std::printf("generate: duration %.2f s -> %d s (integer seconds; frames = 24*s+1)\n", duration, D);
+    const int FPS = 24;
+    const int FB = 3 * D + 1, HB = 8, WB = 12;           // base latent (384x256 px)
+    const size_t frames_n = (size_t)(FPS * D + 1);
+    const size_t TvB = (size_t)FB * HB * WB;
+    const size_t Ta = (size_t)(25 * D + 1);
     const size_t NVB = 128 * TvB;
-    const size_t NA = 8 * Ta * 16;                       // 16128
+    const size_t NA = 8 * Ta * 16;
     const size_t NPB = NVB + NA;
-    const int FR = 16, HR = 16, WR = 24;                 // refine latent
-    const size_t TvR = (size_t)FR * HR * WR;             // 6144
+    const int FR = FB, HR = 16, WR = 24;                 // refine latent (x2 spatial)
+    const size_t TvR = (size_t)FR * HR * WR;
     const size_t NVR = 128 * TvR;
     const size_t NPR = NVR + NA;
+    const size_t mel_frames = (Ta - 1) * 4 + 1;
+    const size_t T16 = mel_frames * 160;
+    const size_t F48 = T16 / 80;
+    const size_t T48 = T16 * 3;
+    std::printf("generate: duration %d s -> %zu frames @ %d fps | latent %dx%dx%d -> refine %dx%dx%d | Ta=%zu mel=%zu\n",
+                D, frames_n, FPS, FB, HB, WB, FR, HR, WR, Ta, mel_frames);
     // DiT consumes CONNECTOR output: register-padded to 1024 rows, rms-normed
     // (per-row RMS=1) — dump5d's v_context/a_context ARE this tensor.
     const size_t S_ctx = 1024;
@@ -5015,28 +5033,28 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
     if (ast.open(aud_st) != ErrorCode::OK) { std::printf("generate: audio vae open FAIL\n"); return 1; }
     AudioVaeW aw;
     if (aw.load(ast) != ErrorCode::OK) { std::printf("generate: audio vae load FAIL\n"); return 1; }
-    const size_t amaxact = audio_vae_max_act_numel(126, 16);
+    const size_t amaxact = audio_vae_max_act_numel((int)Ta, 16);
     const size_t acol_n = 80u * 1024 * 1024, awt_n = 2400ull * 1024, abt_n = 1024;
     uint16_t *a_act = nullptr, *a_act2 = nullptr, *a_act3 = nullptr, *a_col = nullptr,
             *a_w = nullptr, *a_b = nullptr, *a_lat = nullptr, *a_mel = nullptr;
     if (cudaMalloc(&a_act, amaxact * 2) || cudaMalloc(&a_act2, amaxact * 2) || cudaMalloc(&a_act3, amaxact * 2) ||
         cudaMalloc(&a_col, acol_n * 2) || cudaMalloc(&a_w, awt_n * 2) || cudaMalloc(&a_b, abt_n * 2) ||
-        cudaMalloc(&a_lat, NA * 2) || cudaMalloc(&a_mel, 2 * 501 * 64 * 2)) {
+        cudaMalloc(&a_lat, NA * 2) || cudaMalloc(&a_mel, 2 * mel_frames * 64 * 2)) {
         std::printf("generate: audio scratch FAIL\n"); return 1;
     }
     cudaMemcpy(a_lat, h_alat.data(), NA * 2, cudaMemcpyHostToDevice);
     AudioVaeScratch asc;
     if (asc.bind(a_act, amaxact, a_act2, amaxact, a_act3, amaxact, a_col, acol_n, a_w, awt_n, a_b, abt_n)
         != ErrorCode::OK) { std::printf("generate: audio bind FAIL\n"); return 1; }
-    if (audio_vae_decode(aw, asc, a_lat, 126, 16, a_mel) != ErrorCode::OK) { std::printf("generate: audio_vae_decode FAIL\n"); return 1; }
+    if (audio_vae_decode(aw, asc, a_lat, (int)Ta, 16, a_mel) != ErrorCode::OK) { std::printf("generate: audio_vae_decode FAIL\n"); return 1; }
     if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("generate: audio_vae kernel FAIL\n"); return 1; }
-    // mel [1,2,501,64] -> voc_in [128,501] (cat ch0,ch1 after transpose(2,3))
-    std::vector<uint16_t> h_mel(2 * 501 * 64), voc_in(128 * 501);
+    // mel [1,2,mel_frames,64] -> voc_in [128,mel_frames] (cat ch0,ch1 after transpose(2,3))
+    std::vector<uint16_t> h_mel(2 * mel_frames * 64), voc_in(128 * mel_frames);
     cudaMemcpy(h_mel.data(), a_mel, h_mel.size() * 2, cudaMemcpyDeviceToHost);
     for (size_t c = 0; c < 2; c++)
         for (size_t f = 0; f < 64; f++)
-            for (size_t t = 0; t < 501; t++)
-                voc_in[(c * 64 + f) * 501 + t] = h_mel[(c * 501 + t) * 64 + f];
+            for (size_t t = 0; t < mel_frames; t++)
+                voc_in[(c * 64 + f) * mel_frames + t] = h_mel[(c * mel_frames + t) * 64 + f];
     const size_t BUFN = 8u * 1024 * 1024, vcn_wt = 13000000, vcn_bt = 2048;
     std::vector<uint16_t*> hbuf(16, nullptr);
     VocoderScratch vsc;
@@ -5048,17 +5066,16 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
     vsc.wtile_numel = vcn_wt; vsc.btile_numel = vcn_bt;
     uint16_t *d_vocin = nullptr, *d_wav16 = nullptr, *d_mel48 = nullptr,
             *d_res = nullptr, *d_skip = nullptr, *d_wav48 = nullptr;
-    const size_t T16 = 80160, F48 = 1002, T48 = 240480;
-    if (cudaMalloc(&d_vocin, 128 * 501 * 2) || cudaMalloc(&d_wav16, 2 * T16 * 2) ||
+    if (cudaMalloc(&d_vocin, 128 * mel_frames * 2) || cudaMalloc(&d_wav16, 2 * T16 * 2) ||
         cudaMalloc(&d_mel48, 2 * 64 * F48 * 2) || cudaMalloc(&d_res, 2 * T48 * 2) ||
         cudaMalloc(&d_skip, 2 * T48 * 2) || cudaMalloc(&d_wav48, 2 * T48 * 2)) {
         std::printf("generate: audio io alloc FAIL\n"); return 1;
     }
-    cudaMemcpy(d_vocin, voc_in.data(), 128 * 501 * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_vocin, voc_in.data(), 128 * mel_frames * 2, cudaMemcpyHostToDevice);
     VocoderW w_base, w_bwe;
     if (w_base.load(ast) != ErrorCode::OK) { std::printf("generate: vocoder load FAIL\n"); return 1; }
     if (w_bwe.load_bwe(ast) != ErrorCode::OK) { std::printf("generate: bwe load FAIL\n"); return 1; }
-    if (vocoder_forward(w_base, vsc, d_vocin, 64, 501, d_wav16) != ErrorCode::OK) { std::printf("generate: vocoder_forward FAIL\n"); return 1; }
+    if (vocoder_forward(w_base, vsc, d_vocin, 64, (int)mel_frames, d_wav16) != ErrorCode::OK) { std::printf("generate: vocoder_forward FAIL\n"); return 1; }
     if (bwe_mel_forward(w_bwe, vsc, d_wav16, 2, T16, d_mel48) != ErrorCode::OK) { std::printf("generate: bwe_mel FAIL\n"); return 1; }
     if (vocoder_forward(w_bwe, vsc, d_mel48, 64, F48, d_res) != ErrorCode::OK) { std::printf("generate: bwe gen FAIL\n"); return 1; }
     if (bwe_resampler_forward(w_bwe, vsc, d_wav16, 2, T16, d_skip) != ErrorCode::OK) { std::printf("generate: bwe resample FAIL\n"); return 1; }
@@ -5537,8 +5554,9 @@ int main(int argc, char** argv) {
     if (mode == "--generate" && argc > 9) {
         std::string lora = argc > 10 ? argv[10] : "";
         int seed = argc > 11 ? std::atoi(argv[11]) : 42;
+        double dur = argc > 12 ? std::atof(argv[12]) : 5.0;
         return generate_cmd(argv[2], argv[3], argv[4], argv[5], argv[6],
-                            argv[7], argv[8], argv[9], lora, seed);
+                            argv[7], argv[8], argv[9], lora, seed, dur);
     }
     if (mode == "--lora-test" && argc > 3)
         return lora_test_cmd(argv[2], argv[3]);
