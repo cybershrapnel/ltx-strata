@@ -12,8 +12,52 @@ GGUF Q4_K_M DiT weights, and distilled-LoRA merged engine-side.
 Source: `C:\Users\shrap\ltx-strata`. Models live on **J:** (never C:):
 `J:\ComfyUI-Dekstop\ComfyUI\ComfyUI\models\...`.
 
-## Current state — engine is DONE and validated
-Every gate passes. The engine reproduces production ComfyUI **bit-for-bit** on:
+## Front half (text encoder) — VALIDATED 2026-12-27/28 (commit `badb197`)
+The gemma3-12B text encoder is now reproduced and **numerically verified against
+production** end-to-end. This was the last unverified block; the parity gate that
+had been failing is now explained and passed.
+
+- **Critical bug fixed:** the GQA attention kernel requested `S*S*4` = 4 MB of
+  dynamic shared memory (RTX 3060 / SM 8.6 caps 48 KB/block), with no
+  `cudaFuncSetAttribute` opt-in and **no launch error check** — so every launch
+  failed *silently* and all 48 layers ran with garbage attention (tap-1 relL2
+  0.89). Rewrote the kernel to one scores row `[S]` (4 KB) + added a
+  `cudaGetLastError` check. **Kernel launches must never be unchecked.**
+- **Pad-key mask added:** production masks the left-pad tokens
+  (`attention_mask=True`, `llama.py:1097`). `gemma3_forward` now takes
+  `pad_start`; `encode_prompt_to_context` passes `pad_start = S - S_real`.
+- **Verified vs production dumps** (`scratch/prod_hidden/`; ref_prompt = 350 real
+  tokens left-padded to 1024, real rows [674,1024)):
+  - causal-only vs unmasked hidden: relL2 ~1% all taps (was 89%).
+  - pad-masked vs masked hidden: relL2 **0.56%** on real rows.
+  - full encoder `v_context [350,4096]`: relL2 **0.0055**, cosine 1.0000.
+  - full encoder `a_context [350,2048]`: relL2 **0.0066**, cosine 1.0000.
+  Ground truth = production masked hidden + trim (`lt.py:189`) + dual-linear
+  projection in fp32 (`scratch/compute_gt.py` → `gt_v/a_context.f32`).
+
+### Context length = the REAL-token count, NOT 1024 (settled)
+`lt.py:189` trims the hidden to `-sum(attention_mask):` = **real tokens only**
+(350 for the reference prompt), and the DiT's `_prepare_context`
+(`comfy/ldm/lightricks/model.py:895`) does `view(batch,-1,hidden)` with **no
+padding**. So the DiT consumes a `[S_real, ...]` context that varies per prompt.
+**`build/dump5d`'s `v_context [1024]` is a stale/bad capture** (direction
+uncorrelated with any projection of ref_prompt; per-row RMS forced to 1.0) —
+retired as a parity target. `pipe_test`'s hardcoded `Tp_v=1024` mirrors that bad
+capture; the generate path must use `Tp_v = S_real`.
+
+## Next — the generate pipeline (NOT yet wired)
+Back half (DiT→upscaler→refine→VAE) and front half (encoder) are each validated,
+but **no command chains prompt→video yet**. Remaining:
+1. `--generate`: prompt → encoder `[S_real]` contexts → build DiT inputs
+   (vx/ax noise + timesteps + PE + audio/video conditioning) → euler_ancestral
+   8 base steps (+distilled LoRA) → spatial upscaler x2 → 3 refine steps →
+   VAE decode → mp4 (+audio). Must use `Tp_v = S_real`, not 1024.
+2. I2V / V2V / Audio / Last-frame / Mid-frame conditioning branches.
+3. GUI rev 3: prompt + negative fields, mode toggles, **all directory/model-path
+   settings in an Options page** (owner rejected rev 2's layout).
+
+## Current state — back half + weights DONE and validated
+Every back-half gate passes. The engine reproduces production ComfyUI **bit-for-bit** on:
 - All dequantized weights (GPU dequant == prod W16, `0/16777216` mismatches).
 - All LoRA merges (`--lora-merge-all` `checked=1660 fails=0`; scale `1.0`, `alpha==rank`).
 - Block-0 (34/34) and block-24 (33/34) effective weights; all 8 embedders (24 layers);
