@@ -148,6 +148,7 @@ enum {
     IDC_IMGPOS = 79,
     IDC_IMGSTR = 82,
     IDC_AUDC = 85, IDC_AUDP = 86, IDC_AUDB = 87,
+    IDC_VIDC = 88, IDC_VIDP = 89, IDC_VIDB = 90,
     IDC_OPT0 = 40, IDC_OPT_N = 9,
     IDC_WEBCHK = 60, IDC_WEBPORT = 61, IDC_SAVE = 62,
 };
@@ -155,13 +156,14 @@ enum {
 HWND g_hPrompt, g_hNeg, g_hSeed, g_hDur, g_hRun, g_hStop, g_hOpenOut, g_hLog, g_hStatus;
 HWND g_hImgC[3], g_hImgP[3], g_hImgB[3], g_hImgPos[3], g_hImgStr[3];
 HWND g_hAudC, g_hAudP, g_hAudB;
+HWND g_hVidC, g_hVidP, g_hVidB;
 HWND g_hPgGen = nullptr, g_hPgOpt = nullptr, g_hTogGen = nullptr, g_hTogOpt = nullptr;
 HWND g_hMain = nullptr;   // main window: page controls forward WM_COMMAND here
 HWND g_hRandSeed = nullptr;
 // BS_OWNERDRAW buttons carry NO internal check state — BM_SETCHECK/BM_GETCHECK
 // are no-ops on them. Check state lives here; gui_drawitem reads it.
 bool g_randSeedOn = false, g_webOn = false;
-bool g_imgOn[3] = { false, false, false }, g_audOn = false;
+bool g_imgOn[3] = { false, false, false }, g_audOn = false, g_vidOn = false;
 HWND g_hWebChk, g_hWebPort, g_hSave;
 HWND g_hOpt[IDC_OPT_N];
 HFONT g_gui_font = nullptr, g_mono_font = nullptr, g_big_font = nullptr;
@@ -258,6 +260,8 @@ void save_settings() {
     }
     cfg_set("aud_on", g_audOn ? "1" : "0");
     cfg_set("aud_path", get_text(g_hAudP));
+    cfg_set("vid_on", g_vidOn ? "1" : "0");
+    cfg_set("vid_path", get_text(g_hVidP));
     for (int i = 0; i < IDC_OPT_N; i++) cfg_set(g_opts[i].key, get_text(g_hOpt[i]));
     cfg_set("webport", get_text(g_hWebPort));
     write_txt(g_prompt_file, to_lf(get_text(g_hPrompt)));
@@ -290,6 +294,9 @@ void load_settings() {
     g_audOn = atoi(cfg_get("aud_on", "0").c_str()) != 0;
     set_text(g_hAudP, cfg_get("aud_path", ""));
     EnableWindow(g_hAudP, g_audOn); EnableWindow(g_hAudB, g_audOn);
+    g_vidOn = atoi(cfg_get("vid_on", "0").c_str()) != 0;
+    set_text(g_hVidP, cfg_get("vid_path", ""));
+    EnableWindow(g_hVidP, g_vidOn); EnableWindow(g_hVidB, g_vidOn);
     set_text(g_hPrompt, to_crlf(read_txt(g_prompt_file)));
     std::string neg;
     if (file_exists(g_neg_file)) neg = read_txt(g_neg_file); else neg = "animation, cartoon";
@@ -302,23 +309,22 @@ void load_settings() {
 void do_run(HWND hwnd) {
     if (g_job.running) return;
     save_settings();
-    // Conditioning toggles: the engine's image/audio paths land in the next build
-    // steps — refuse plainly instead of silently running text-to-video.
-    std::string cond;
-    for (int i = 0; i < 3; i++)
-        if (g_imgOn[i]) {
-            int pos = (int)SendMessageA(g_hImgPos[i], CB_GETCURSEL, 0, 0);
-            cond += "Image " + std::to_string(i + 1) + " (";
-            cond += pos == 1 ? "middle" : (pos == 2 ? "last" : "first");
-            cond += ")  ";
-        }
-    if (g_audOn) cond += "Audio  ";
-    if (!cond.empty()) {
-        log_extra("Conditioning selected: " + cond + "\n");
-        log_extra("The engine's image/audio paths are not implemented yet - they are the next\n");
-        log_extra("build steps (I2V first-frame, multi-guide images, A2V audio drive).\n");
-        log_extra("Run with these toggles off for text-to-video (verified end-to-end).\n\n");
-        set_status("Image/audio conditioning not implemented yet - see log.");
+    // Conditioning: Image 1 @ First is WIRED (I2V v1: first-frame pinning in both
+    // sampler stages, KSamplerX0Inpaint parity). Video (V2V), audio (A2V), extra
+    // images and middle/last positions are pending engine paths - refuse plainly,
+    // never silently fall back to text-to-video.
+    std::string pend;
+    if (g_vidOn) pend += "Video (video-to-video)  ";
+    if (g_audOn) pend += "Audio (audio-to-video)  ";
+    for (int i = 1; i < 3; i++)
+        if (g_imgOn[i]) pend += "Image " + std::to_string(i + 1) + "  ";
+    const int pos0 = (int)SendMessageA(g_hImgPos[0], CB_GETCURSEL, 0, 0);
+    if (g_imgOn[0] && pos0 != 0) pend += "Image 1 at middle/last (multi-guide path)  ";
+    if (!pend.empty()) {
+        log_extra("Selected but not wired in the engine yet: " + pend + "\n");
+        log_extra("Wired now: Image 1 at position FIRST (image-to-video, first-frame pinning).\n");
+        log_extra("Pending engine paths: V2V video drive, A2V audio drive, middle/last image guides.\n\n");
+        set_status("Some conditioning paths not implemented yet - see log.");
         return;
     }
     bool rnd_seed = g_randSeedOn;
@@ -345,6 +351,8 @@ void do_run(HWND hwnd) {
     std::string lora = get_text(g_hOpt[3]);
     if (!lora.empty() && !file_exists(lora))
         missing += std::string("  - LoRA: ") + lora + "\n";
+    if (g_imgOn[0] && !file_exists(get_text(g_hImgP[0])))
+        missing += std::string("  - Image 1: ") + get_text(g_hImgP[0]) + "\n";
     if (!missing.empty()) {
         log_extra("These files were not found (fix them on the Options page):\n" + missing + "\n");
         set_status("Missing model files - see the Options page.");
@@ -370,6 +378,14 @@ void do_run(HWND hwnd) {
         dur_s,
     };
     { std::lock_guard<std::mutex> lk(g_log_mtx); g_log_extra.clear(); }
+    if (g_imgOn[0]) {   // I2V v1: image path + strength + position (first-frame pinning)
+        std::string str_s = get_text(g_hImgStr[0]);
+        if (str_s.empty()) str_s = "1.0";
+        args.push_back(get_text(g_hImgP[0]));
+        args.push_back(str_s);
+        args.push_back("first");
+        log_extra("I2V: Image 1 @ first, strength " + str_s + "\n");
+    }
     if (rnd_seed) log_extra("Random seed this run: " + std::to_string(seed) + "\n");
     if (!start_job(args)) {
         log_extra("Could not start the engine job (is one already running?).\n");
@@ -388,12 +404,13 @@ bool gui_drawitem(LPDRAWITEMSTRUCT di) {
     bool pressed  = (di->itemState & ODS_SELECTED) != 0;
     int id = (int)di->itemID;
     if (id == IDC_WEBCHK || id == IDC_RANDSEED ||
-        (id >= IDC_IMG0 && id <= IDC_IMG0 + 2) || id == IDC_AUDC) {   // owner-drawn checkboxes
+        (id >= IDC_IMG0 && id <= IDC_IMG0 + 2) || id == IDC_AUDC || id == IDC_VIDC) {   // owner-drawn checkboxes
         bool checked;
         if (id == IDC_RANDSEED) checked = g_randSeedOn;
         else if (id == IDC_WEBCHK) checked = g_webOn;
         else if (id >= IDC_IMG0 && id <= IDC_IMG0 + 2) checked = g_imgOn[id - IDC_IMG0];
-        else checked = g_audOn;
+        else if (id == IDC_AUDC) checked = g_audOn;
+        else checked = g_vidOn;
         RECT r = di->rcItem;
         HBRUSH b = CreateSolidBrush(RGB(33, 36, 43));
         FillRect(di->hDC, &r, b); DeleteObject(b);
@@ -527,8 +544,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             cfg_set("aud_on", g_audOn ? "1" : "0");
             InvalidateRect(g_hAudC, nullptr, TRUE);
             UpdateWindow(g_hAudC);
-        } else if (((id >= IDC_IMGB && id <= IDC_IMGB + 2) || id == IDC_AUDB) && code == BN_CLICKED) {
-            HWND edit = (id == IDC_AUDB) ? g_hAudP : g_hImgP[id - IDC_IMGB];
+        } else if (id == IDC_VIDC && code == BN_CLICKED) {
+            g_vidOn = !g_vidOn;
+            EnableWindow(g_hVidP, g_vidOn); EnableWindow(g_hVidB, g_vidOn);
+            cfg_set("vid_on", g_vidOn ? "1" : "0");
+            InvalidateRect(g_hVidC, nullptr, TRUE);
+            UpdateWindow(g_hVidC);
+        } else if (((id >= IDC_IMGB && id <= IDC_IMGB + 2) || id == IDC_AUDB || id == IDC_VIDB) && code == BN_CLICKED) {
+            const bool is_vid = (id == IDC_VIDB);
+            HWND edit = is_vid ? g_hVidP : ((id == IDC_AUDB) ? g_hAudP : g_hImgP[id - IDC_IMGB]);
             const bool is_aud = (id == IDC_AUDB);
             char buf[MAX_PATH] = { 0 }, initdir[MAX_PATH] = { 0 };
             std::string cur = get_text(edit);
@@ -539,9 +563,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             OPENFILENAMEA ofn{ sizeof(ofn) };
             ofn.hwndOwner = hwnd;
-            ofn.lpstrFilter = is_aud
-                ? "Audio files\0*.wav;*.mp3;*.flac;*.ogg;*.m4a\0All files\0*.*\0"
-                : "Image files\0*.png;*.jpg;*.jpeg;*.webp;*.bmp\0All files\0*.*\0";
+            ofn.lpstrFilter = is_vid
+                ? "Video files\0*.mp4;*.mov;*.avi;*.webm;*.mkv\0All files\0*.*\0"
+                : (is_aud
+                    ? "Audio files\0*.wav;*.mp3;*.flac;*.ogg;*.m4a\0All files\0*.*\0"
+                    : "Image files\0*.png;*.jpg;*.jpeg;*.webp;*.bmp\0All files\0*.*\0");
             ofn.lpstrFile = buf; ofn.nMaxFile = MAX_PATH;
             ofn.lpstrInitialDir = initdir[0] ? initdir : nullptr;
             ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
@@ -698,50 +724,64 @@ void create_controls(HWND hwnd) {
         CreateWindowExA(0, "STATIC", "drives the generated audio", WS_CHILD | WS_VISIBLE | SS_LEFT,
                         680, y0 + 3, 216, 20, P, nullptr, hi, nullptr);
     }
+    {   // video row (V2V option — engine path lands after the image path)
+        int y0 = 116;
+        g_hVidC = CreateWindowExA(0, "BUTTON", "Video", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                        8, y0, 88, 26, P, (HMENU)IDC_VIDC, hi, nullptr);
+        use_font(g_hVidC, g_gui_font);
+        g_hVidP = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+                        100, y0 + 1, 540, 24, P, (HMENU)IDC_VIDP, hi, nullptr);
+        use_font(g_hVidP, g_gui_font);
+        g_hVidB = CreateWindowExA(0, "BUTTON", "...", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                        644, y0, 30, 26, P, (HMENU)IDC_VIDB, hi, nullptr);
+        use_font(g_hVidB, g_gui_font);
+        CreateWindowExA(0, "STATIC", "video-to-video drive (engine path in progress)", WS_CHILD | WS_VISIBLE | SS_LEFT,
+                        680, y0 + 3, 216, 20, P, nullptr, hi, nullptr);
+    }
 
     CreateWindowExA(0, "STATIC", "Prompt:", WS_CHILD | WS_VISIBLE | SS_LEFT,
-                    8, 116, 200, 16, P, nullptr, hi, nullptr);
+                    8, 144, 200, 16, P, nullptr, hi, nullptr);
     g_hPrompt = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "",
                     WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL,
-                    8, 134, 900, 76, P, (HMENU)IDC_PROMPT, hi, nullptr);
+                    8, 162, 900, 76, P, (HMENU)IDC_PROMPT, hi, nullptr);
     use_font(g_hPrompt, g_big_font);
 
     CreateWindowExA(0, "STATIC", "Negative prompt:", WS_CHILD | WS_VISIBLE | SS_LEFT,
-                    8, 212, 200, 16, P, nullptr, hi, nullptr);
+                    8, 240, 200, 16, P, nullptr, hi, nullptr);
     g_hNeg = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "",
                     WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL,
-                    8, 230, 900, 36, P, (HMENU)IDC_NEG, hi, nullptr);
+                    8, 258, 900, 36, P, (HMENU)IDC_NEG, hi, nullptr);
     use_font(g_hNeg, g_big_font);
 
     CreateWindowExA(0, "STATIC", "Seed:", WS_CHILD | WS_VISIBLE | SS_LEFT,
-                    8, 278, 36, 20, P, nullptr, hi, nullptr);
+                    8, 306, 36, 20, P, nullptr, hi, nullptr);
     g_hSeed = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "42",
                     WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-                    46, 274, 56, 26, P, (HMENU)IDC_SEED, hi, nullptr);
+                    46, 302, 56, 26, P, (HMENU)IDC_SEED, hi, nullptr);
     use_font(g_hSeed, g_gui_font);
     g_hRandSeed = CreateWindowExA(0, "BUTTON", "Random seed", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                    108, 271, 118, 32, P, (HMENU)IDC_RANDSEED, hi, nullptr);
+                    108, 299, 118, 32, P, (HMENU)IDC_RANDSEED, hi, nullptr);
     use_font(g_hRandSeed, g_gui_font);
     CreateWindowExA(0, "STATIC", "Duration (sec):", WS_CHILD | WS_VISIBLE | SS_LEFT,
-                    234, 278, 96, 20, P, nullptr, hi, nullptr);
+                    234, 306, 96, 20, P, nullptr, hi, nullptr);
     g_hDur = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "5",
                     WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-                    334, 274, 56, 26, P, (HMENU)IDC_DUR, hi, nullptr);
+                    334, 302, 56, 26, P, (HMENU)IDC_DUR, hi, nullptr);
     use_font(g_hDur, g_gui_font);
 
     g_hRun = CreateWindowExA(0, "BUTTON", "Generate video", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                    404, 268, 150, 38, P, (HMENU)IDC_RUN, hi, nullptr);
+                    404, 296, 150, 38, P, (HMENU)IDC_RUN, hi, nullptr);
     g_hStop = CreateWindowExA(0, "BUTTON", "Stop", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_DISABLED,
-                    564, 268, 80, 38, P, (HMENU)IDC_STOP, hi, nullptr);
+                    564, 296, 80, 38, P, (HMENU)IDC_STOP, hi, nullptr);
     g_hOpenOut = CreateWindowExA(0, "BUTTON", "Open output folder", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                    654, 268, 170, 38, P, (HMENU)IDC_OPENOUT, hi, nullptr);
+                    654, 296, 170, 38, P, (HMENU)IDC_OPENOUT, hi, nullptr);
     use_font(g_hRun, g_gui_font); use_font(g_hStop, g_gui_font); use_font(g_hOpenOut, g_gui_font);
 
     CreateWindowExA(0, "STATIC", "Output log:", WS_CHILD | WS_VISIBLE | SS_LEFT,
-                    8, 318, 120, 18, P, nullptr, hi, nullptr);
+                    8, 346, 120, 18, P, nullptr, hi, nullptr);
     g_hLog = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "",
                     WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_HSCROLL,
-                    8, 338, 900, 326, P, (HMENU)IDC_LOG, hi, nullptr);
+                    8, 366, 900, 298, P, (HMENU)IDC_LOG, hi, nullptr);
     use_font(g_hLog, g_mono_font);
 
     // ---------------- Options page ----------------
