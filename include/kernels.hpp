@@ -226,4 +226,21 @@ void d2s_shuffle_pl_gpu(const uint16_t* x, uint16_t* out, size_t T, size_t H, si
 void transpose_ct_pl_gpu(const uint16_t* x, uint16_t* out, size_t C, size_t T, size_t H, size_t W);
 void transpose_pl_ct_gpu(const uint16_t* x, uint16_t* out, size_t C, size_t T, size_t H, size_t W);
 
+// ---- VAE ENCODE (I2V image->latent) ----
+// Causal im2col (CausalConv3d parity): taps (t-2, t-1, t), past filled by replicating
+// the FIRST frame; spatial zero pad. Same k = c*27 + (dt*9+dh*3+dw) layout.
+void im2col_conv3d_k3_causal_pl_gpu(const uint16_t* x, uint16_t* col, size_t T, size_t H, size_t W, size_t C,
+                                    size_t t0, size_t tcount);
+// patchify 4x4: x PL [H,W,3] -> out PL [H/4,W/4,48]; ch = c*16 + r*4 + q (r=w-offset, q=h-offset).
+void patchify4_pl_gpu(const uint16_t* x, uint16_t* out, size_t H, size_t W);
+// SpaceToDepthDownsample single chunk: out[to,ho,wo,k] = mean_G(fold(x)[kG..kG+G-1]) + fold(conv_y)[k];
+// fold f = ((c*p1+ti)*p2+hi)*p3+wi; conv branch k = cc*P + ti*(p2*p3) + hi*p3 + wi.
+void s2d_down_pl_gpu(const uint16_t* x, const uint16_t* conv_y, uint16_t* out,
+                     size_t T, size_t H, size_t W, size_t Cin, size_t Cconv,
+                     int p1, int p2, int p3, size_t G);
+// Encoder tail: PL [T,H,W,129] raw conv_out -> normalized CT [1,128,T,H,W] bf16 bits
+// (first 128 channels, (x-mean)/std per channel, f32 math, one bf16 rounding).
+void normalize_pl_ct129_gpu(const uint16_t* x, uint16_t* out_ct, const uint16_t* dmean, const uint16_t* dstd,
+                            size_t T, size_t H, size_t W);
+
 } // namespace ltx_strata

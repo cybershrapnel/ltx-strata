@@ -1145,6 +1145,143 @@ void im2col_conv3d_k3_pl_gpu(const uint16_t* x, uint16_t* col, size_t T, size_t 
     k_im2col_k3<<<blocks < 65535 ? blocks : 65535, 256>>>(x, col, T, H, W, C, t0, tcount);
 }
 
+// ------------------------------------------------- VAE ENCODE (I2V) ----------
+// Causal im2col: taps look at (t-2, t-1, t); the past is filled by replicating the
+// FIRST frame (CausalConv3d parity: pieces=[f0,f0,x...] then k3 conv, no future pad).
+__global__ void k_im2col_k3_causal(const uint16_t* __restrict__ x, uint16_t* __restrict__ col,
+                                   size_t T, size_t H, size_t W, size_t C, size_t t0, size_t tcount) {
+    const size_t K27C = 27 * C;
+    const size_t total = tcount * H * W * K27C;
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        const size_t k = idx % K27C;
+        const size_t m = idx / K27C;
+        const size_t hw = m % (H * W);
+        const size_t t = t0 + m / (H * W);
+        const size_t h = hw / W;
+        const size_t w = hw % W;
+        const size_t c = k / 27;
+        const size_t r = k % 27;           // r = dt*9 + dh*3 + dw
+        const int dt = (int)(r / 9), dh = (int)((r / 3) % 3), dw = (int)(r % 3);
+        int tt = (int)t + dt - 2;          // causal: window (t-2, t-1, t)
+        tt = tt < 0 ? 0 : tt;              // replicate FIRST frame into the past
+        const int hh = (int)h + dh - 1;    // spatial: zero pad
+        const int ww = (int)w + dw - 1;
+        uint16_t v = 0;
+        if (hh >= 0 && hh < (int)H && ww >= 0 && ww < (int)W)
+            v = x[((tt * H + hh) * W + ww) * C + c];
+        col[m * K27C + k] = v;
+    }
+}
+
+void im2col_conv3d_k3_causal_pl_gpu(const uint16_t* x, uint16_t* col, size_t T, size_t H, size_t W, size_t C,
+                                    size_t t0, size_t tcount) {
+    const size_t total = tcount * H * W * 27 * C;
+    const int blocks = (int)((total + 255) / 256);
+    k_im2col_k3_causal<<<blocks < 65535 ? blocks : 65535, 256>>>(x, col, T, H, W, C, t0, tcount);
+}
+
+// patchify 4x4 (encoder front end): x PL [H,W,3] -> out PL [H/4,W/4,48].
+// rearrange "b c (h q) (w r) -> b (c r q) h w":  ch = c*16 + r*4 + q
+// (r = column offset inside the patch, q = row offset).
+__global__ void k_patchify4(const uint16_t* __restrict__ x, uint16_t* __restrict__ out, size_t H, size_t W) {
+    const size_t Hp = H / 4, Wp = W / 4;
+    const size_t total = Hp * Wp * 48;
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        const size_t ch = idx % 48;
+        const size_t pw = (idx / 48) % Wp;
+        const size_t ph = idx / (48 * Wp);
+        const size_t c = ch / 16, r = (ch / 4) % 4, q = ch % 4;
+        out[idx] = x[(((ph * 4 + q) * W) + (pw * 4 + r)) * 3 + c];
+    }
+}
+
+void patchify4_pl_gpu(const uint16_t* x, uint16_t* out, size_t H, size_t W) {
+    const size_t total = (H / 4) * (W / 4) * 48;
+    const int blocks = (int)((total + 255) / 256);
+    k_patchify4<<<blocks < 65535 ? blocks : 65535, 256>>>(x, out, H, W);
+}
+
+// SpaceToDepthDownsample (single chunk): out[to,ho,wo,k] =
+//     mean_G( fold(x)[k*G .. k*G+G-1] )  +  fold(conv_y)[k]
+// fold index f = ((c*p1 + ti)*p2 + hi)*p3 + wi  ->  t=to*p1+ti, h=ho*p2+hi, w=wo*p3+wi.
+// conv branch: k = cc*P + ti*(p2*p3) + hi*p3 + wi over conv_y (Cconv channels).
+// Rounding matches torch: mean -> bf16 store, conv output already bf16, add -> bf16.
+__global__ void k_s2d_down(const uint16_t* __restrict__ x, const uint16_t* __restrict__ conv_y,
+                           uint16_t* __restrict__ out, size_t T, size_t H, size_t W,
+                           size_t Cin, size_t Cconv, int p1, int p2, int p3, size_t G) {
+    const size_t To = T / (size_t)p1, Ho = H / (size_t)p2, Wo = W / (size_t)p3;
+    const size_t P = (size_t)p1 * p2 * p3;
+    const size_t Cout = Cconv * P;
+    const size_t p2p3 = (size_t)p2 * p3;
+    const size_t total = To * Ho * Wo * Cout;
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        const size_t k = idx % Cout;
+        const size_t wo = (idx / Cout) % Wo;
+        const size_t ho = (idx / Cout / Wo) % Ho;
+        const size_t to = idx / (Cout * Ho * Wo);
+        float acc = 0.f;
+        for (size_t g = 0; g < G; ++g) {
+            const size_t f = k * G + g;
+            const size_t c = f / P;
+            const size_t rem = f % P;
+            const size_t ti = rem / p2p3;
+            const size_t rem2 = rem % p2p3;
+            const size_t hi = rem2 / p3;
+            const size_t wi = rem2 % p3;
+            const size_t t = to * p1 + ti, h = ho * p2 + hi, w = wo * p3 + wi;
+            acc += d_bf2f(x[((t * H + h) * W + w) * Cin + c]);
+        }
+        acc = d_bf2f(d_f2bf(acc / (float)G));       // torch mean stores bf16
+        const size_t cc = k / P;
+        const size_t rem = k % P;
+        const size_t ti = rem / p2p3;
+        const size_t rem2 = rem % p2p3;
+        const size_t hi = rem2 / p3;
+        const size_t wi = rem2 % p3;
+        const size_t t = to * p1 + ti, h = ho * p2 + hi, w = wo * p3 + wi;
+        acc += d_bf2f(conv_y[((t * H + h) * W + w) * Cconv + cc]);
+        out[idx] = d_f2bf(acc);
+    }
+}
+
+void s2d_down_pl_gpu(const uint16_t* x, const uint16_t* conv_y, uint16_t* out,
+                     size_t T, size_t H, size_t W, size_t Cin, size_t Cconv,
+                     int p1, int p2, int p3, size_t G) {
+    const size_t total = (T / (size_t)p1) * (H / (size_t)p2) * (W / (size_t)p3)
+                       * Cconv * (size_t)(p1 * p2 * p3);
+    const int blocks = (int)((total + 255) / 256);
+    k_s2d_down<<<blocks < 65535 ? blocks : 65535, 256>>>(x, conv_y, out, T, H, W, Cin, Cconv, p1, p2, p3, G);
+}
+
+// Encoder tail: PL [T,H,W,129] (raw conv_out) -> normalized CT [1,128,T,H,W] bf16 bits.
+// normalize: (x - mean[c]) / std[c] in f32, single bf16 rounding.
+__global__ void k_norm_pl_ct129(const uint16_t* __restrict__ x, uint16_t* __restrict__ out,
+                                const uint16_t* __restrict__ dmean, const uint16_t* __restrict__ dstd,
+                                size_t T, size_t H, size_t W) {
+    const size_t HW = H * W;
+    const size_t total = 128 * T * HW;
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        const size_t c = idx % 128;
+        const size_t hw = (idx / 128) % HW;
+        const size_t t = idx / (128 * HW);
+        const float v = d_bf2f(x[(t * HW + hw) * 129 + c]);
+        const float m = d_bf2f(dmean[c]);
+        const float s = d_bf2f(dstd[c]);
+        out[(c * T + t) * HW + hw] = d_f2bf((v - m) / s);
+    }
+}
+
+void normalize_pl_ct129_gpu(const uint16_t* x, uint16_t* out_ct, const uint16_t* dmean, const uint16_t* dstd,
+                            size_t T, size_t H, size_t W) {
+    const size_t total = 128 * T * H * W;
+    const int blocks = (int)((total + 255) / 256);
+    k_norm_pl_ct129<<<blocks < 65535 ? blocks : 65535, 256>>>(x, out_ct, dmean, dstd, T, H, W);
+}
+
 // ------------------------------------------------- Step 8a: upscaler ops -------
 
 // Block reduction of TWO values at once (one barrier pair; avoids the d_block_sum

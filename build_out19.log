@@ -1,0 +1,33 @@
+'vswhere.exe' is not recognized as an internal or external command,
+operable program or batch file.
+**********************************************************************
+** Visual Studio 2022 Developer Command Prompt v17.0
+** Copyright (c) 2025 Microsoft Corporation
+**********************************************************************
+[vcvarsall.bat] Environment initialized for: 'x64'
+-- Configuring done (1.4s)
+-- Generating done (0.1s)
+-- Build files have been written to: C:/Users/shrap/ltx-strata/build
+=== CONFIGURE OK ===
+[  4%] Building CXX object CMakeFiles/ltx-strata.dir/src/win_gui.cpp.obj
+win_gui.cpp
+C:\Users\shrap\ltx-strata\src\win_gui.cpp(199): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\win_gui.cpp(207): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\win_gui.cpp(279): error C2664: 'int atoi(const char *)': cannot convert argument 1 from 'std::string' to 'const char *'
+C:\Users\shrap\ltx-strata\src\win_gui.cpp(279): note: No user-defined-conversion operator available that can perform this conversion, or the operator cannot be called
+C:\Program Files (x86)\Windows Kits\10\include\10.0.26100.0\ucrt\stdlib.h(451): note: see declaration of 'atoi'
+C:\Users\shrap\ltx-strata\src\win_gui.cpp(279): note: while trying to match the argument list '(std::string)'
+C:\Users\shrap\ltx-strata\src\win_gui.cpp(283): error C2664: 'int atoi(const char *)': cannot convert argument 1 from 'std::string' to 'const char *'
+C:\Users\shrap\ltx-strata\src\win_gui.cpp(283): note: No user-defined-conversion operator available that can perform this conversion, or the operator cannot be called
+C:\Program Files (x86)\Windows Kits\10\include\10.0.26100.0\ucrt\stdlib.h(451): note: see declaration of 'atoi'
+C:\Users\shrap\ltx-strata\src\win_gui.cpp(283): note: while trying to match the argument list '(std::string)'
+C:\Users\shrap\ltx-strata\src\win_gui.cpp(290): error C2664: 'int atoi(const char *)': cannot convert argument 1 from 'std::string' to 'const char *'
+C:\Users\shrap\ltx-strata\src\win_gui.cpp(290): note: No user-defined-conversion operator available that can perform this conversion, or the operator cannot be called
+C:\Program Files (x86)\Windows Kits\10\include\10.0.26100.0\ucrt\stdlib.h(451): note: see declaration of 'atoi'
+C:\Users\shrap\ltx-strata\src\win_gui.cpp(290): note: while trying to match the argument list '(std::string)'
+NMAKE : fatal error U1077: '"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe" -E cmake_cl_compile_depends --dep-file=CMakeFiles\ltx-strata.dir\src\win_gui.cpp.obj.d --working-dir=C:\Users\shrap\ltx-strata\build --filter-prefix="Note: including file: " -- C:\PROGRA~2\MICROS~3\2022\BUILDT~1\VC\Tools\MSVC\1444~1.352\bin\Hostx64\x64\cl.exe @C:\Users\shrap\AppData\Local\Temp\nm2F38.tmp' : return code '0x2'
+Stop.
+NMAKE : fatal error U1077: '"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\bin\HostX64\x64\nmake.exe" -s -f CMakeFiles\ltx-strata.dir\build.make /nologo -SL                 CMakeFiles\ltx-strata.dir\build' : return code '0x2'
+Stop.
+NMAKE : fatal error U1077: '"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\bin\HostX64\x64\nmake.exe" -s -f CMakeFiles\Makefile2 /nologo -LS                 all' : return code '0x2'
+Stop.

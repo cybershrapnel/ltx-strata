@@ -1,0 +1,57 @@
+'vswhere.exe' is not recognized as an internal or external command,
+operable program or batch file.
+**********************************************************************
+** Visual Studio 2022 Developer Command Prompt v17.0
+** Copyright (c) 2025 Microsoft Corporation
+**********************************************************************
+[vcvarsall.bat] Environment initialized for: 'x64'
+-- Configuring done (1.5s)
+-- Generating done (0.1s)
+-- Build files have been written to: C:/Users/shrap/ltx-strata/build
+=== CONFIGURE OK ===
+[  4%] Building CXX object CMakeFiles/ltx-strata.dir/src/win_gui.cpp.obj
+win_gui.cpp
+C:\Users\shrap\ltx-strata\src\win_gui.cpp(184): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\win_gui.cpp(192): warning C4996: 'fopen': This function or variable may be unsafe. Consider using fopen_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details.
+C:\Users\shrap\ltx-strata\src\win_gui.cpp(276): warning C4100: 'hwnd': unreferenced parameter
+[  8%] Linking CXX executable ltx-strata.exe
+[100%] Built target ltx-strata
+=== BUILD OK ===
+ltx-strata (Step 4 build)
+  --selftest-arena [auto|12|16|24]   arena contract self-test on real GPU
+  --ktest [file.gguf]                kernel validation battery (dequant/LN/modulate/GEMM)
+  --inspect <file>                   dump safetensors/GGUF summary
+  --dump-names <file> <out.txt>      one tensor name per line (sorted)
+  --dequant <file.gguf> <tensor> <out.f32>   dequantize tensor to fp32 + stats
+  --nvfp4-dequant <file.st> <prefix> <out> [--bf16]  NVFP4 text-encoder weight dequant
+  --kops-test <dir>             run Step5b stateless ops on dir inputs (x/scale/shift/w/g.bf16 + dims.txt)
+  --rope-test <dir>             split-half rope gate on dir inputs (x_sv/x_sa/rot_sv/rot_sa + dims.txt)
+  --attn-test <dir>             attention gate: per-head GEMM+softmax vs torch flash/math refs
+  --bf16gemm-test <dir>         bf16-out GEMM gate vs torch CPU ref (shapes.txt + a_/b_/ref_ files)
+  --ditblock-test <dir> [gguf]  synthetic one-block forward (finite check) + optional resolver check
+  --sched-test <dir> <gguf>     scheduler gate: 8 embedders + ada expand + PE builds (real weights)
+  --act5d-test <dir> <gguf>     5d: block-0 forward on real comfy dumps (dir = build/dump5d)
+  --lora-merge-test <lora>           8d-2 merge-kernel gate (vs host f32 reference)
+  --lora-singles-test <lora> <gguf>  8d-3 single-shot LoRA coverage gate
+  --dump-tensor <file.st> <tensor> <out.bin> raw safetensors tensor bytes
+
+  Generate (end-to-end prompt -> video + audio, ref_ltx23_121f workflow):
+  --generate <gemma3_st> <textproj_st> <prompt_file> <out_dir> <gguf>
+           <ups_st> <video_vae_st> <audio_vae_st> [lora_st] [seed] [duration_s]
+        encoder -> 8-step base -> x2 upscaler -> 3-step refine -> tiled
+        VAE decode -> frames.rgb24 + audio.wav (+ video.mp4 via ffmpeg).
+        121f @ 24fps, 512x768. Env LTX_PE_CHECK=<dump5d> diffs built PEs.
+
+  Desktop app (native window) + optional web interface:
+  (no args)                        open the native desktop GUI window
+  --gui                            same as no-args (native window)
+  --serve [--port N]               headless web instance (no window)
+  --status [--port N]              query a running instance
+  --run <mode> [args...] [--port N]  start a job on a running instance
+  --logs [--port N]                fetch a running instance's job output
+  --stop [--port N]                stop the running job on an instance
+  --help                           show this message
+
+  The native window runs jobs directly. Tick 'Enable web interface' in the
+  window (or use --serve) to also expose the browser console + this CLI.
+=== RUN EXIT: 0 ===

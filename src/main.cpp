@@ -5610,6 +5610,87 @@ int main(int argc, char** argv) {
     }
     if (mode == "--decode-test" && argc > 4)
         return decode_test_cmd(argv[2], argv[3], argv[4]);
+    if (mode == "--encode-image" && argc > 4) {
+        // I2V encode parity tool: pixels f32 CHW [3,H,W] in [-1,1] ->
+        // latent CT [1,128,1,H/32,W/32] f32. argv: 2=pixels 3=vae_st 4=out [5=H 6=W].
+        const char* px_path = argv[2];
+        const char* vae_path = argv[3];
+        const char* out_path = argv[4];
+        const int H = argc > 5 ? atoi(argv[5]) : 512;
+        const int W = argc > 6 ? atoi(argv[6]) : 768;
+        if (H % 32 || W % 32 || H <= 0 || W <= 0) {
+            std::printf("encode-image: H/W must be positive multiples of 32\n"); return 1;
+        }
+        std::vector<float> px((size_t)3 * H * W);
+        {
+            std::FILE* pf = std::fopen(px_path, "rb");
+            if (!pf) { std::printf("encode-image: cannot open %s\n", px_path); return 1; }
+            const size_t rd = std::fread(px.data(), 4, px.size(), pf);
+            std::fclose(pf);
+            if (rd != px.size()) {
+                std::printf("encode-image: pixels file size mismatch (read %zu of %zu f32)\n", rd, px.size());
+                return 1;
+            }
+        }
+        SafetensorsFile st;
+        if (st.open(vae_path) != ErrorCode::OK) { std::printf("encode-image: st open failed\n"); return 1; }
+        VaeW w;
+        if (w.load(st) != ErrorCode::OK) { std::printf("encode-image: vae weight load failed\n"); return 1; }
+        // host: f32 CHW [-1,1] -> bf16 PL [H,W,3] (round-to-nearest-even = __float2bfloat16_rn)
+        std::vector<uint16_t> px_pl((size_t)H * W * 3);
+        union F2B { float f; uint32_t u; };
+        for (int h = 0; h < H; ++h)
+            for (int ww = 0; ww < W; ++ww)
+                for (int c = 0; c < 3; ++c) {
+                    F2B cvt; cvt.f = px[(size_t)c * H * W + (size_t)h * W + ww];
+                    cvt.u += 0x7FFFu + ((cvt.u >> 16) & 1u);
+                    px_pl[((size_t)h * W + ww) * 3 + c] = (uint16_t)(cvt.u >> 16);
+                }
+        if (lt_init_workspace(64ull * 1024 * 1024) != KernelStatus::OK) {
+            std::printf("encode-image: lt workspace init failed\n"); return 1;
+        }
+        const size_t maxact = vae_encode_max_act_numel(H, W);
+        const size_t maxcol = vae_encode_max_col_numel(H, W);
+        const size_t latn = (size_t)128 * (H / 32) * (W / 32);
+        const size_t wtile_n = 28311552;    // max enc weight: 1024*1024*27
+        uint16_t *dpx = nullptr, *dlat = nullptr, *dact = nullptr, *dact2 = nullptr, *dact3 = nullptr,
+                 *dcol = nullptr, *dwt = nullptr, *dbt = nullptr;
+        if (cudaMalloc(&dpx, px_pl.size() * 2) != cudaSuccess ||
+            cudaMalloc(&dlat, latn * 2) != cudaSuccess ||
+            cudaMalloc(&dact, maxact * 2) != cudaSuccess ||
+            cudaMalloc(&dact2, maxact * 2) != cudaSuccess ||
+            cudaMalloc(&dact3, maxact * 2) != cudaSuccess ||
+            cudaMalloc(&dcol, maxcol * 2) != cudaSuccess ||
+            cudaMalloc(&dwt, wtile_n * 2) != cudaSuccess ||
+            cudaMalloc(&dbt, 8192) != cudaSuccess) {
+            std::printf("encode-image: cudaMalloc failed\n"); return 1;
+        }
+        cudaMemcpy(dpx, px_pl.data(), px_pl.size() * 2, cudaMemcpyHostToDevice);
+        VaeScratch sc;
+        if (sc.bind(dact, maxact, dact2, maxact, dact3, maxact, dcol, maxcol, dwt, wtile_n, dbt, 4096)
+            != ErrorCode::OK) { std::printf("encode-image: scratch bind failed\n"); return 1; }
+        std::printf("encode-image: %dx%d -> latent [1,128,1,%d,%d] (act %zu MB/buf, col %zu MB)\n",
+                    H, W, H / 32, W / 32, maxact * 2 / (1024 * 1024), maxcol * 2 / (1024 * 1024));
+        const ErrorCode rc = vae_video_encode(w, sc, dpx, (size_t)H, (size_t)W, dlat);
+        if (rc != ErrorCode::OK) { std::printf("encode-image: FAIL rc=%d\n", (int)rc); return 1; }
+        std::vector<uint16_t> hlat(latn);
+        cudaMemcpy(hlat.data(), dlat, latn * 2, cudaMemcpyDeviceToHost);
+        std::vector<float> outf(latn);
+        union B2F { uint32_t u; float f; };
+        for (size_t i = 0; i < latn; ++i) {
+            B2F b; b.u = (uint32_t)hlat[i] << 16;
+            outf[i] = b.f;
+        }
+        {
+            std::FILE* of = std::fopen(out_path, "wb");
+            if (!of) { std::printf("encode-image: cannot write %s\n", out_path); return 1; }
+            std::fwrite(outf.data(), 4, outf.size(), of);
+            std::fclose(of);
+        }
+        std::printf("encode-image: DONE -> %s (%zu f32 elems)\n", out_path, outf.size());
+        return 0;
+    }
+
     if (mode == "--generate" && argc > 9) {
         std::string lora = argc > 10 ? argv[10] : "";
         int seed = argc > 11 ? std::atoi(argv[11]) : 42;

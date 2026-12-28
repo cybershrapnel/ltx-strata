@@ -32,6 +32,15 @@ struct VaeW {
     static const int kD2S = 4;      // ub1,ub3,ub5,ub7
     VaeRef d2s_w[kD2S], d2s_b[kD2S];
 
+    // ---- encoder (I2V image->latent path; T=1; config from safetensors __metadata__) ----
+    VaeRef enc_conv_in_w, enc_conv_in_b;    // (128,48,3,3,3) / (128,)
+    VaeRef enc_conv_out_w, enc_conv_out_b;  // (129,1024,3,3,3) / (129,)
+    static const int kEncRes = 18;          // db0:4@128 db2:6@256 db4:4@512 db6:2 db8:2 @1024
+    VaeRef enc_res_c1w[kEncRes], enc_res_c1b[kEncRes], enc_res_c2w[kEncRes], enc_res_c2b[kEncRes];
+    static const int kEncS2D = 4;           // db1 sp(1,2,2)G2  db3 time(2,1,1)G1
+                                            // db5 all(2,2,2)G4 db7 all(2,2,2)G8
+    VaeRef enc_s2d_w[kEncS2D], enc_s2d_b[kEncS2D];
+
     // Resolve every tensor from an open safetensors file. Fails on any missing key.
     ErrorCode load(const SafetensorsFile& st);
 };
@@ -71,5 +80,15 @@ size_t vae_max_act_numel(size_t T, size_t H, size_t W);
 ErrorCode vae_video_decode(const VaeW& w, VaeScratch& sc,
                            const uint16_t* latent_ct, size_t T, size_t H, size_t W,
                            uint16_t* out_ct);
+
+// Encode a single image (I2V v1, T=1): pixels PL [H,W,3] bf16 bits in [-1,1] (device)
+// -> latent CT [1,128,1,H/32,W/32] bf16 bits (device). H,W must be multiples of 32.
+ErrorCode vae_video_encode(const VaeW& w, VaeScratch& sc,
+                           const uint16_t* pixels_pl, size_t H, size_t W,
+                           uint16_t* latent_ct);
+
+// Arena sizing for the encode path (per act buffer; col = one-frame im2col tile).
+size_t vae_encode_max_act_numel(size_t H, size_t W);
+size_t vae_encode_max_col_numel(size_t H, size_t W);
 
 } // namespace ltx_strata
