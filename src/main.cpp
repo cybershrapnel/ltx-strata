@@ -5461,11 +5461,11 @@ static int lora_singles_test_cmd(const std::string& lora_path, const std::string
 }
 
 int main(int argc, char** argv) {
-    // Line-buffer stdout so GUI/pipe consumers see progress live (a pipe is
-    // fully buffered by default). Static buffer: MSVC setvbuf(NULL,...) is
-    // murky and can trip the invalid-parameter fastfail (0xC0000409).
-    static char g_stdout_buf[8192];
-    std::setvbuf(stdout, g_stdout_buf, _IOLBF, sizeof(g_stdout_buf));
+    // Unbuffered stdout: GUI/pipe consumers must see progress live. NOTE: MSVC
+    // setvbuf rejects a NULL buf (invalid-parameter fastfail 0xC0000409), and
+    // _IOLBF with a user buffer did not flush per-line in practice -> _IONBF.
+    static char g_stdout_buf[16];
+    std::setvbuf(stdout, g_stdout_buf, _IONBF, sizeof(g_stdout_buf));
     // No arguments -> launch the native desktop GUI. Headless use is via the
     // explicit flags below; `--help` still prints the CLI reference.
     if (argc < 2) return win_gui_run();
