@@ -347,3 +347,19 @@ int win_gui_run() {
     }
     return (int)msg.wParam;
 }
+
+int ltx_run_process(const std::string& cmdline) {
+    std::vector<char> cmdv(cmdline.begin(), cmdline.end());
+    cmdv.push_back('\0');
+    STARTUPINFOA si{ sizeof(si) };
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessA(nullptr, cmdv.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+        return -2;
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD ec = 1;
+    GetExitCodeProcess(pi.hProcess, &ec);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return (int)ec;
+}

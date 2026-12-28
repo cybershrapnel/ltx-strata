@@ -4517,16 +4517,24 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
         std::printf("generate: PHASE 0 encode FAIL: %s\n", err.c_str());
         return 1;
     }
-    const size_t Tp = (size_t)enc.S_real;          // production trims to the real tokens
+    const size_t S_real = (size_t)enc.S_real;      // encoder trims to the real tokens (lt.py:189)
     if (enc.S_real <= 0 || enc.S_real > enc.S) {
         std::printf("generate: bad S_real %d (S=%d)\n", enc.S_real, enc.S); return 1;
     }
+    if (S_real > 1024) {
+        std::printf("generate: S_real %zu exceeds connector capacity 1024\n", S_real); return 1;
+    }
     const size_t pad0 = (size_t)(enc.S - enc.S_real);
-    std::vector<uint16_t> h_vctx(Tp * 4096), h_actx(Tp * 2048);
-    std::memcpy(h_vctx.data(), enc.v_ctx.data() + pad0 * 4096, Tp * 4096 * 2);
-    std::memcpy(h_actx.data(), enc.a_ctx.data() + pad0 * 2048, Tp * 2048 * 2);
-    std::printf("generate: PHASE 0 OK  S=%d S_real=%zu -> Tp_v=Tp_a=%zu (%.1f min)\n",
-                enc.S, Tp, Tp, mins());
+    // cond_in [S_real, 6144] = cat[video 4096 | audio 2048] (av_model.py:585-602)
+    std::vector<uint16_t> cond_in(S_real * 6144);
+    for (size_t s = 0; s < S_real; s++) {
+        std::memcpy(cond_in.data() + s * 6144,
+                    enc.v_ctx.data() + (pad0 + s) * 4096, 4096 * 2);
+        std::memcpy(cond_in.data() + s * 6144 + 4096,
+                    enc.a_ctx.data() + (pad0 + s) * 2048, 2048 * 2);
+    }
+    std::printf("generate: PHASE 0 OK  S=%d S_real=%zu -> cond_in [%zu,6144] (%.1f min)\n",
+                enc.S, S_real, S_real, mins());
 
     // ---- geometry + schedules (ref_ltx23_121f) ----
     const int FB = 16, HB = 8, WB = 12;                   // base latent
@@ -4539,7 +4547,10 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
     const size_t TvR = (size_t)FR * HR * WR;             // 6144
     const size_t NVR = 128 * TvR;
     const size_t NPR = NVR + NA;
-    const size_t Tp_v = Tp, Tp_a = Tp;
+    // DiT consumes CONNECTOR output: register-padded to 1024 rows, rms-normed
+    // (per-row RMS=1) — dump5d's v_context/a_context ARE this tensor.
+    const size_t S_ctx = 1024;
+    const size_t Tp_v = S_ctx, Tp_a = S_ctx;
     const float sig_base[9] = {1.0f, 0.99375f, 0.9875f, 0.98125f, 0.975f,
                                0.909375f, 0.725f, 0.421875f, 0.0f};
     const float sig_ref[4] = {0.8025f, 0.6332f, 0.3425f, 0.0f};
@@ -4561,6 +4572,28 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
     }
     d_xap = d_ape;    // av_cross_audio_freq_cis aliases the audio self rope
     d_xapR = d_apeR;
+    // debug isolation: use the dump5d capture's base PEs instead of built ones
+    if (const char* ped = std::getenv("LTX_PE_USE_DUMP5D"); ped && *ped) {
+        auto load_dev = [&](const char* name, uint16_t*& dev, size_t n) -> bool {
+            std::vector<uint16_t> h(n);
+            FILE* f = std::fopen((std::string(ped) + "/" + name + ".u16").c_str(), "rb");
+            if (!f) return false;
+            size_t rd = std::fread(h.data(), 2, n, f); std::fclose(f);
+            if (rd != n) return false;
+            void* d = nullptr;
+            if (cudaMalloc(&d, n * 2) != cudaSuccess ||
+                cudaMemcpy(d, h.data(), n * 2, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+            dev = (uint16_t*)d;
+            return true;
+        };
+        if (!load_dev("v_pe", d_vpe, TvB * 32 * 64 * 2 * 2) ||
+            !load_dev("a_pe", d_ape, Ta * 32 * 32 * 2 * 2) ||
+            !load_dev("av_cross_video_freq_cis", d_xvp, TvB * 32 * 32 * 2 * 2)) {
+            std::printf("generate: LTX_PE_USE_DUMP5D load FAIL\n"); return 1;
+        }
+        d_xap = d_ape;   // av_cross_audio == a_pe (identical in the capture)
+        std::printf("generate: base PEs from %s (refine PEs still built)\n", ped);
+    }
     if (const char* pechk = std::getenv("LTX_PE_CHECK"); pechk && *pechk) {
         auto cmp_u16 = [&](const char* name, uint16_t* dev, size_t n) {
             std::vector<uint16_t> a(n), b(n);
@@ -4652,15 +4685,70 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
     };
     if (!read_stat("per_channel_statistics.std-of-means", stdm) ||
         !read_stat("per_channel_statistics.mean-of-means", meanm)) return 1;
-    // ---- contexts + stats H2D ----
+    // ---- stats H2D ----
     auto dup = [&](const std::vector<uint16_t>& h) -> uint16_t* {
         void* d = nullptr;
         if (cudaMalloc(&d, h.size() * 2) != cudaSuccess ||
             cudaMemcpy(d, h.data(), h.size() * 2, cudaMemcpyHostToDevice) != cudaSuccess) return nullptr;
         return (uint16_t*)d;
     };
-    uint16_t *d_vctx = dup(h_vctx), *d_actx = dup(h_actx), *d_std = dup(stdm), *d_mean = dup(meanm);
-    if (!d_vctx || !d_actx || !d_std || !d_mean) { std::printf("generate: ctx H2D FAIL\n"); return 1; }
+    uint16_t *d_std = dup(stdm), *d_mean = dup(meanm);
+    if (!d_std || !d_mean) { std::printf("generate: stats H2D FAIL\n"); return 1; }
+
+    // ---- PHASE 0.5: embeddings connector (av_model.py:561-602, gate 7d PASS) ----
+    // cond_in [S_real,6144] -> split + register-pad to 1024 -> 8+8 gated-self-attn
+    // connector layers (1D split rope) -> final rms_norm => DiT v_context [1024,4096]
+    // + a_context [1024,2048], per-row RMS=1. Feeding the raw projection output here
+    // instead (std~5) saturates the cross-attention and produces noise.
+    const size_t CV = 4096, CA = 2048, CP = CV + CA;
+    ConnectorW cw;
+    if (resolve_connector_weights(g, cw) != ErrorCode::OK) { std::printf("generate: connector weights FAIL\n"); return 1; }
+    auto load_reg = [&](const char* name, size_t inner, std::vector<uint16_t>& reg) -> bool {
+        const GGUFTensorInfo* t = g.find_tensor(name);
+        if (!t || t->type != GGUF_F32) { std::printf("generate: register %s missing/not-f32\n", name); return false; }
+        const float* src = (const float*)g.tensor_data(*t);
+        size_t ne = (size_t)128 * inner;
+        reg.resize(ne);
+        for (size_t i = 0; i < ne; i++) reg[i] = ltx::f32_to_bf16_rne(src[i]);
+        return true;
+    };
+    std::vector<uint16_t> reg_v, reg_a;
+    if (!load_reg("video_embeddings_connector.learnable_registers", CV, reg_v) ||
+        !load_reg("audio_embeddings_connector.learnable_registers", CA, reg_a)) return 1;
+    std::vector<uint16_t> vid_pad(S_ctx * CV), aud_pad(S_ctx * CA);
+    for (size_t s = 0; s < S_real; s++) {
+        std::memcpy(vid_pad.data() + s * CV, cond_in.data() + s * CP, CV * 2);
+        std::memcpy(aud_pad.data() + s * CA, cond_in.data() + s * CP + CV, CA * 2);
+    }
+    for (size_t s = S_real; s < S_ctx; s++) {
+        std::memcpy(vid_pad.data() + s * CV, reg_v.data() + (s % 128) * CV, CV * 2);
+        std::memcpy(aud_pad.data() + s * CA, reg_a.data() + (s % 128) * CA, CA * 2);
+    }
+    uint16_t *c_rope_v = nullptr, *c_rope_a = nullptr;
+    if (build_connector_rope(S_ctx, &c_rope_v, &c_rope_a) != ErrorCode::OK) {
+        std::printf("generate: connector rope FAIL\n"); return 1;
+    }
+    DitBlockAct cact{};
+    const size_t cwork_n = S_ctx * 32768, cscores_n = S_ctx * S_ctx;
+    const size_t craw_n = 64u * 1024 * 1024, cwtile_n = (size_t)16384 * CV, cbtile_n = 32768;
+    uint16_t *d_vctx = nullptr, *d_actx = nullptr;
+    if (cudaMalloc((void**)&d_vctx, S_ctx * CV * 2) || cudaMalloc((void**)&d_actx, S_ctx * CA * 2) ||
+        cudaMalloc((void**)&cact.work, cwork_n * 2) || cudaMalloc((void**)&cact.scores, cscores_n * 4) ||
+        cudaMalloc((void**)&cact.probs, cscores_n * 2) || cudaMalloc(&cact.raw, craw_n) ||
+        cudaMalloc((void**)&cact.wtile, cwtile_n * 2) || cudaMalloc((void**)&cact.btile, cbtile_n * 2)) {
+        std::printf("generate: connector scratch FAIL\n"); return 1;
+    }
+    cact.work_elems = cwork_n; cact.scores_elems = cscores_n; cact.probs_elems = cscores_n;
+    cact.raw_bytes = craw_n; cact.wtile_elems = cwtile_n; cact.btile_elems = cbtile_n;
+    cudaMemcpy(d_vctx, vid_pad.data(), S_ctx * CV * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_actx, aud_pad.data(), S_ctx * CA * 2, cudaMemcpyHostToDevice);
+    if (connector_forward(cw, d_vctx, d_actx, S_ctx, c_rope_v, c_rope_a, cact) != ErrorCode::OK) {
+        std::printf("generate: connector_forward FAIL\n"); return 1;
+    }
+    cudaFree(cact.work); cudaFree(cact.scores); cudaFree(cact.probs); cudaFree(cact.raw);
+    cudaFree(cact.wtile); cudaFree(cact.btile);
+    cudaFree(c_rope_v); cudaFree(c_rope_a);
+    std::printf("generate: PHASE 0.5 connector OK -> vctx [1024,4096] actx [1024,2048] (%.1f min)\n", mins());
 
     // ================= PHASE 1: base sampler (8 steps) =================
     std::printf("generate: PHASE 1 base sampler, 8 steps, Tv=%zu (%.1f min)\n", TvB, mins());
@@ -5024,7 +5112,7 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
                 " -c:v libx264 -pix_fmt yuv420p -crf 14 -preset medium"
                 " -c:a aac -b:a 192k \"" + fmp4 + "\"";
             std::printf("  mux: %s\n", cmd.c_str());
-            int rc = std::system(cmd.c_str());
+            int rc = ltx_run_process(cmd);   // CreateProcessA: no cmd.exe quoting pitfalls
             if (rc == 0 && std::filesystem::exists(fmp4)) {
                 std::printf("generate: PHASE 5 OK -> %s (%lld bytes)\n", fmp4.c_str(),
                             (long long)std::filesystem::file_size(fmp4));
