@@ -4499,6 +4499,52 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
     };
     std::filesystem::create_directories(out_dir);
 
+    // ---- VRAM preflight: fail BEFORE any compute when this duration's peak
+    // scratch cannot fit. Dominated by PHASE 4 decode (3x full-frame arenas +
+    // blend + tile outputs) and PHASE 3 refine (attention scores ~ Tv^2).
+    // Geometry re-derived here (mirrors the block after PHASE 0) so the check
+    // runs before the 2.3-min encoder. Conservative: refine side counts base+
+    // refine scratch together, phase 4 counts the full-W arena the code allocs.
+    {
+        auto peak_for = [](int D) -> double {
+            const size_t FB = 3ull * (size_t)D + 1;       // base latent frames
+            const size_t TvB = FB * 8 * 12, TvR = FB * 16 * 24;
+            const double refine_side = (double)TvR * TvR * 6.0 + (double)TvR * 65536.0
+                                     + (double)TvB * TvB * 6.0 + (double)TvB * 65536.0;
+            const size_t t5 = 8ull * FB - 7;               // decoded frames = 24D+1
+            const size_t maxact = t5 * 128 * 192 * 128;    // ub7/ub8 term (H=16, W=24)
+            const size_t NW = 3ull * t5 * 512 * 768;
+            const double phase4 = (double)maxact * 6.0                    // act/act2/act3 bf16
+                                + 268435456.0 * 2.0                       // col arena
+                                + 4096.0 * 1024.0 * 27.0 * 2.0            // weight-tile arena
+                                + (double)NW * 4.0                        // blend f32
+                                + (double)(3ull * t5 * 512 * 512 * 2 + 3ull * t5 * 512 * 320 * 2);
+            double peak = refine_side > phase4 ? refine_side : phase4;
+            return peak + 1.5e9;   // + weights/latents/PE/CUDA context
+        };
+        int Dv = (int)lround(duration);
+        if (Dv < 1) Dv = 1;
+        if (Dv > 30) Dv = 30;
+        cudaFree(0);   // ensure a CUDA context exists
+        size_t freeb = 0, totalb = 0;
+        if (cudaMemGetInfo(&freeb, &totalb) == cudaSuccess) {
+            const double budget = (double)freeb - 3.0e8;   // 300 MB headroom
+            const double need = peak_for(Dv);
+            if (need > budget) {
+                int best = 0;
+                for (int d = Dv; d >= 1; d--)
+                    if (peak_for(d) <= budget) { best = d; break; }
+                std::printf("generate: VRAM preflight FAIL - duration %d s needs ~%.1f GB peak scratch, but only %.1f GB of %.1f GB is free.\n",
+                            Dv, need / 1e9, freeb / 1e9, totalb / 1e9);
+                if (best > 0)
+                    std::printf("generate: max duration that fits right now: %d s. Longer videos need the temporal-tiled decode work item.\n", best);
+                else
+                    std::printf("generate: even 1 s does not fit - close other GPU apps and retry.\n");
+                return 1;
+            }
+        }
+    }
+
     // ---- prompt ----
     std::string prompt;
     {
@@ -4848,9 +4894,12 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
     if (ust.open(ups_st) != ErrorCode::OK) { std::printf("generate: upscaler open FAIL\n"); return 1; }
     UpsW uw;
     if (uw.load(ust) != ErrorCode::OK) { std::printf("generate: upscaler load FAIL\n"); return 1; }
-    const size_t actn = 8u * 1024 * 1024, coln = 16u * 1024 * 1024,
+    // actn must cover the upscaler's post-upsample activation for THIS duration
+    // (FB=3D+1 grows with duration; the old fixed 8M only fit D<=7).
+    const size_t actn_need = ups_max_act_numel(FB, HB, WB);
+    const size_t actn = actn_need > (8u * 1024 * 1024) ? actn_need : (8u * 1024 * 1024),
+                 coln = 16u * 1024 * 1024,
                  wtn = 40u * 1024 * 1024, btn = 65536;
-    if (ups_max_act_numel(FB, HB, WB) > actn) { std::printf("generate: actn too small\n"); return 1; }
     VaeScratch usc;
     uint16_t *u_act = nullptr, *u_act2 = nullptr, *u_act3 = nullptr,
              *u_col = nullptr, *u_wt = nullptr, *u_bt = nullptr;
