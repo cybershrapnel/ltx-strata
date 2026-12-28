@@ -1,34 +1,29 @@
-// win_gui.cpp — native Win32 desktop GUI for ltx-strata.
-// Primary interface: a friendly labeled form (no CLI jargon). Runs engine jobs
-// as child processes, streams their output into a log pane. The web interface is
-// optional — a checkbox starts/stops the embedded HTTP server.
+// win_gui.cpp — native Win32 desktop GUI for ltx-strata (rev 3, dark theme).
+// Primary interface: Generate page (mode selector, prompt, negative prompt, seed,
+// run/stop, live log) + Options page (every model path / folder setting, persisted
+// to gui_config.ini next to the exe). No CLI jargon. Engine jobs run as child
+// processes; their output streams into the log pane. The web interface stays
+// optional (checkbox on the Options page, off by default).
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <shellapi.h>
 #include <commctrl.h>
 #include <string>
 #include <vector>
 #include <thread>
 #include <mutex>
-#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include "win_gui.hpp"
 #include "server.hpp"
 
 #pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "shell32.lib")
 
-// ------------------------------------------------------------ default paths
+// ------------------------------------------------------------ job plumbing
 namespace {
-const char* DEF_D5   = "build/dump5d";
-const char* DEF_D6   = "build/dump6d";
-const char* DEF_GGUF = "J:/ComfyUI-Dekstop/ComfyUI/ComfyUI/models/diffusion_models/ltx-2-3-22b-dev-Q4_K_M.gguf";
-const char* DEF_UPS  = "J:/ComfyUI-Dekstop/ComfyUI/ComfyUI/models/latent_upscale_models/ltx-2.3-spatial-upscaler-x2-1.1.safetensors";
-const char* DEF_VAEV = "J:/ComfyUI-Dekstop/ComfyUI/ComfyUI/models/vae/LTX23_video_vae_bf16.safetensors";
-const char* DEF_LORA = "J:/ComfyUI-Dekstop/ComfyUI/ComfyUI/models/loras/ltx-2.3-22b-distilled-lora-dynamic_fro09_avg_rank_105_bf16.safetensors";
-
-// ------------------------------------------------------- self-contained job
 struct Job {
     std::mutex    mtx;
     bool          running   = false;
@@ -137,18 +132,29 @@ bool stop_job() {
     return true;
 }
 
-// ------------------------------------------------------------- control ids
+// --------------------------------------------------------------- gui state
 enum {
-    IDC_OP = 100,
-    IDC_F_D5 = 101, IDC_F_D6 = 102, IDC_F_GGUF = 103,
-    IDC_F_UPS = 104, IDC_F_VAEV = 105, IDC_F_LORA = 106,
-    IDC_RUN = 200, IDC_STOP = 201, IDC_WEBCHK = 202, IDC_WEBPORT = 203,
-    IDC_LOG = 204, IDC_STATUS = 205
+    IDC_PG_GEN = 10, IDC_PG_OPT = 11,
+    IDC_MODE = 20, IDC_PROMPT = 21, IDC_NEG = 22, IDC_SEED = 23,
+    IDC_RUN = 24, IDC_STOP = 25, IDC_OPENOUT = 26, IDC_LOG = 27,
+    IDC_OPT0 = 40, IDC_OPT_N = 9,
+    IDC_WEBCHK = 60, IDC_WEBPORT = 61, IDC_SAVE = 62,
 };
 
-HWND g_hOp, g_hRun, g_hStop, g_hWebChk, g_hWebPort, g_hLog, g_hStatus;
-HWND g_hF[6];
-HFONT g_gui_font = nullptr, g_mono_font = nullptr;
+HWND g_hMode, g_hPrompt, g_hNeg, g_hSeed, g_hRun, g_hStop, g_hOpenOut, g_hLog, g_hStatus;
+HWND g_hPgGen = nullptr, g_hPgOpt = nullptr, g_hTogGen = nullptr, g_hTogOpt = nullptr;
+HWND g_hWebChk, g_hWebPort, g_hSave;
+HWND g_hOpt[IDC_OPT_N];
+HFONT g_gui_font = nullptr, g_mono_font = nullptr, g_big_font = nullptr;
+HBRUSH g_brPage = nullptr, g_brEdit = nullptr, g_brLog = nullptr;
+int g_page = 0;
+
+std::mutex g_log_mtx;
+std::string g_log_extra;          // GUI-only messages prepended to the engine output
+void log_extra(const std::string& s) {
+    std::lock_guard<std::mutex> lk(g_log_mtx);
+    g_log_extra += s;
+}
 
 std::string get_text(HWND h) {
     int n = GetWindowTextLengthA(h);
@@ -158,6 +164,227 @@ std::string get_text(HWND h) {
 }
 void set_text(HWND h, const std::string& s) { SetWindowTextA(h, s.c_str()); }
 void use_font(HWND h, HFONT f) { SendMessageA(h, WM_SETFONT, (WPARAM)f, TRUE); }
+void set_status(const std::string& s) { SetWindowTextA(g_hStatus, s.c_str()); }
+
+std::string to_crlf(std::string s) {
+    std::string o; o.reserve(s.size() + 16);
+    for (char c : s) { if (c == '\r') continue; if (c == '\n') o += '\r'; o += c; }
+    return o;
+}
+std::string to_lf(std::string s) {
+    std::string o; o.reserve(s.size());
+    for (char c : s) if (c != '\r') o += c;
+    return o;
+}
+std::string read_txt(const std::string& p) {
+    FILE* f = std::fopen(p.c_str(), "rb");
+    if (!f) return "";
+    std::string s; char buf[4096]; size_t n;
+    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) s.append(buf, n);
+    std::fclose(f);
+    return s;
+}
+void write_txt(const std::string& p, const std::string& s) {
+    FILE* f = std::fopen(p.c_str(), "wb");
+    if (!f) return;
+    std::fwrite(s.data(), 1, s.size(), f);
+    std::fclose(f);
+}
+bool file_exists(const std::string& p) {
+    return !p.empty() && GetFileAttributesA(p.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+void mkdirs(const std::string& p) {
+    std::string cur;
+    for (char c : p) {
+        cur += c;
+        if ((c == '\\' || c == '/') && cur.size() > 3 && cur[1] == ':')
+            CreateDirectoryA(cur.c_str(), nullptr);
+    }
+    CreateDirectoryA(p.c_str(), nullptr);
+}
+
+// ------------------------------------------------------------- settings ini
+std::string g_ini, g_prompt_file, g_neg_file;
+struct OptDef { const char* key; const char* label; const char* def; };
+const OptDef g_opts[IDC_OPT_N] = {
+    { "gemma3",  "Gemma3 text encoder",            "J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\models\\text_encoders\\gemma_3_12B_it_fp4_mixed.safetensors" },
+    { "textproj","Text projection",                "J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\models\\text_encoders\\ltx-2.3_text_projection_bf16.safetensors" },
+    { "gguf",    "DiT model (GGUF)",               "J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\models\\diffusion_models\\ltx-2-3-22b-dev-Q4_K_M.gguf" },
+    { "lora",    "LoRA (optional)",                "J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\models\\loras\\ltx-2.3-22b-distilled-lora-dynamic_fro09_avg_rank_105_bf16.safetensors" },
+    { "ups",     "Latent upscaler",                "J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\models\\latent_upscale_models\\ltx-2.3-spatial-upscaler-x2-1.1.safetensors" },
+    { "vaev",    "Video VAE",                      "J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\models\\vae\\LTX23_video_vae_bf16.safetensors" },
+    { "vaee",    "Audio VAE",                      "J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\models\\vae\\LTX23_audio_vae_bf16.safetensors" },
+    { "ffmpeg",  "ffmpeg (optional, blank = auto)","" },
+    { "outdir",  "Output folder",                  "" },   // default = <exe dir>\output
+};
+const char* const g_modes[6] = {
+    "Text to video (T2V)",
+    "Image to video (I2V)",
+    "Video to video (V2V)",
+    "Audio to video (A2V)",
+    "Last frame",
+    "Mid frame",
+};
+
+std::string cfg_get(const char* key, const char* def) {
+    char buf[1024];
+    GetPrivateProfileStringA("settings", key, def, buf, sizeof(buf), g_ini.c_str());
+    return buf;
+}
+void cfg_set(const char* key, const std::string& v) {
+    WritePrivateProfileStringA("settings", key, v.c_str(), g_ini.c_str());
+}
+
+void save_settings() {
+    cfg_set("seed", get_text(g_hSeed));
+    cfg_set("mode", std::to_string((int)SendMessageA(g_hMode, CB_GETCURSEL, 0, 0)));
+    for (int i = 0; i < IDC_OPT_N; i++) cfg_set(g_opts[i].key, get_text(g_hOpt[i]));
+    cfg_set("webport", get_text(g_hWebPort));
+    write_txt(g_prompt_file, to_lf(get_text(g_hPrompt)));
+    write_txt(g_neg_file, to_lf(get_text(g_hNeg)));
+}
+
+void load_settings() {
+    for (int i = 0; i < IDC_OPT_N; i++) {
+        std::string def = g_opts[i].def;
+        if (i == IDC_OPT_N - 1 && def.empty()) def = exe_dir() + "\\output";
+        set_text(g_hOpt[i], cfg_get(g_opts[i].key, def.c_str()));
+    }
+    set_text(g_hSeed, cfg_get("seed", "42"));
+    int m = atoi(cfg_get("mode", "0").c_str());
+    if (m < 0 || m > 5) m = 0;
+    SendMessageA(g_hMode, CB_SETCURSEL, m, 0);
+    set_text(g_hPrompt, to_crlf(read_txt(g_prompt_file)));
+    std::string neg;
+    if (file_exists(g_neg_file)) neg = read_txt(g_neg_file); else neg = "animation, cartoon";
+    set_text(g_hNeg, to_crlf(neg));
+    set_text(g_hWebPort, cfg_get("webport", "8791"));
+    SendMessageA(g_hWebChk, BM_SETCHECK, 0, 0);   // web stays OFF by default
+}
+
+// ------------------------------------------------------------------ actions
+void do_run(HWND hwnd) {
+    if (g_job.running) return;
+    save_settings();
+    int sel = (int)SendMessageA(g_hMode, CB_GETCURSEL, 0, 0);
+    if (sel != 0) {
+        log_extra("Mode \"" + std::string(g_modes[sel]) + "\" is not implemented in the engine yet.\n");
+        log_extra("The C++ engine currently generates end-to-end TEXT TO VIDEO (prompt -> video + audio).\n");
+        log_extra("I2V / V2V / A2V / Last-frame / Mid-frame branches are the next work items.\n\n");
+        set_status("Switch the mode to \"Text to video (T2V)\" to generate.");
+        return;
+    }
+    std::string seed_s = get_text(g_hSeed);
+    int seed = seed_s.empty() ? 42 : atoi(seed_s.c_str());
+    std::string outdir = get_text(g_hOpt[8]);
+    if (outdir.empty()) outdir = exe_dir() + "\\output";
+
+    // validate the required model files
+    const int req[6] = { 0, 1, 2, 4, 5, 6 };
+    std::string missing;
+    for (int i : req)
+        if (!file_exists(get_text(g_hOpt[i])))
+            missing += std::string("  - ") + g_opts[i].label + ": " + get_text(g_hOpt[i]) + "\n";
+    std::string lora = get_text(g_hOpt[3]);
+    if (!lora.empty() && !file_exists(lora))
+        missing += std::string("  - LoRA: ") + lora + "\n";
+    if (!missing.empty()) {
+        log_extra("These files were not found (fix them on the Options page):\n" + missing + "\n");
+        set_status("Missing model files - see the Options page.");
+        return;
+    }
+
+    mkdirs(outdir);
+    write_txt(outdir + "\\prompt_gui.txt", to_lf(get_text(g_hPrompt)));
+    write_txt(outdir + "\\negative_gui.txt", to_lf(get_text(g_hNeg)));
+
+    std::vector<std::string> args = {
+        "--generate",
+        get_text(g_hOpt[0]),      // gemma3
+        get_text(g_hOpt[1]),      // text projection
+        outdir + "\\prompt_gui.txt",
+        outdir,
+        get_text(g_hOpt[2]),      // DiT gguf
+        get_text(g_hOpt[4]),      // upscaler
+        get_text(g_hOpt[5]),      // video VAE
+        get_text(g_hOpt[6]),      // audio VAE
+        lora,                     // "" when unused
+        std::to_string(seed),
+    };
+    { std::lock_guard<std::mutex> lk(g_log_mtx); g_log_extra.clear(); }
+    if (!start_job(args)) {
+        log_extra("Could not start the engine job (is one already running?).\n");
+        set_status("Could not start the job.");
+        return;
+    }
+    set_status("Generating... (~5 min on an RTX 3060). video.mp4 will land in: " + outdir);
+}
+
+// Owner-draw rendering for buttons/checkboxes. WM_DRAWITEM goes to the
+// control's DIRECT parent — both the main window and the page containers
+// must route it here, or page-resident owner-drawn buttons stay blank.
+bool gui_drawitem(LPDRAWITEMSTRUCT di) {
+    if (di->CtlType != ODT_BUTTON) return false;
+    bool disabled = (di->itemState & ODS_DISABLED) != 0;
+    bool pressed  = (di->itemState & ODS_SELECTED) != 0;
+    int id = (int)di->itemID;
+    if (id == IDC_WEBCHK) {   // owner-drawn checkbox
+        bool checked = SendMessageA((HWND)di->hwndItem, BM_GETCHECK, 0, 0) != 0;
+        RECT r = di->rcItem;
+        HBRUSH b = CreateSolidBrush(RGB(33, 36, 43));
+        FillRect(di->hDC, &r, b); DeleteObject(b);
+        int cy = r.top + (r.bottom - r.top) / 2;
+        RECT box{ r.left + 4, cy - 8, r.left + 20, cy + 8 };
+        HBRUSH bb = CreateSolidBrush(RGB(18, 19, 24));
+        FillRect(di->hDC, &box, bb); DeleteObject(bb);
+        HPEN pen = CreatePen(PS_SOLID, 1, RGB(122, 128, 142));
+        HPEN old = (HPEN)SelectObject(di->hDC, pen);
+        HBRUSH tb = (HBRUSH)GetStockObject(NULL_BRUSH);
+        HBRUSH oldb = (HBRUSH)SelectObject(di->hDC, tb);
+        Rectangle(di->hDC, box.left, box.top, box.right, box.bottom);
+        if (checked) {
+            HPEN cp = CreatePen(PS_SOLID, 2, RGB(96, 156, 255));
+            HPEN oldc = (HPEN)SelectObject(di->hDC, cp);
+            MoveToEx(di->hDC, box.left + 4, cy, nullptr);
+            LineTo(di->hDC, box.left + 7, cy + 3);
+            LineTo(di->hDC, box.left + 12, cy - 4);
+            SelectObject(di->hDC, oldc); DeleteObject(cp);
+        }
+        SelectObject(di->hDC, old); DeleteObject(pen);
+        SelectObject(di->hDC, oldb);
+        char txt[80]; GetWindowTextA((HWND)di->hwndItem, txt, 80);
+        SetBkMode(di->hDC, TRANSPARENT);
+        SetTextColor(di->hDC, disabled ? RGB(110, 115, 125) : RGB(216, 220, 228));
+        RECT tr{ r.left + 26, r.top, r.right, r.bottom };
+        DrawTextA(di->hDC, txt, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        return true;
+    }
+    COLORREF fill, text, border;
+    if (id == IDC_PG_GEN || id == IDC_PG_OPT) {
+        bool sel = (id == IDC_PG_GEN) == (g_page == 0);
+        fill   = sel ? RGB(50, 56, 68) : RGB(33, 36, 43);
+        text   = sel ? RGB(240, 243, 248) : RGB(150, 156, 168);
+        border = sel ? RGB(37, 99, 235) : RGB(58, 63, 74);
+    } else if (id == IDC_RUN) {
+        fill   = disabled ? RGB(38, 41, 48) : (pressed ? RGB(29, 78, 216) : RGB(37, 99, 235));
+        text   = disabled ? RGB(110, 115, 125) : RGB(255, 255, 255);
+        border = fill;
+    } else {
+        fill   = disabled ? RGB(36, 38, 45) : (pressed ? RGB(38, 41, 49) : RGB(47, 51, 61));
+        text   = disabled ? RGB(110, 115, 125) : RGB(222, 226, 233);
+        border = RGB(72, 78, 92);
+    }
+    HBRUSH b = CreateSolidBrush(fill);
+    FillRect(di->hDC, &di->rcItem, b); DeleteObject(b);
+    HBRUSH bb = CreateSolidBrush(border);
+    FrameRect(di->hDC, &di->rcItem, bb); DeleteObject(bb);
+    SetBkMode(di->hDC, TRANSPARENT);
+    SetTextColor(di->hDC, text);
+    char txt[80]; GetWindowTextA((HWND)di->hwndItem, txt, 80);
+    RECT r = di->rcItem;
+    DrawTextA(di->hDC, txt, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    return true;
+}
 
 // ------------------------------------------------------------------ WndProc
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -166,67 +393,80 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         int id = LOWORD(wParam);
         int code = HIWORD(wParam);
         if (id == IDC_RUN && code == BN_CLICKED) {
-            if (g_job.running) break;
-            int sel = (int)SendMessageA(g_hOp, CB_GETCURSEL, 0, 0);
-            std::string d5   = get_text(g_hF[0]);
-            std::string d6   = get_text(g_hF[1]);
-            std::string gguf = get_text(g_hF[2]);
-            std::string ups  = get_text(g_hF[3]);
-            std::string vaev = get_text(g_hF[4]);
-            std::string lora = get_text(g_hF[5]);
-            std::vector<std::string> args;
-            switch (sel) {
-                case 0: args = { "--pipe-test", d5, d6, gguf, ups, vaev, lora }; break;
-                case 1: args = { "--pipe-test", d5, d6, gguf, ups, vaev };       break;
-                case 2: args = { "--selftest-arena" };                           break;
-                case 3: args = { "--ktest" };                                    break;
-                case 4: args = { "--inspect", gguf };                            break;
-                default: break;
-            }
-            if (args.empty()) { set_text(g_hStatus, "Nothing to run."); break; }
-            if (!start_job(args)) { set_text(g_hStatus, "Could not start job (is one already running?)."); break; }
-            set_text(g_hStatus, "Running...");
+            do_run(hwnd);
         } else if (id == IDC_STOP && code == BN_CLICKED) {
             stop_job();
-            set_text(g_hStatus, "Stopping...");
+            set_status("Stopping...");
+        } else if (id == IDC_OPENOUT && code == BN_CLICKED) {
+            std::string outdir = get_text(g_hOpt[8]);
+            if (outdir.empty()) outdir = exe_dir() + "\\output";
+            mkdirs(outdir);
+            ShellExecuteA(hwnd, NULL, outdir.c_str(), NULL, NULL, SW_SHOWNORMAL);
+        } else if (id == IDC_SAVE && code == BN_CLICKED) {
+            save_settings();
+            set_status("Settings saved to gui_config.ini (next to the engine).");
+        } else if ((id == IDC_PG_GEN || id == IDC_PG_OPT) && code == BN_CLICKED) {
+            g_page = (id == IDC_PG_GEN) ? 0 : 1;
+            ShowWindow(g_hPgGen, g_page == 0 ? SW_SHOW : SW_HIDE);
+            ShowWindow(g_hPgOpt, g_page == 1 ? SW_SHOW : SW_HIDE);
+            InvalidateRect(g_hTogGen, nullptr, TRUE);
+            InvalidateRect(g_hTogOpt, nullptr, TRUE);
         } else if (id == IDC_WEBCHK && code == BN_CLICKED) {
-            int checked = (int)SendMessageA(g_hWebChk, BM_GETCHECK, 0, 0);
-            int port = 8791;
-            std::string p = get_text(g_hWebPort);
-            if (!p.empty()) port = atoi(p.c_str());
-            if (checked) {
+            int cur = (int)SendMessageA(g_hWebChk, BM_GETCHECK, 0, 0);
+            SendMessageA(g_hWebChk, BM_SETCHECK, cur ? 0 : 1, 0);
+            int on = !cur;
+            int port = atoi(get_text(g_hWebPort).c_str());
+            if (port <= 0 || port > 65535) port = 8791;
+            cfg_set("webport", std::to_string(port));
+            if (on) {
                 web_server_start(port);
-                set_text(g_hStatus, "Web interface enabled at http://127.0.0.1:" + std::to_string(port) + "/");
+                set_status("Web interface enabled at http://127.0.0.1:" + std::to_string(port) + "/");
             } else {
                 web_server_stop();
-                set_text(g_hStatus, "Web interface disabled.");
+                set_status("Web interface disabled.");
             }
         }
         return 0;
     }
+    case WM_DRAWITEM:
+        if (gui_drawitem((LPDRAWITEMSTRUCT)lParam)) return TRUE;
+        break;
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = (HDC)wParam;
+        SetTextColor(dc, RGB(198, 203, 212));
+        SetBkColor(dc, RGB(28, 30, 36));
+        return (LRESULT)g_brPage;
+    }
     case WM_TIMER: {
-        std::string out; bool running; int ec, id;
-        {
-            std::lock_guard<std::mutex> lk(g_job.mtx);
-            out = g_job.output; running = g_job.running; ec = g_job.exit_code; id = g_job.id;
-        }
-        static std::string last; static int last_id = -1;
-        if (id != last_id || out != last) {
-            SetWindowTextA(g_hLog, out.c_str());
+        std::string extra, out; bool running; int ec, id;
+        { std::lock_guard<std::mutex> lk(g_log_mtx); extra = g_log_extra; }
+        { std::lock_guard<std::mutex> lk(g_job.mtx);
+          out = g_job.output; running = g_job.running; ec = g_job.exit_code; id = g_job.id; }
+        static std::string last; static int last_id = -1, last_shown = -999;
+        std::string disp = extra + out;
+        if (id != last_id || disp != last) {
+            SetWindowTextA(g_hLog, disp.c_str());
             SendMessageA(g_hLog, EM_SETSEL, (WPARAM)-1, (LPARAM)-1);
             SendMessageA(g_hLog, EM_SCROLLCARET, 0, 0);
-            last = out; last_id = id;
+            last = disp; last_id = id;
         }
         EnableWindow(g_hRun, !running);
         EnableWindow(g_hStop, running);
-        char buf[160];
-        if (running) std::snprintf(buf, sizeof(buf), "Running job #%d ...", id);
-        else if (id > 0) std::snprintf(buf, sizeof(buf), "%s  (job #%d, exit %d)", ec == 0 ? "Finished" : "Exited with error", id, ec);
-        else std::snprintf(buf, sizeof(buf), "Ready.");
-        if (get_text(g_hStatus).rfind("Web interface", 0) != 0 || running || id != last_id)
-            set_text(g_hStatus, buf);
+        InvalidateRect(g_hRun, nullptr, TRUE);
+        InvalidateRect(g_hStop, nullptr, TRUE);
+        if (running) {
+            if (last_shown != id) { set_status("Generating... output streams below (~5 min on an RTX 3060)."); last_shown = id; }
+        } else if (id > 0 && last_shown != id) {
+            if (ec == 0) set_status("Done! video.mp4 + audio.wav are in the output folder (press \"Open output folder\").");
+            else { std::string s = "Job exited with error (code " + std::to_string(ec) + ") - see the log above."; set_status(s); }
+            last_shown = id;
+        }
         return 0;
     }
+    case WM_CLOSE:
+        save_settings();
+        DestroyWindow(hwnd);
+        return 0;
     case WM_DESTROY:
         KillTimer(hwnd, 1);
         PostQuitMessage(0);
@@ -235,69 +475,148 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     return DefWindowProcA(hwnd, msg, wParam, lParam);
 }
 
+// Page containers: dark colors for their child statics/edits (WM_CTLCOLOR*
+// goes to the direct parent, which is the page, not the main window).
+LRESULT CALLBACK PageProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = (HDC)w;
+        if ((HWND)l == g_hLog) {
+            SetTextColor(dc, RGB(206, 212, 222));
+            SetBkColor(dc, RGB(15, 16, 20));
+            return (LRESULT)g_brLog;
+        }
+        SetTextColor(dc, RGB(198, 203, 212));
+        SetBkColor(dc, RGB(28, 30, 36));
+        return (LRESULT)g_brPage;
+    }
+    case WM_CTLCOLOREDIT: {
+        HDC dc = (HDC)w;
+        SetTextColor(dc, RGB(226, 230, 238));
+        SetBkColor(dc, RGB(20, 21, 26));
+        return (LRESULT)g_brEdit;
+    }
+    case WM_DRAWITEM:
+        // owner-drawn buttons/checkboxes that live on this page
+        if (gui_drawitem((LPDRAWITEMSTRUCT)lParam)) return TRUE;
+        break;
+    }
+    WNDPROC orig = (WNDPROC)GetWindowLongPtrA(h, GWLP_USERDATA);
+    return orig ? CallWindowProcA(orig, h, m, w, l) : DefWindowProcA(h, m, w, l);
+}
+
+HWND make_page(HWND parent, HINSTANCE hi, int id) {
+    HWND h = CreateWindowExA(0, "STATIC", "", WS_CHILD | WS_VISIBLE | SS_LEFT,
+                             12, 50, 916, 674, parent, (HMENU)(INT_PTR)id, hi, nullptr);
+    WNDPROC orig = (WNDPROC)SetWindowLongPtrA(h, GWLP_WNDPROC, (LONG_PTR)PageProc);
+    SetWindowLongPtrA(h, GWLP_USERDATA, (LONG_PTR)orig);
+    return h;
+}
+
 // ---------------------------------------------------------- create controls
 void create_controls(HWND hwnd) {
     HINSTANCE hi = (HINSTANCE)GetWindowLongPtrA(hwnd, GWLP_HINSTANCE);
 
-    CreateWindowExA(0, "STATIC", "Operation:", WS_CHILD | WS_VISIBLE | SS_LEFT,
-                    15, 17, 90, 20, hwnd, nullptr, hi, nullptr);
-    g_hOp = CreateWindowExA(0, "COMBOBOX", "", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-                    110, 13, 430, 300, hwnd, (HMENU)IDC_OP, hi, nullptr);
-    const char* ops[] = {
-        "Generate video - full pipeline (with LoRA)",
-        "Generate video - pipeline (no LoRA)",
-        "Arena self-test (quick GPU check)",
-        "Kernel checks",
-        "Inspect model file"
-    };
-    for (auto o : ops) SendMessageA(g_hOp, CB_ADDSTRING, 0, (LPARAM)o);
-    SendMessageA(g_hOp, CB_SETCURSEL, 0, 0);
-    use_font(g_hOp, g_gui_font);
+    // segmented page toggles (owner-drawn, tab-like)
+    g_hTogGen = CreateWindowExA(0, "BUTTON", "Generate", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                                12, 10, 150, 32, hwnd, (HMENU)IDC_PG_GEN, hi, nullptr);
+    g_hTogOpt = CreateWindowExA(0, "BUTTON", "Options", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                                166, 10, 150, 32, hwnd, (HMENU)IDC_PG_OPT, hi, nullptr);
+    use_font(g_hTogGen, g_gui_font); use_font(g_hTogOpt, g_gui_font);
+    CreateWindowExA(0, "STATIC", "LTX-Video 2.3   -   C++ / CUDA engine, no Python",
+                    WS_CHILD | WS_VISIBLE | SS_RIGHT, 500, 16, 428, 20, hwnd, nullptr, hi, nullptr);
 
-    struct Field { const char* label; const char* def; };
-    Field fields[] = {
-        { "Base conditioning dir:", DEF_D5 },
-        { "Reference dir:",         DEF_D6 },
-        { "Model (GGUF):",          DEF_GGUF },
-        { "Latent upscaler:",       DEF_UPS },
-        { "Video VAE:",             DEF_VAEV },
-        { "LoRA (optional):",       DEF_LORA },
-    };
-    int y = 50;
-    for (int i = 0; i < 6; i++) {
-        CreateWindowExA(0, "STATIC", fields[i].label, WS_CHILD | WS_VISIBLE | SS_LEFT,
-                        15, y + 2, 170, 20, hwnd, nullptr, hi, nullptr);
-        g_hF[i] = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", fields[i].def,
-                        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-                        190, y, 575, 24, hwnd, (HMENU)(INT_PTR)(IDC_F_D5 + i), hi, nullptr);
-        use_font(g_hF[i], g_gui_font);
-        y += 30;
-    }
+    g_hPgGen = make_page(hwnd, hi, 1001);
+    g_hPgOpt = make_page(hwnd, hi, 1002);
 
-    g_hRun = CreateWindowExA(0, "BUTTON", "Run", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-                    15, y + 8, 110, 34, hwnd, (HMENU)IDC_RUN, hi, nullptr);
-    g_hStop = CreateWindowExA(0, "BUTTON", "Stop", WS_CHILD | WS_VISIBLE | WS_DISABLED,
-                    135, y + 8, 110, 34, hwnd, (HMENU)IDC_STOP, hi, nullptr);
-    g_hWebChk = CreateWindowExA(0, "BUTTON", "Enable web interface", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                    270, y + 14, 175, 24, hwnd, (HMENU)IDC_WEBCHK, hi, nullptr);
-    CreateWindowExA(0, "STATIC", "port", WS_CHILD | WS_VISIBLE | SS_LEFT,
-                    452, y + 14, 32, 24, hwnd, nullptr, hi, nullptr);
-    g_hWebPort = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "8791", WS_CHILD | WS_VISIBLE | ES_NUMBER | ES_AUTOHSCROLL,
-                    486, y + 12, 58, 24, hwnd, (HMENU)IDC_WEBPORT, hi, nullptr);
-    use_font(g_hRun, g_gui_font); use_font(g_hStop, g_gui_font);
-    use_font(g_hWebChk, g_gui_font); use_font(g_hWebPort, g_gui_font);
+    // ---------------- Generate page ----------------
+    HWND P = g_hPgGen;
+    CreateWindowExA(0, "STATIC", "Mode:", WS_CHILD | WS_VISIBLE | SS_LEFT,
+                    8, 10, 46, 20, P, nullptr, hi, nullptr);
+    g_hMode = CreateWindowExA(0, "COMBOBOX", "", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+                    60, 6, 380, 300, P, (HMENU)IDC_MODE, hi, nullptr);
+    for (auto m : g_modes) SendMessageA(g_hMode, CB_ADDSTRING, 0, (LPARAM)m);
+    use_font(g_hMode, g_gui_font);
 
-    int ly = y + 54;
-    CreateWindowExA(0, "STATIC", "Output:", WS_CHILD | WS_VISIBLE | SS_LEFT,
-                    15, ly, 100, 18, hwnd, nullptr, hi, nullptr);
+    CreateWindowExA(0, "STATIC", "Prompt:", WS_CHILD | WS_VISIBLE | SS_LEFT,
+                    8, 44, 200, 18, P, nullptr, hi, nullptr);
+    g_hPrompt = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "",
+                    WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL,
+                    8, 64, 900, 118, P, (HMENU)IDC_PROMPT, hi, nullptr);
+    use_font(g_hPrompt, g_big_font);
+
+    CreateWindowExA(0, "STATIC", "Negative prompt:", WS_CHILD | WS_VISIBLE | SS_LEFT,
+                    8, 190, 200, 18, P, nullptr, hi, nullptr);
+    g_hNeg = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "",
+                    WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL,
+                    8, 210, 900, 54, P, (HMENU)IDC_NEG, hi, nullptr);
+    use_font(g_hNeg, g_big_font);
+
+    CreateWindowExA(0, "STATIC", "Seed:", WS_CHILD | WS_VISIBLE | SS_LEFT,
+                    8, 278, 40, 20, P, nullptr, hi, nullptr);
+    g_hSeed = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "42",
+                    WS_CHILD | WS_VISIBLE | ES_NUMBER | ES_AUTOHSCROLL,
+                    52, 274, 80, 26, P, (HMENU)IDC_SEED, hi, nullptr);
+    use_font(g_hSeed, g_gui_font);
+
+    g_hRun = CreateWindowExA(0, "BUTTON", "Generate video", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                    150, 268, 160, 38, P, (HMENU)IDC_RUN, hi, nullptr);
+    g_hStop = CreateWindowExA(0, "BUTTON", "Stop", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_DISABLED,
+                    322, 268, 100, 38, P, (HMENU)IDC_STOP, hi, nullptr);
+    g_hOpenOut = CreateWindowExA(0, "BUTTON", "Open output folder", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                    434, 268, 170, 38, P, (HMENU)IDC_OPENOUT, hi, nullptr);
+    use_font(g_hRun, g_gui_font); use_font(g_hStop, g_gui_font); use_font(g_hOpenOut, g_gui_font);
+
+    CreateWindowExA(0, "STATIC", "Output log:", WS_CHILD | WS_VISIBLE | SS_LEFT,
+                    8, 318, 120, 18, P, nullptr, hi, nullptr);
     g_hLog = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "",
                     WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_HSCROLL,
-                    15, ly + 20, 750, 250, hwnd, (HMENU)IDC_LOG, hi, nullptr);
+                    8, 338, 900, 326, P, (HMENU)IDC_LOG, hi, nullptr);
     use_font(g_hLog, g_mono_font);
 
+    // ---------------- Options page ----------------
+    P = g_hPgOpt;
+    CreateWindowExA(0, "STATIC", "Model paths and folders", WS_CHILD | WS_VISIBLE | SS_LEFT,
+                    8, 8, 400, 20, P, nullptr, hi, nullptr);
+    for (int i = 0; i < IDC_OPT_N; i++) {
+        int y = 34 + i * 34;
+        CreateWindowExA(0, "STATIC", g_opts[i].label, WS_CHILD | WS_VISIBLE | SS_LEFT,
+                        8, y + 3, 222, 20, P, nullptr, hi, nullptr);
+        g_hOpt[i] = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "",
+                        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+                        236, y, 672, 26, P, (HMENU)(INT_PTR)(IDC_OPT0 + i), hi, nullptr);
+        use_font(g_hOpt[i], g_gui_font);
+    }
+    int wy = 34 + IDC_OPT_N * 34 + 12;      // web section
+    CreateWindowExA(0, "STATIC", "Web interface (optional, off by default)", WS_CHILD | WS_VISIBLE | SS_LEFT,
+                    8, wy, 420, 20, P, nullptr, hi, nullptr);
+    g_hWebChk = CreateWindowExA(0, "BUTTON", "Enable web interface", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                    8, wy + 24, 220, 26, P, (HMENU)IDC_WEBCHK, hi, nullptr);
+    use_font(g_hWebChk, g_gui_font);
+    CreateWindowExA(0, "STATIC", "port", WS_CHILD | WS_VISIBLE | SS_LEFT,
+                    238, wy + 26, 36, 20, P, nullptr, hi, nullptr);
+    g_hWebPort = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "8791",
+                    WS_CHILD | WS_VISIBLE | ES_NUMBER | ES_AUTOHSCROLL,
+                    278, wy + 22, 64, 26, P, (HMENU)IDC_WEBPORT, hi, nullptr);
+    use_font(g_hWebPort, g_gui_font);
+    g_hSave = CreateWindowExA(0, "BUTTON", "Save settings", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                    8, wy + 62, 160, 36, P, (HMENU)IDC_SAVE, hi, nullptr);
+    use_font(g_hSave, g_gui_font);
+    CreateWindowExA(0, "STATIC", "Settings also save automatically when you run a job.",
+                    WS_CHILD | WS_VISIBLE | SS_LEFT, 180, wy + 70, 500, 20, P, nullptr, hi, nullptr);
+    CreateWindowExA(0, "STATIC",
+                    "Output per run: video.mp4 (H.264, 24 fps), audio.wav (48 kHz stereo), frames.rgb24.\n"
+                    "All models live on the J: drive; the engine itself needs no Python and no GPU driver changes.",
+                    WS_CHILD | WS_VISIBLE | SS_LEFT, 8, wy + 112, 900, 40, P, nullptr, hi, nullptr);
+
+    ShowWindow(g_hPgOpt, SW_HIDE);
+
+    // status bar (main window child, always visible)
     g_hStatus = CreateWindowExA(0, "STATIC", "Ready.", WS_CHILD | WS_VISIBLE | SS_LEFT,
-                    15, ly + 280, 750, 20, hwnd, (HMENU)IDC_STATUS, hi, nullptr);
+                    12, 732, 916, 20, hwnd, (HMENU)0xBAD, hi, nullptr);
     use_font(g_hStatus, g_gui_font);
+
+    load_settings();
 }
 } // namespace
 
@@ -314,22 +633,32 @@ int win_gui_run() {
     g_mono_font = CreateFontA(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                               OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DRAFT_QUALITY,
                               DEFAULT_PITCH, "Consolas");
+    g_big_font = CreateFontA(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                             DEFAULT_PITCH, "Segoe UI");
+    g_brPage = CreateSolidBrush(RGB(28, 30, 36));
+    g_brEdit = CreateSolidBrush(RGB(20, 21, 26));
+    g_brLog  = CreateSolidBrush(RGB(15, 16, 20));
+
+    g_ini         = exe_dir() + "\\gui_config.ini";
+    g_prompt_file = exe_dir() + "\\gui_prompt.txt";
+    g_neg_file    = exe_dir() + "\\gui_negative.txt";
 
     WNDCLASSEX wc{ sizeof(wc) };
     wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = WndProc;
     wc.hInstance = GetModuleHandleA(nullptr);
     wc.hCursor = LoadCursorA(nullptr, (LPCSTR)IDC_ARROW);
-    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wc.hbrBackground = g_brPage;
     wc.lpszClassName = "ltxstrata_gui";
     RegisterClassExA(&wc);
 
-    const int CLIENT_W = 780, CLIENT_H = 620;
+    const int CLIENT_W = 940, CLIENT_H = 760;
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     RECT rc{ 0, 0, CLIENT_W, CLIENT_H };
     AdjustWindowRect(&rc, style, FALSE);
 
-    HWND hwnd = CreateWindowExA(0, "ltxstrata_gui", "ltx-strata  -  LTX-Video 2.3 Engine",
+    HWND hwnd = CreateWindowExA(0, "ltxstrata_gui", "ltx-strata  -  LTX-Video 2.3 Generator",
                     style, CW_USEDEFAULT, CW_USEDEFAULT,
                     rc.right - rc.left, rc.bottom - rc.top,
                     nullptr, nullptr, GetModuleHandleA(nullptr), nullptr);
@@ -338,7 +667,7 @@ int win_gui_run() {
     create_controls(hwnd);
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
-    SetTimer(hwnd, 1, 400, nullptr);
+    SetTimer(hwnd, 1, 250, nullptr);
 
     MSG msg;
     while (GetMessageA(&msg, nullptr, 0, 0) > 0) {
