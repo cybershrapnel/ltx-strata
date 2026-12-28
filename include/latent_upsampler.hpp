@@ -44,6 +44,10 @@ struct UpsW {
 // Max activation elements over all stages (arena sizing) = post-upsample [T,2H,2W,1024].
 size_t ups_max_act_numel(size_t T, size_t H, size_t W);
 
+// Max im2col elements over all stages = conv2d(1024->4096) M*K = T*H*W*9*1024
+// (dominates for T>=2; post-upsample/final conv3d needs (2H*2W)*27*1024).
+size_t ups_max_col_numel(size_t T, size_t H, size_t W);
+
 // Upsample latent CT [1,128,T,H,W] (bf16 bits, channel-first as dumped) into
 // out CT [1,128,T,2H,2W]. Scratch: VaeScratch with act/act2/act3 >= ups_max_act_numel,
 // col >= T*H*W*9*1024, wtile >= 4096*1024*9, btile >= 4096. Returns OK or ERR_*.

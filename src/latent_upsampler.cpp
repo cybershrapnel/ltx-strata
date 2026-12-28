@@ -47,7 +47,7 @@ ErrorCode ups_conv3d_same(const VaeRef& wgt, const VaeRef& bias,
                           const uint16_t* x, uint16_t* y,
                           size_t T, size_t H, size_t W, size_t Cin, size_t Cout,
                           VaeScratch& sc) {
-    if (!wgt.valid() || !bias.valid()) return ErrorCode::ERR_INVALID_SHAPE;
+    if (!wgt.valid() || !bias.valid()) { std::printf("    conv3d %zu->%zu invalid weight/bias ref\n", Cin, Cout); return ErrorCode::ERR_INVALID_SHAPE; }
     if (wgt.numel > sc.wtile_numel || bias.numel > sc.btile_numel) {
         std::printf("    conv3d %zu->%zu ARENA (wgt %zu > wtile %zu?)\n", Cin, Cout, wgt.numel, sc.wtile_numel);
         return ErrorCode::ERR_ARENA_EXHAUSTED;
@@ -88,10 +88,18 @@ ErrorCode ups_conv2d_same(const VaeRef& wgt, const VaeRef& bias,
                           const uint16_t* x, uint16_t* y,
                           size_t T, size_t H, size_t W, size_t Cin, size_t Cout,
                           VaeScratch& sc) {
-    if (!wgt.valid() || !bias.valid()) return ErrorCode::ERR_INVALID_SHAPE;
-    if (wgt.numel > sc.wtile_numel || bias.numel > sc.btile_numel) return ErrorCode::ERR_ARENA_EXHAUSTED;
+    if (!wgt.valid() || !bias.valid()) { std::printf("    conv2d %zu->%zu invalid weight/bias ref\n", Cin, Cout); return ErrorCode::ERR_INVALID_SHAPE; }
+    if (wgt.numel > sc.wtile_numel || bias.numel > sc.btile_numel) {
+        std::printf("    conv2d %zu->%zu wgt/bias ARENA (wgt %zu > wtile %zu, bias %zu > btile %zu)\n",
+                    Cin, Cout, wgt.numel, sc.wtile_numel, bias.numel, sc.btile_numel);
+        return ErrorCode::ERR_ARENA_EXHAUSTED;
+    }
     const size_t K = 9 * Cin, M = T * H * W;
-    if (M * K > sc.col_numel) return ErrorCode::ERR_ARENA_EXHAUSTED;
+    if (M * K > sc.col_numel) {
+        std::printf("    conv2d %zu->%zu col ARENA (M*K %zu > col %zu) - size coln via ups_max_col_numel\n",
+                    Cin, Cout, M * K, sc.col_numel);
+        return ErrorCode::ERR_ARENA_EXHAUSTED;
+    }
     if (cudaMemcpy(sc.wtile, wgt.data, wgt.numel * 2, cudaMemcpyHostToDevice) != cudaSuccess)
         return ErrorCode::ERR_CUDA_OOM;
     if (cudaMemcpy(sc.btile, bias.data, bias.numel * 2, cudaMemcpyHostToDevice) != cudaSuccess)
@@ -112,8 +120,8 @@ ErrorCode ups_conv2d_same(const VaeRef& wgt, const VaeRef& bias,
 // GroupNorm affine (weight/bias) live in the host-mapped safetensors file, so they are
 // staged into the device bias tile (btile: weight at +0, bias at +C) before each kernel.
 ErrorCode gn_stage(VaeScratch& sc, const VaeRef& wgt, const VaeRef& bias, size_t C) {
-    if (!wgt.valid() || !bias.valid()) return ErrorCode::ERR_INVALID_SHAPE;
-    if (2 * C > sc.btile_numel) return ErrorCode::ERR_ARENA_EXHAUSTED;
+    if (!wgt.valid() || !bias.valid()) { std::printf("    gn_stage invalid weight/bias ref (C=%zu)\n", C); return ErrorCode::ERR_INVALID_SHAPE; }
+    if (2 * C > sc.btile_numel) { std::printf("    gn_stage btile ARENA (2*C %zu > %zu)\n", 2 * C, sc.btile_numel); return ErrorCode::ERR_ARENA_EXHAUSTED; }
     if (cudaMemcpy(sc.btile, wgt.data, wgt.numel * 2, cudaMemcpyHostToDevice) != cudaSuccess)
         return ErrorCode::ERR_CUDA_OOM;
     if (cudaMemcpy(sc.btile + C, bias.data, bias.numel * 2, cudaMemcpyHostToDevice) != cudaSuccess)
@@ -202,14 +210,25 @@ size_t ups_max_act_numel(size_t T, size_t H, size_t W) {
     return T * (2 * H) * (2 * W) * 1024;
 }
 
+size_t ups_max_col_numel(size_t T, size_t H, size_t W) {
+    // conv2d(1024->4096) pre-pixelshuffle: M*K = (T*H*W) * (9*1024)
+    // conv3d k3 Cin=1024 (post-upsample resblocks + final): M1*K = (2H*2W) * (27*1024)
+    const size_t c2 = T * H * W * 9 * 1024;
+    const size_t c3 = (2 * H) * (2 * W) * 27 * 1024;
+    return c2 > c3 ? c2 : c3;
+}
+
 ErrorCode latent_upsampler_forward(const UpsW& w, VaeScratch& sc,
                                    const uint16_t* in_ct, size_t T, size_t H, size_t W,
                                    uint16_t* out_ct) {
     const size_t C = 128, CM = 1024;
     const size_t T2 = T, H2 = H * 2, W2 = W * 2;
     const size_t maxact = ups_max_act_numel(T, H, W);
-    if (sc.act_numel < maxact || sc.act2_numel < maxact || sc.act3_numel < maxact)
+    if (sc.act_numel < maxact || sc.act2_numel < maxact || sc.act3_numel < maxact) {
+        std::printf("UPS: act arena FAIL (T=%zu H=%zu W=%zu need %zu, have act=%zu act2=%zu act3=%zu)\n",
+                    T, H, W, maxact, sc.act_numel, sc.act2_numel, sc.act3_numel);
         return ErrorCode::ERR_ARENA_EXHAUSTED;
+    }
 
     // 1) latent CT [1,128,T,H,W] -> PL act2 [T,H,W,128]
     transpose_ct_pl_gpu(in_ct, sc.act2, C, T, H, W);

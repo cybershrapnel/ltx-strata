@@ -4894,11 +4894,12 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
     if (ust.open(ups_st) != ErrorCode::OK) { std::printf("generate: upscaler open FAIL\n"); return 1; }
     UpsW uw;
     if (uw.load(ust) != ErrorCode::OK) { std::printf("generate: upscaler load FAIL\n"); return 1; }
-    // actn must cover the upscaler's post-upsample activation for THIS duration
-    // (FB=3D+1 grows with duration; the old fixed 8M only fit D<=7).
+    // actn/coln must cover THIS duration's upscaler activations + im2col (the old
+    // fixed 8M/16M only fit D<=7 / D<=5; header contract: col >= T*H*W*9*1024).
     const size_t actn_need = ups_max_act_numel(FB, HB, WB);
+    const size_t coln_need = ups_max_col_numel(FB, HB, WB);
     const size_t actn = actn_need > (8u * 1024 * 1024) ? actn_need : (8u * 1024 * 1024),
-                 coln = 16u * 1024 * 1024,
+                 coln = coln_need > (16u * 1024 * 1024) ? coln_need : (16u * 1024 * 1024),
                  wtn = 40u * 1024 * 1024, btn = 65536;
     VaeScratch usc;
     uint16_t *u_act = nullptr, *u_act2 = nullptr, *u_act3 = nullptr,
