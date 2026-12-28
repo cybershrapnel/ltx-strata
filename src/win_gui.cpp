@@ -16,6 +16,7 @@
 #include <mutex>
 #include <cstdio>
 #include <cstdlib>
+#include <random>
 #include "win_gui.hpp"
 #include "server.hpp"
 
@@ -137,6 +138,7 @@ enum {
     IDC_PG_GEN = 10, IDC_PG_OPT = 11,
     IDC_MODE = 20, IDC_PROMPT = 21, IDC_NEG = 22, IDC_SEED = 23,
     IDC_RUN = 24, IDC_STOP = 25, IDC_OPENOUT = 26, IDC_LOG = 27, IDC_DUR = 28,
+    IDC_RANDSEED = 29,
     IDC_OPT0 = 40, IDC_OPT_N = 9,
     IDC_WEBCHK = 60, IDC_WEBPORT = 61, IDC_SAVE = 62,
 };
@@ -144,6 +146,10 @@ enum {
 HWND g_hMode, g_hPrompt, g_hNeg, g_hSeed, g_hDur, g_hRun, g_hStop, g_hOpenOut, g_hLog, g_hStatus;
 HWND g_hPgGen = nullptr, g_hPgOpt = nullptr, g_hTogGen = nullptr, g_hTogOpt = nullptr;
 HWND g_hMain = nullptr;   // main window: page controls forward WM_COMMAND here
+HWND g_hRandSeed = nullptr;
+// BS_OWNERDRAW buttons carry NO internal check state — BM_SETCHECK/BM_GETCHECK
+// are no-ops on them. Check state lives here; gui_drawitem reads it.
+bool g_randSeedOn = false, g_webOn = false;
 HWND g_hWebChk, g_hWebPort, g_hSave;
 HWND g_hOpt[IDC_OPT_N];
 HFONT g_gui_font = nullptr, g_mono_font = nullptr, g_big_font = nullptr;
@@ -238,6 +244,7 @@ void cfg_set(const char* key, const std::string& v) {
 
 void save_settings() {
     cfg_set("seed", get_text(g_hSeed));
+    cfg_set("randseed", g_randSeedOn ? "1" : "0");
     cfg_set("duration", get_text(g_hDur));
     cfg_set("mode", std::to_string((int)SendMessageA(g_hMode, CB_GETCURSEL, 0, 0)));
     for (int i = 0; i < IDC_OPT_N; i++) cfg_set(g_opts[i].key, get_text(g_hOpt[i]));
@@ -253,6 +260,8 @@ void load_settings() {
         set_text(g_hOpt[i], cfg_get(g_opts[i].key, def.c_str()));
     }
     set_text(g_hSeed, cfg_get("seed", "42"));
+    g_randSeedOn = atoi(cfg_get("randseed", "0").c_str()) != 0;
+    EnableWindow(g_hSeed, !g_randSeedOn);
     set_text(g_hDur, cfg_get("duration", "5"));
     int m = atoi(cfg_get("mode", "0").c_str());
     if (m < 0 || m > 5) m = 0;
@@ -262,7 +271,7 @@ void load_settings() {
     if (file_exists(g_neg_file)) neg = read_txt(g_neg_file); else neg = "animation, cartoon";
     set_text(g_hNeg, to_crlf(neg));
     set_text(g_hWebPort, cfg_get("webport", "8791"));
-    SendMessageA(g_hWebChk, BM_SETCHECK, 0, 0);   // web stays OFF by default
+    g_webOn = false;                              // web stays OFF by default
 }
 
 // ------------------------------------------------------------------ actions
@@ -277,8 +286,16 @@ void do_run(HWND hwnd) {
         set_status("Switch the mode to \"Text to video (T2V)\" to generate.");
         return;
     }
-    std::string seed_s = get_text(g_hSeed);
-    int seed = seed_s.empty() ? 42 : atoi(seed_s.c_str());
+    bool rnd_seed = g_randSeedOn;
+    int seed;
+    if (rnd_seed) {
+        std::random_device rd;
+        std::uniform_int_distribution<int> dist(0, 2147483647);
+        seed = dist(rd);
+    } else {
+        std::string seed_s = get_text(g_hSeed);
+        seed = seed_s.empty() ? 42 : atoi(seed_s.c_str());
+    }
     std::string dur_s = get_text(g_hDur);
     if (dur_s.empty() || atof(dur_s.c_str()) <= 0.0) dur_s = "5";
     std::string outdir = get_text(g_hOpt[8]);
@@ -318,6 +335,7 @@ void do_run(HWND hwnd) {
         dur_s,
     };
     { std::lock_guard<std::mutex> lk(g_log_mtx); g_log_extra.clear(); }
+    if (rnd_seed) log_extra("Random seed this run: " + std::to_string(seed) + "\n");
     if (!start_job(args)) {
         log_extra("Could not start the engine job (is one already running?).\n");
         set_status("Could not start the job.");
@@ -334,8 +352,8 @@ bool gui_drawitem(LPDRAWITEMSTRUCT di) {
     bool disabled = (di->itemState & ODS_DISABLED) != 0;
     bool pressed  = (di->itemState & ODS_SELECTED) != 0;
     int id = (int)di->itemID;
-    if (id == IDC_WEBCHK) {   // owner-drawn checkbox
-        bool checked = SendMessageA((HWND)di->hwndItem, BM_GETCHECK, 0, 0) != 0;
+    if (id == IDC_WEBCHK || id == IDC_RANDSEED) {   // owner-drawn checkbox
+        bool checked = (id == IDC_RANDSEED) ? g_randSeedOn : g_webOn;
         RECT r = di->rcItem;
         HBRUSH b = CreateSolidBrush(RGB(33, 36, 43));
         FillRect(di->hDC, &r, b); DeleteObject(b);
@@ -433,9 +451,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             InvalidateRect(g_hTogGen, nullptr, TRUE);
             InvalidateRect(g_hTogOpt, nullptr, TRUE);
         } else if (id == IDC_WEBCHK && code == BN_CLICKED) {
-            int cur = (int)SendMessageA(g_hWebChk, BM_GETCHECK, 0, 0);
-            SendMessageA(g_hWebChk, BM_SETCHECK, cur ? 0 : 1, 0);
-            int on = !cur;
+            g_webOn = !g_webOn;
+            int on = g_webOn;
+            InvalidateRect(g_hWebChk, nullptr, TRUE);
+            UpdateWindow(g_hWebChk);   // synchronous repaint (see IDC_RANDSEED note)
             int port = atoi(get_text(g_hWebPort).c_str());
             if (port <= 0 || port > 65535) port = 8791;
             cfg_set("webport", std::to_string(port));
@@ -446,6 +465,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 web_server_stop();
                 set_status("Web interface disabled.");
             }
+        } else if (id == IDC_RANDSEED && code == BN_CLICKED) {
+            g_randSeedOn = !g_randSeedOn;
+            EnableWindow(g_hSeed, !g_randSeedOn); // checked => fixed seed unused => gray it out
+            cfg_set("randseed", g_randSeedOn ? "1" : "0");
+            // Deferred paints proved unreliable inside the STATIC page — force a
+            // synchronous WM_DRAWITEM right now or the checkmark never shows.
+            InvalidateRect(g_hRandSeed, nullptr, TRUE);
+            UpdateWindow(g_hRandSeed);
         }
         return 0;
     }
@@ -580,24 +607,27 @@ void create_controls(HWND hwnd) {
     use_font(g_hNeg, g_big_font);
 
     CreateWindowExA(0, "STATIC", "Seed:", WS_CHILD | WS_VISIBLE | SS_LEFT,
-                    8, 278, 40, 20, P, nullptr, hi, nullptr);
+                    8, 278, 36, 20, P, nullptr, hi, nullptr);
     g_hSeed = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "42",
                     WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-                    52, 274, 64, 26, P, (HMENU)IDC_SEED, hi, nullptr);
+                    46, 274, 56, 26, P, (HMENU)IDC_SEED, hi, nullptr);
     use_font(g_hSeed, g_gui_font);
+    g_hRandSeed = CreateWindowExA(0, "BUTTON", "Random seed", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                    108, 271, 118, 32, P, (HMENU)IDC_RANDSEED, hi, nullptr);
+    use_font(g_hRandSeed, g_gui_font);
     CreateWindowExA(0, "STATIC", "Duration (sec):", WS_CHILD | WS_VISIBLE | SS_LEFT,
-                    126, 278, 100, 20, P, nullptr, hi, nullptr);
+                    234, 278, 96, 20, P, nullptr, hi, nullptr);
     g_hDur = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "5",
                     WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-                    230, 274, 64, 26, P, (HMENU)IDC_DUR, hi, nullptr);
+                    334, 274, 56, 26, P, (HMENU)IDC_DUR, hi, nullptr);
     use_font(g_hDur, g_gui_font);
 
     g_hRun = CreateWindowExA(0, "BUTTON", "Generate video", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                    310, 268, 160, 38, P, (HMENU)IDC_RUN, hi, nullptr);
+                    404, 268, 150, 38, P, (HMENU)IDC_RUN, hi, nullptr);
     g_hStop = CreateWindowExA(0, "BUTTON", "Stop", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_DISABLED,
-                    482, 268, 100, 38, P, (HMENU)IDC_STOP, hi, nullptr);
+                    564, 268, 80, 38, P, (HMENU)IDC_STOP, hi, nullptr);
     g_hOpenOut = CreateWindowExA(0, "BUTTON", "Open output folder", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                    594, 268, 170, 38, P, (HMENU)IDC_OPENOUT, hi, nullptr);
+                    654, 268, 170, 38, P, (HMENU)IDC_OPENOUT, hi, nullptr);
     use_font(g_hRun, g_gui_font); use_font(g_hStop, g_gui_font); use_font(g_hOpenOut, g_gui_font);
 
     CreateWindowExA(0, "STATIC", "Output log:", WS_CHILD | WS_VISIBLE | SS_LEFT,
