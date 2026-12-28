@@ -309,21 +309,20 @@ void load_settings() {
 void do_run(HWND hwnd) {
     if (g_job.running) return;
     save_settings();
-    // Conditioning: Image 1 @ First is WIRED (I2V v1: first-frame pinning in both
-    // sampler stages, KSamplerX0Inpaint parity). Video (V2V), audio (A2V), extra
-    // images and middle/last positions are pending engine paths - refuse plainly,
-    // never silently fall back to text-to-video.
+    // Conditioning: Image 1 at ANY position is WIRED (image pinned into the latent
+    // at that frame, both sampler stages, KSamplerX0Inpaint parity + LTXVPreprocess
+    // x264 compression round-trip). Video (V2V), audio (A2V) and extra image slots
+    // are pending engine paths - refuse plainly, never silently fall back to T2V.
     std::string pend;
     if (g_vidOn) pend += "Video (video-to-video)  ";
     if (g_audOn) pend += "Audio (audio-to-video)  ";
     for (int i = 1; i < 3; i++)
         if (g_imgOn[i]) pend += "Image " + std::to_string(i + 1) + "  ";
     const int pos0 = (int)SendMessageA(g_hImgPos[0], CB_GETCURSEL, 0, 0);
-    if (g_imgOn[0] && pos0 != 0) pend += "Image 1 at middle/last (multi-guide path)  ";
     if (!pend.empty()) {
         log_extra("Selected but not wired in the engine yet: " + pend + "\n");
-        log_extra("Wired now: Image 1 at position FIRST (image-to-video, first-frame pinning).\n");
-        log_extra("Pending engine paths: V2V video drive, A2V audio drive, middle/last image guides.\n\n");
+        log_extra("Wired now: Image 1 at first/middle/last (image pinned into the latent).\n");
+        log_extra("Pending engine paths: V2V video drive, A2V audio drive, Image 2/3 slots.\n\n");
         set_status("Some conditioning paths not implemented yet - see log.");
         return;
     }
@@ -341,6 +340,14 @@ void do_run(HWND hwnd) {
     if (dur_s.empty() || atof(dur_s.c_str()) <= 0.0) dur_s = "5";
     std::string outdir = get_text(g_hOpt[8]);
     if (outdir.empty()) outdir = exe_dir() + "\\output";
+    // never overwrite past runs: every run gets its own timestamped subfolder
+    // (final video.mp4 + all intermediates land there; old runs stay untouched)
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    char ts[48];
+    std::snprintf(ts, sizeof(ts), "%04d-%02d-%02d_%02d-%02d-%02d_%03d",
+                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    const std::string run_dir = outdir + "\\" + ts;
 
     // validate the required model files
     const int req[6] = { 0, 1, 2, 4, 5, 6 };
@@ -359,16 +366,16 @@ void do_run(HWND hwnd) {
         return;
     }
 
-    mkdirs(outdir);
-    write_txt(outdir + "\\prompt_gui.txt", to_lf(get_text(g_hPrompt)));
-    write_txt(outdir + "\\negative_gui.txt", to_lf(get_text(g_hNeg)));
+    mkdirs(run_dir);
+    write_txt(run_dir + "\\prompt_gui.txt", to_lf(get_text(g_hPrompt)));
+    write_txt(run_dir + "\\negative_gui.txt", to_lf(get_text(g_hNeg)));
 
     std::vector<std::string> args = {
         "--generate",
         get_text(g_hOpt[0]),      // gemma3
         get_text(g_hOpt[1]),      // text projection
-        outdir + "\\prompt_gui.txt",
-        outdir,
+        run_dir + "\\prompt_gui.txt",
+        run_dir,
         get_text(g_hOpt[2]),      // DiT gguf
         get_text(g_hOpt[4]),      // upscaler
         get_text(g_hOpt[5]),      // video VAE
@@ -378,13 +385,15 @@ void do_run(HWND hwnd) {
         dur_s,
     };
     { std::lock_guard<std::mutex> lk(g_log_mtx); g_log_extra.clear(); }
-    if (g_imgOn[0]) {   // I2V v1: image path + strength + position (first-frame pinning)
+    if (g_imgOn[0]) {   // I2V: image path + strength + position (latent-frame pinning)
+        static const char* const pos_names[3] = { "first", "middle", "last" };
+        const int p = (pos0 >= 0 && pos0 <= 2) ? pos0 : 0;
         std::string str_s = get_text(g_hImgStr[0]);
         if (str_s.empty()) str_s = "1.0";
         args.push_back(get_text(g_hImgP[0]));
         args.push_back(str_s);
-        args.push_back("first");
-        log_extra("I2V: Image 1 @ first, strength " + str_s + "\n");
+        args.push_back(pos_names[p]);
+        log_extra("I2V: Image 1 @ " + std::string(pos_names[p]) + ", strength " + str_s + "\n");
     }
     if (rnd_seed) log_extra("Random seed this run: " + std::to_string(seed) + "\n");
     if (!start_job(args)) {
@@ -392,7 +401,7 @@ void do_run(HWND hwnd) {
         set_status("Could not start the job.");
         return;
     }
-    set_status("Generating... video.mp4 will land in: " + outdir);
+    set_status("Generating... video.mp4 will land in: " + run_dir);
 }
 
 // Owner-draw rendering for buttons/checkboxes. WM_DRAWITEM goes to the

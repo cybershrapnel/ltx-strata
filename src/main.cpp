@@ -68,7 +68,7 @@ int usage() {
         "  Generate (end-to-end prompt -> video + audio, ref_ltx23_121f workflow):\n"
         "  --generate <gemma3_st> <textproj_st> <prompt_file> <out_dir> <gguf>\n"
         "           <ups_st> <video_vae_st> <audio_vae_st> [lora_st] [seed] [duration_s]\n"
-        "           [image_st] [strength] [first|middle|last]  (I2V v1: first only)\n"
+        "           [image_st] [strength] [first|middle|last]  (image pinned into the latent)\n"
         "        encoder -> 8-step base -> x2 upscaler -> 3-step refine -> tiled\n"
         "        VAE decode -> frames.rgb24 + audio.wav (+ video.mp4 via ffmpeg).\n"
         "        121f @ 24fps, 512x768. Env LTX_PE_CHECK=<dump5d> diffs built PEs.\n"
@@ -4488,25 +4488,46 @@ int decode_test_cmd(const std::string& d8, const std::string& vae_st, const std:
 //            <ups_st> <video_vae_st> <audio_vae_st> [lora_st] [seed]
 // Env:   LTX_PE_CHECK=<dump5d dir> -> diff geometry-built PEs vs that capture
 // ============================================================================
-// I2V: decode/resize an image file via ffmpeg -> bf16 PL [H,W,3] in [-1,1]
-// (comfy convention: IMAGE is [0,1]; the VAE sees 2x-1). ffmpeg does the
-// bilinear center-crop resize, same as production common_upscale("bilinear","center").
+// I2V: decode/resize an image file via ffmpeg -> bf16 PL [H,W,3] in [-1,1].
+// Pipeline (LTXVPreprocess parity): ffmpeg bilinear center-resize to target ->
+// x264 crf-35 veryfast yuv420p round-trip (production compresses the conditioning
+// image so it matches the model's training distribution; blueprint crf=35) ->
+// decode -> [0,1] -> 2x-1 -> bf16. Order note: we compress AFTER the resize
+// (production compresses at source size, then resizes); odd source sizes would
+// break yuv420p there, this path is always even.
 static bool image_to_pixels_pl(const std::string& ffmpeg, const std::string& path,
                                const std::string& tmp_raw, int W, int H,
                                std::vector<uint16_t>& out_pl) {
-    const std::string cmd = "\"" + ffmpeg + "\" -y -loglevel error -i \"" + path + "\""
-        " -vf \"scale=" + std::to_string(W) + ":" + std::to_string(H) +
-        ":force_original_aspect_ratio=increase,crop=" + std::to_string(W) + ":" + std::to_string(H) + "\""
-        " -frames:v 1 -f rawvideo -pix_fmt rgb24 \"" + tmp_raw + "\"";
-    std::printf("  i2v decode: %s\n", cmd.c_str());
-    const int rc = ltx_run_process(cmd);
-    if (rc != 0) { std::fprintf(stderr, "image_to_pixels: ffmpeg rc=%d\n", rc); return false; }
+    const std::string tmp_mp4 = tmp_raw + ".c.mp4";
+    auto run_ff = [&](const std::string& cmd, const char* what) -> bool {
+        std::printf("  i2v %s\n", what);
+        const int rc = ltx_run_process(cmd);
+        if (rc != 0) { std::fprintf(stderr, "image_to_pixels: %s ffmpeg rc=%d\n", what, rc); return false; }
+        return true;
+    };
+    // 1) decode + resize (bilinear center crop, like common_upscale)
+    if (!run_ff("\"" + ffmpeg + "\" -y -loglevel error -i \"" + path + "\""
+                " -vf \"scale=" + std::to_string(W) + ":" + std::to_string(H) +
+                ":force_original_aspect_ratio=increase,crop=" + std::to_string(W) + ":" + std::to_string(H) + "\""
+                " -frames:v 1 -f rawvideo -pix_fmt rgb24 \"" + tmp_raw + "\"", "resize"))
+        return false;
+    // 2) LTXVPreprocess parity: single-frame x264 crf-35 veryfast yuv420p
+    if (!run_ff("\"" + ffmpeg + "\" -y -loglevel error -f rawvideo -pix_fmt rgb24 -s " +
+                std::to_string(W) + "x" + std::to_string(H) + " -i \"" + tmp_raw + "\""
+                " -c:v libx264 -crf 35 -preset veryfast -pix_fmt yuv420p -frames:v 1 \"" + tmp_mp4 + "\"",
+                "x264 crf35"))
+        return false;
+    // 3) decode the compressed frame back to rgb24
+    if (!run_ff("\"" + ffmpeg + "\" -y -loglevel error -i \"" + tmp_mp4 + "\""
+                " -frames:v 1 -f rawvideo -pix_fmt rgb24 \"" + tmp_raw + "\"", "decode"))
+        return false;
     std::vector<uint8_t> raw((size_t)W * H * 3);
     std::FILE* f = std::fopen(tmp_raw.c_str(), "rb");
     if (!f) { std::fprintf(stderr, "image_to_pixels: cannot open raw output\n"); return false; }
     const size_t rd = std::fread(raw.data(), 1, raw.size(), f);
     std::fclose(f);
     std::remove(tmp_raw.c_str());
+    std::remove(tmp_mp4.c_str());
     if (rd != raw.size()) {
         std::fprintf(stderr, "image_to_pixels: raw size %zu != %zu\n", rd, raw.size());
         return false;
@@ -4860,12 +4881,20 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
     // denoise_mask: x = x*mask + latent_image*(1-mask), out likewise; mask = 1 - strength).
     std::vector<float> enc_pin, enc_pinR;
     float img_mask = 0.0f;
+    size_t img_lidx = 0;   // latent frame the guide is pinned to (first/middle/last)
     if (!img_path.empty()) {
-        if (img_pos != "first") {
-            std::printf("generate: image position '%s' not implemented - only 'first' (middle/last = multi-guide path)\n",
-                        img_pos.c_str());
+        if (img_pos == "middle") img_lidx = (size_t)FB / 2;
+        else if (img_pos == "last") img_lidx = (size_t)FB - 1;
+        else if (img_pos != "first") {
+            std::printf("generate: image position '%s' invalid (first|middle|last)\n", img_pos.c_str());
             return 1;
         }
+        if (img_lidx >= FB) {
+            std::printf("generate: guide latent idx %zu out of range (FB=%zu)\n", img_lidx, (size_t)FB);
+            return 1;
+        }
+        std::printf("generate: guide pinned at latent frame %zu of %zu (%s)\n",
+                    img_lidx, (size_t)FB, img_pos.c_str());
         float str = img_strength;
         if (str < 0.0f) str = 0.0f;
         if (str > 1.0f) str = 1.0f;
@@ -4960,10 +4989,10 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
         cudaMemcpy(ev_h.data(), eemb[0], 4096 * 2, cudaMemcpyDeviceToHost);
         cudaMemcpy(ea_h.data(), eemb[1], 2048 * 2, cudaMemcpyDeviceToHost);
         cudaMemcpy(x_h.data(), d_x, NPB * 4, cudaMemcpyDeviceToHost);
-        if (!enc_pin.empty()) {   // KSamplerX0Inpaint parity: blend first latent frame toward encoded image
+        if (!enc_pin.empty()) {   // KSamplerX0Inpaint parity: blend guide latent frame toward encoded image
             const size_t HW = (size_t)HB * WB;
             for (size_t c = 0; c < 128; c++) {
-                float* xp = x_h.data() + c * TvB;
+                float* xp = x_h.data() + c * TvB + img_lidx * HW;
                 const float* ep = enc_pin.data() + c * HW;
                 for (size_t t = 0; t < HW; t++)
                     xp[t] = img_mask * xp[t] + (1.0f - img_mask) * ep[t];
@@ -5002,7 +5031,7 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
         if (!enc_pin.empty()) {   // pin the x0 prediction on conditioned frames (out*mask + lat*(1-mask))
             const size_t HW = (size_t)HB * WB;
             for (size_t c = 0; c < 128; c++) {
-                float* op = x0_h.data() + c * TvB;
+                float* op = x0_h.data() + c * TvB + img_lidx * HW;
                 const float* ep = enc_pin.data() + c * HW;
                 for (size_t t = 0; t < HW; t++)
                     op[t] = img_mask * op[t] + (1.0f - img_mask) * ep[t];
@@ -5092,7 +5121,7 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
         if (!enc_pinR.empty()) {   // refine stage: second LTXVImgToVideoInplace (full-res encode)
             const size_t HW = (size_t)HR * WR;
             for (size_t c = 0; c < 128; c++) {
-                float* xp = rx_h.data() + c * TvR;
+                float* xp = rx_h.data() + c * TvR + img_lidx * HW;
                 const float* ep = enc_pinR.data() + c * HW;
                 for (size_t t = 0; t < HW; t++)
                     xp[t] = img_mask * xp[t] + (1.0f - img_mask) * ep[t];
@@ -5131,7 +5160,7 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
         if (!enc_pinR.empty()) {   // pin the x0 prediction on conditioned frames (refine stage)
             const size_t HW = (size_t)HR * WR;
             for (size_t c = 0; c < 128; c++) {
-                float* op = rx0_h.data() + c * TvR;
+                float* op = rx0_h.data() + c * TvR + img_lidx * HW;
                 const float* ep = enc_pinR.data() + c * HW;
                 for (size_t t = 0; t < HW; t++)
                     op[t] = img_mask * op[t] + (1.0f - img_mask) * ep[t];
