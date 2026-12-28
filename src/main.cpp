@@ -4514,11 +4514,14 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
             const size_t t5 = 8ull * FB - 7;               // decoded frames = 24D+1
             const size_t maxact = t5 * 128 * 192 * 128;    // ub7/ub8 term (H=16, W=24)
             const size_t NW = 3ull * t5 * 512 * 768;
+            const size_t Ta = 25ull * (size_t)D + 1;
             const double phase4 = (double)maxact * 6.0                    // act/act2/act3 bf16
                                 + 268435456.0 * 2.0                       // col arena
                                 + 4096.0 * 1024.0 * 27.0 * 2.0            // weight-tile arena
                                 + (double)NW * 4.0                        // blend f32
-                                + (double)(3ull * t5 * 512 * 512 * 2 + 3ull * t5 * 512 * 320 * 2);
+                                + (double)(3ull * t5 * 512 * 512 * 2 + 3ull * t5 * 512 * 320 * 2)
+                                + (double)audio_vae_max_act_numel(Ta, 16) * 6.0  // audio act x3 (co-resident)
+                                + (double)audio_vae_max_col_numel(Ta) * 2.0;     // audio col (co-resident)
             double peak = refine_side > phase4 ? refine_side : phase4;
             return peak + 1.5e9;   // + weights/latents/PE/CUDA context
         };
@@ -5086,7 +5089,11 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
     AudioVaeW aw;
     if (aw.load(ast) != ErrorCode::OK) { std::printf("generate: audio vae load FAIL\n"); return 1; }
     const size_t amaxact = audio_vae_max_act_numel((int)Ta, 16);
-    const size_t acol_n = 80u * 1024 * 1024, awt_n = 2400ull * 1024, abt_n = 1024;
+    // acol must cover the L1-upsample conv im2col: (4Ta-2)*64*9*256 = 147.8M at D=10;
+    // the old fixed 80M only fit D<=5 (peak 74.0M) - same 121f-geometry disease.
+    const size_t acol_need = audio_vae_max_col_numel(Ta);
+    const size_t acol_n = acol_need > (80u * 1024 * 1024) ? acol_need : (80u * 1024 * 1024),
+                 awt_n = 2400ull * 1024, abt_n = 1024;
     uint16_t *a_act = nullptr, *a_act2 = nullptr, *a_act3 = nullptr, *a_col = nullptr,
             *a_w = nullptr, *a_b = nullptr, *a_lat = nullptr, *a_mel = nullptr;
     if (cudaMalloc(&a_act, amaxact * 2) || cudaMalloc(&a_act2, amaxact * 2) || cudaMalloc(&a_act3, amaxact * 2) ||

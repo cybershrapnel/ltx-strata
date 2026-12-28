@@ -65,6 +65,10 @@ inline void audio_vae_mel_shape(size_t T, size_t F, size_t& out_t, size_t& out_f
 // Max activation elements over all stages (arena sizing) for latent T x F.
 size_t audio_vae_max_act_numel(size_t T, size_t F);
 
+// Max im2col elements over the decode = L1-upsample conv at [4T-2, 64], Cin=256:
+// (4T-2)*64*9*256. (F is fixed 16 at the call site.) 74.0M at T=126, 147.8M at T=251.
+size_t audio_vae_max_col_numel(size_t Ta);
+
 // Decode latent CT [1,8,T,F] (raw bf16, NOT denormalized) -> mel CT [1,2,4T-3,2F].
 // Denormalize + PL transpose are internal (host-side; latent tiny).
 ErrorCode audio_vae_decode(const AudioVaeW& w, AudioVaeScratch& sc,

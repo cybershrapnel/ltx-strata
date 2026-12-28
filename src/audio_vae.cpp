@@ -122,6 +122,13 @@ size_t audio_vae_max_act_numel(size_t T, size_t F) {
     return m;
 }
 
+size_t audio_vae_max_col_numel(size_t Ta) {
+    // Largest conv2d_causal im2col in decode: the L1-upsample conv runs at
+    // [4Ta-2, 64] with Cin=256 -> M*K = (4Ta-2)*64*9*256. L2-upstage [2Ta,32]@512
+    // and the L0 stages are all smaller. 74.0M at Ta=126 (D=5), 147.8M at Ta=251.
+    return (4 * Ta - 2) * 64 * 9 * 256;
+}
+
 // ---------------- conv primitives ------------------------------------------------
 
 // y[T,F,Cout] = conv2d_causal_k3(x[T,F,Cin]) + bias. im2col (time-front zero-pad 2,
@@ -129,12 +136,20 @@ size_t audio_vae_max_act_numel(size_t T, size_t F) {
 static ErrorCode conv2d_causal(const AVaeConvW& c, const uint16_t* x, uint16_t* y,
                                size_t T, size_t F, size_t Cin, size_t Cout,
                                AudioVaeScratch& sc) {
-    if (!c.w.valid() || !c.b.valid()) return ErrorCode::ERR_INVALID_SHAPE;
-    if (c.w.numel > sc.wtile_numel || c.b.numel > sc.btile_numel) return ErrorCode::ERR_ARENA_EXHAUSTED;
+    if (!c.w.valid() || !c.b.valid()) { std::printf("    aconv2d %zu->%zu invalid weight/bias ref\n", Cin, Cout); return ErrorCode::ERR_INVALID_SHAPE; }
+    if (c.w.numel > sc.wtile_numel || c.b.numel > sc.btile_numel) {
+        std::printf("    aconv2d %zu->%zu wgt/bias ARENA (wgt %zu > wtile %zu, bias %zu > btile %zu)\n",
+                    Cin, Cout, c.w.numel, sc.wtile_numel, c.b.numel, sc.btile_numel);
+        return ErrorCode::ERR_ARENA_EXHAUSTED;
+    }
     if (cudaMemcpy(sc.wtile, c.w.data, c.w.numel * 2, cudaMemcpyHostToDevice) != cudaSuccess) return ErrorCode::ERR_CUDA_OOM;
     if (cudaMemcpy(sc.btile, c.b.data, c.b.numel * 2, cudaMemcpyHostToDevice) != cudaSuccess) return ErrorCode::ERR_CUDA_OOM;
     const size_t K = 9 * Cin, M = T * F;
-    if (M * K > sc.col_numel) return ErrorCode::ERR_ARENA_EXHAUSTED;
+    if (M * K > sc.col_numel) {
+        std::printf("    aconv2d %zu->%zu col ARENA (T=%zu F=%zu M*K %zu > col %zu) - size acol_n via audio_vae_max_col_numel\n",
+                    Cin, Cout, T, F, M * K, sc.col_numel);
+        return ErrorCode::ERR_ARENA_EXHAUSTED;
+    }
     im2col2d_causal_pl_gpu(x, sc.col, T, F, Cin);
     if (gemm_bf16_bias_bf16out_bt((const __nv_bfloat16*)sc.col, (const __nv_bfloat16*)sc.wtile,
                                   sc.btile, y, (int)M, (int)K, (int)Cout) != KernelStatus::OK)
@@ -145,8 +160,11 @@ static ErrorCode conv2d_causal(const AVaeConvW& c, const uint16_t* x, uint16_t* 
 // y[N,Cout] = conv1x1(x[N,Cin]) + bias  (nin_shortcut). gemm_bt, no im2col.
 static ErrorCode conv_k1(const AVaeConvW& c, const uint16_t* x, uint16_t* y,
                          size_t N, size_t Cin, size_t Cout, AudioVaeScratch& sc) {
-    if (!c.w.valid() || !c.b.valid()) return ErrorCode::ERR_INVALID_SHAPE;
-    if (c.w.numel > sc.wtile_numel || c.b.numel > sc.btile_numel) return ErrorCode::ERR_ARENA_EXHAUSTED;
+    if (!c.w.valid() || !c.b.valid()) { std::printf("    aconv1x1 %zu->%zu invalid weight/bias ref\n", Cin, Cout); return ErrorCode::ERR_INVALID_SHAPE; }
+    if (c.w.numel > sc.wtile_numel || c.b.numel > sc.btile_numel) {
+        std::printf("    aconv1x1 %zu->%zu wgt/bias ARENA (wgt %zu > wtile %zu)\n", Cin, Cout, c.w.numel, sc.wtile_numel);
+        return ErrorCode::ERR_ARENA_EXHAUSTED;
+    }
     if (cudaMemcpy(sc.wtile, c.w.data, c.w.numel * 2, cudaMemcpyHostToDevice) != cudaSuccess) return ErrorCode::ERR_CUDA_OOM;
     if (cudaMemcpy(sc.btile, c.b.data, c.b.numel * 2, cudaMemcpyHostToDevice) != cudaSuccess) return ErrorCode::ERR_CUDA_OOM;
     if (gemm_bf16_bias_bf16out_bt((const __nv_bfloat16*)x, (const __nv_bfloat16*)sc.wtile,
@@ -185,12 +203,15 @@ static ErrorCode res_block(const AVaeConvW& c1, const AVaeConvW& c2, const AVaeC
 // X and result both in sc.act. T/F updated in place. C channels in/out.
 static ErrorCode upsample_block(const AVaeConvW& up, size_t& T, size_t& F, size_t C, AudioVaeScratch& sc) {
     const size_t T2 = 2 * T, F2 = 2 * F;
-    if (T2 * F2 * C > sc.act2_numel) return ErrorCode::ERR_ARENA_EXHAUSTED;
+    if (T2 * F2 * C > sc.act2_numel) {
+        std::printf("    aupsample act2 ARENA (T=%zu F=%zu C=%zu need %zu > %zu)\n", T, F, C, T2 * F2 * C, sc.act2_numel);
+        return ErrorCode::ERR_ARENA_EXHAUSTED;
+    }
     nearest_upsample2d_pl_gpu(sc.act, sc.act2, T, F, C);                   // [2T,2F,C]
     if (conv2d_causal(up, sc.act2, sc.act2, T2, F2, C, C, sc) != ErrorCode::OK) return ErrorCode::ERR_CUDA_OOM;
     // drop first time frame: sc.act = act2[F2*C ..], length (2T-1)*F2*C
     const size_t cnt = (T2 - 1) * F2 * C;
-    if (cnt > sc.act_numel) return ErrorCode::ERR_ARENA_EXHAUSTED;
+    if (cnt > sc.act_numel) { std::printf("    aupsample act ARENA (cnt %zu > %zu)\n", cnt, sc.act_numel); return ErrorCode::ERR_ARENA_EXHAUSTED; }
     if (cudaMemcpyAsync(sc.act, sc.act2 + F2 * C, cnt * 2, cudaMemcpyDeviceToDevice) != cudaSuccess) return ErrorCode::ERR_CUDA_OOM;
     T = T2 - 1; F = F2;
     return ErrorCode::OK;
@@ -204,15 +225,18 @@ ErrorCode audio_vae_decode(const AudioVaeW& w, AudioVaeScratch& sc,
     size_t Tout, Fout;
     audio_vae_mel_shape(T, F, Tout, Fout);
     const size_t maxact = audio_vae_max_act_numel(T, F);
-    if (sc.act_numel < maxact || sc.act2_numel < maxact || sc.act3_numel < maxact)
+    if (sc.act_numel < maxact || sc.act2_numel < maxact || sc.act3_numel < maxact) {
+        std::printf("AUD: act arena FAIL (T=%zu F=%zu need %zu, have %zu/%zu/%zu)\n",
+                    T, F, maxact, sc.act_numel, sc.act2_numel, sc.act3_numel);
         return ErrorCode::ERR_ARENA_EXHAUSTED;
+    }
 
     // 1) denormalize (patch space) + transpose latent CT [8,T,F] -> PL [T,F,8] (device kernel).
     //    patch_idx = c*F + f ;  denorm = bf16(bf16(x*std[pidx]) + mean[pidx])  (video-faithful).
     {
         const size_t lat_n = 8 * T * F;
-        if (lat_n > sc.act2_numel) return ErrorCode::ERR_ARENA_EXHAUSTED;
-        if (sc.btile_numel < 256) return ErrorCode::ERR_ARENA_EXHAUSTED;
+        if (lat_n > sc.act2_numel) { std::printf("AUD: denorm lat ARENA (lat_n %zu > act2 %zu)\n", lat_n, sc.act2_numel); return ErrorCode::ERR_ARENA_EXHAUSTED; }
+        if (sc.btile_numel < 256) { std::printf("AUD: denorm btile too small (%zu < 256)\n", sc.btile_numel); return ErrorCode::ERR_ARENA_EXHAUSTED; }
         uint16_t* dstd = sc.btile;             // reuse bias tile (>=128 elems each)
         uint16_t* dmean = sc.btile + 128;
         if (cudaMemcpy(dstd, w.stats_std.data, 128 * 2, cudaMemcpyHostToDevice) != cudaSuccess) return ErrorCode::ERR_CUDA_OOM;
