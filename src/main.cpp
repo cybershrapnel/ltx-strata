@@ -4567,9 +4567,11 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
         auto peak_for = [](int D) -> double {
             const size_t FB = 3ull * (size_t)D + 1;       // base latent frames
             const size_t TvB = FB * 8 * 12, TvR = FB * 16 * 24;
-            // refine scratch: scores+probs = TvR^2*6, work = TvR*65536,
-            // ada_v = 14*Tv*VD*2 = Tv*114688 (VD=4096). base is freed before refine.
-            const double refine_side = (double)TvR * TvR * 6.0
+            // refine scratch: scores+probs are QUERY-BLOCKED = qblk*TvR*6 (qblk=min(QBLOCK,TvR),
+            // not TvR^2*6), work = TvR*65536, ada_v = 14*Tv*VD*2 = Tv*114688 (VD=4096).
+            // base is freed before refine.
+            const size_t qblkR = LTX_ATTN_QBLOCK < TvR ? LTX_ATTN_QBLOCK : TvR;
+            const double refine_side = (double)qblkR * TvR * 6.0
                                      + (double)TvR * (65536.0 + 114688.0);
             // PHASE 4 video decode is window-bounded (matches the chunked decode):
             const size_t CARRY = 17, CHUNK_LAT = 16, TWIN = CHUNK_LAT + 2 * CARRY;
@@ -4603,7 +4605,7 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
                 std::printf("generate: VRAM preflight FAIL - duration %d s needs ~%.1f GB peak scratch, but only %.1f GB of %.1f GB is free.\n",
                             Dv, need / 1e9, freeb / 1e9, totalb / 1e9);
                 if (best > 0)
-                    std::printf("generate: max duration that fits right now: %d s. The decode is now temporally chunked; going past this needs a chunked refine attention (Tv^2 scores + adaLN buffers), not yet built.\n", best);
+                    std::printf("generate: max duration that fits right now: %d s. Decode is temporally chunked and refine attention is query-blocked; 30 s needs ~%.1f GB peak - close other GPU apps to fit it.\n", best, peak_for(30) / 1e9);
                 else
                     std::printf("generate: even 1 s does not fit - close other GPU apps and retry.\n");
                 return 1;

@@ -47,7 +47,10 @@ ErrorCode dit_model_scratch_alloc(size_t Tv, size_t Ta, size_t Tp_v, size_t Tp_a
     // block activation + GEMM/attention scratch (same sizing as the 5d act test)
     DitBlockAct& act = sc.act;
     const size_t work_n = Tv * 32768 + Tp_v * VD + (1u << 20);
-    const size_t scores_n = Tv * Tv;
+    // Query-blocked attention: scores/probs only need qblk*Tv (max Tkv=Tv, video self-attn),
+    // not Tv*Tv. At D=30 (Tv=34944): 143M elems (scores 573MB + probs 286MB) vs 1221M (7.3GB).
+    const size_t qblk = LTX_ATTN_QBLOCK < Tv ? LTX_ATTN_QBLOCK : Tv;
+    const size_t scores_n = qblk * Tv;
     const size_t raw_n = 64u * 1024 * 1024, wtile_n = 16384 * VD, btile_n = 32768;
     if (!dm((void**)&act.work, work_n * 2)) return ErrorCode::ERR_CUDA_OOM;
     if (!dm((void**)&act.scores, scores_n * 4)) return ErrorCode::ERR_CUDA_OOM;
@@ -63,6 +66,7 @@ ErrorCode dit_model_scratch_alloc(size_t Tv, size_t Ta, size_t Tp_v, size_t Tp_a
     if (!dm((void**)&act.lora_a, lora_n * 2)) return ErrorCode::ERR_CUDA_OOM;
     if (!dm((void**)&act.lora_b, lora_n * 2)) return ErrorCode::ERR_CUDA_OOM;
     act.work_elems = work_n; act.scores_elems = scores_n; act.probs_elems = scores_n;
+    act.qblock = qblk;
     act.raw_bytes = raw_n; act.wtile_elems = wtile_n; act.btile_elems = btile_n;
     act.lora_a_elems = lora_n; act.lora_b_elems = lora_n;
     return ErrorCode::OK;

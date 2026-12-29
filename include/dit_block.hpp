@@ -112,6 +112,12 @@ struct DitPos {
     const uint16_t *a_cross;  // time-only audio: R=B*Ta*32, p=32
 };
 
+// Query-block size for attention: attn_call processes this many query rows at a time so the
+// QK^T/softmax/PV scratch only needs qblock*Tkv instead of Tq*Tkv. Softmax + PV are strictly
+// per-query-row (each row attends over ALL keys), so the per-row math is bit-identical - this
+// is what lets D=30 refine attention fit on 12GB (scores/probs ~7.3GB -> ~0.9GB).
+constexpr size_t LTX_ATTN_QBLOCK = 4096;
+
 // In/out activations + scratch (all arena-resident; caller partitions slot_activations).
 struct DitBlockAct {
     uint16_t* vx;             // bf16 [Tv, 4096] IN/OUT residual (in-place)
@@ -127,6 +133,7 @@ struct DitBlockAct {
     uint16_t* lora_a = nullptr; // Step 8d: bf16 staging lora_A tile (rank, in) for the merge
     uint16_t* lora_b = nullptr; // Step 8d: bf16 staging lora_B tile (out, rank)
     size_t work_elems = 0, scores_elems = 0, probs_elems = 0;
+    size_t qblock = 0;         // attn query-block step (0 => no blocking); scores/probs sized qblock*Tv
     size_t raw_bytes = 0, wtile_elems = 0, btile_elems = 0;
     size_t lora_a_elems = 0, lora_b_elems = 0;
 };

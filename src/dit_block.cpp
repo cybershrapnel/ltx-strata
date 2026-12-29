@@ -230,22 +230,31 @@ ErrorCode linear(const WRef& wgt, const WRef& bias, const uint16_t* x, uint16_t*
 }
 
 // Per-head attention: QK^T (f32) -> row softmax (f32, P bf16) -> PV (f32 acc) -> scatter.
+// Query-blocked: process act.qblock query rows at a time so scores/probs scratch only needs
+// qblock*Tkv (not Tq*Tkv). Softmax + PV are strictly per-query-row (each row attends over all
+// Tkv keys), so blocking the query dim leaves the per-row math bit-identical - only the gemm
+// batching changes. This is what makes D=30 refine attention fit on 12GB.
 ErrorCode attn_call(const uint16_t* q, const uint16_t* k, const uint16_t* v,
                     size_t Tq, size_t Tkv, size_t H, size_t D, uint16_t* out,
                     uint16_t* qh, uint16_t* kh, uint16_t* vh, DitBlockAct& act) {
     const float scale = 1.0f / std::sqrt((float)D);
+    const size_t Bq = act.qblock > 0 ? act.qblock : Tq;
     for (size_t h = 0; h < H; ++h) {
         gather_head_bf16_gpu(q, qh, Tq, H, D, h);
         gather_head_bf16_gpu(k, kh, Tkv, H, D, h);
         gather_head_bf16_gpu(v, vh, Tkv, H, D, h);
-        if (gemm_bf16_f32out_bt((const __nv_bfloat16*)qh, (const __nv_bfloat16*)kh, act.scores,
-                                (int)Tq, (int)D, (int)Tkv) != KernelStatus::OK)
-            return ErrorCode::ERR_CUDA_OOM;
-        softmax_scale_bf16out_gpu(act.scores, act.probs, Tq, Tkv, scale);
-        if (gemm_bf16_f32out((const __nv_bfloat16*)act.probs, (const __nv_bfloat16*)vh, act.scores,
-                             (int)Tq, (int)Tkv, (int)D) != KernelStatus::OK)
-            return ErrorCode::ERR_CUDA_OOM;
-        scatter_head_f32_gpu(act.scores, out, Tq, H, D, h);
+        for (size_t q0 = 0; q0 < Tq; q0 += Bq) {
+            const size_t bq = (q0 + Bq < Tq) ? Bq : (Tq - q0);
+            const __nv_bfloat16* qh_b = (const __nv_bfloat16*)(qh + q0 * D);
+            if (gemm_bf16_f32out_bt(qh_b, (const __nv_bfloat16*)kh, act.scores,
+                                    (int)bq, (int)D, (int)Tkv) != KernelStatus::OK)
+                return ErrorCode::ERR_CUDA_OOM;
+            softmax_scale_bf16out_gpu(act.scores, act.probs, bq, Tkv, scale);
+            if (gemm_bf16_f32out((const __nv_bfloat16*)act.probs, (const __nv_bfloat16*)vh, act.scores,
+                                 (int)bq, (int)Tkv, (int)D) != KernelStatus::OK)
+                return ErrorCode::ERR_CUDA_OOM;
+            scatter_head_f32_gpu(act.scores, out + q0 * H * D, bq, H, D, h);
+        }
     }
     return ErrorCode::OK;
 }
