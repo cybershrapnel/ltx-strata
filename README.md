@@ -4,6 +4,20 @@
 
 Verified end-to-end on an RTX 3060 12 GB: a 5-second clip renders in ~4.6 minutes, a 10-second chained music-video segment set in ~4.5, and 1536×1024 (`res=2`) in ~13–17. See [Status](#project-status) for the full verified matrix.
 
+![LTX-Video Studio](docs/images/app-main.png)
+
+![Recent generations](docs/images/app-recent.png)
+
+*The studio (left: prompt / reference media / duration / knobs / swarm, right: result player + live engine console) and the run history with per-run second-video (`orig`) downloads.*
+
+![Model settings](docs/images/app-settings.png)
+
+*Model paths are configured in the settings modal (persisted to `gui_config.ini`).*
+
+![Music video demo](docs/images/demo-music-video.gif)
+
+*Demo: 10 s song → full music video (mode 1, two chained segments) on an RTX 3060 12 GB.*
+
 ---
 
 ## What it does
@@ -127,6 +141,7 @@ Sanity checks that need no models: `ltx-strata.exe --sig-test` (sigma-resample +
 
 ## What's next
 
+- **LTX-2.5 mode** — research complete: [docs/LTX25_PLAN.md](docs/LTX25_PLAN.md) (what 2.5 changes vs the 2.3 stack we ported, workflow-equivalence mapping, phased port plan, VRAM reality on 12–16 GB cards, open questions)
 - Two-machine swarm verification on a 16 GB card (single-box swarm is proven; LAN across machines is built but unexercised end-to-end)
 - Long-duration (45 s+) A2V and `res=2` tuning with `qblock` on smaller cards
 - RAM-primed model caching for fast mode switching
@@ -135,6 +150,6 @@ Sanity checks that need no models: `ltx-strata.exe --sig-test` (sigma-resample +
 
 ## License & credits
 
-Source license: **not chosen yet** (the repo ships without a LICENSE file for now — see the project owner). Model weights are **not** included and remain subject to Lightricks' LTX-Video license terms and the respective Gemma 3 terms.
+Source license: **not chosen yet** (the repo ships without a LICENSE file for now — see the project owner). Model weights are **not** included and remain license-gated: LTX-2.3 weights under the LTX-2 Community License, LTX-2.5 weights under the LTX-2.x Community License (the LTX-2 reference code is Apache-2.0), Gemma weights under their respective terms.
 
 Built on: **LTX-Video 2.3** (Lightricks), **Gemma 3** (Google), community GGUF quantizations, ffmpeg/x264.
