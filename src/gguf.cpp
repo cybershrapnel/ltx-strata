@@ -55,6 +55,9 @@ bool gguf_quant_block(uint32_t t, size_t* block_elems, size_t* block_bytes) noex
         case GGUF_Q4_K: *block_elems = 256; *block_bytes = 144; return true;  // d(2)+dmin(2)+sc(12)+qs(128)
         case GGUF_Q5_K: *block_elems = 256; *block_bytes = 176; return true;  // +qh(32)
         case GGUF_Q6_K: *block_elems = 256; *block_bytes = 210; return true;  // ql(128)+qh(64)+sc(16)+d(2)
+        case GGUF_Q8_0: *block_elems = 32;  *block_bytes = 34;  return true;  // d(f16)+x(32 x i8)
+        case GGUF_Q2_K: *block_elems = 256; *block_bytes = 84;  return true;  // sc(16)+qs(64)+d(2)+dmin(2)
+        case GGUF_Q3_K: *block_elems = 256; *block_bytes = 110; return true;  // hmask(32)+qs(64)+sc(12)+d(2)
         default: return false;
     }
 }
@@ -433,6 +436,90 @@ GgufStatus GGUFFile::get_meta_string(const std::string& key, std::string* out) c
     return GgufStatus::ERR_NOT_FOUND;
 }
 
+// Q8_0: block = d(f16) | x(32 x int8) = 34 B / 32 elems
+//   out[i] = f32(d) * f32(x[i])   (ComfyUI-GGUF/dequant.py dequantize_blocks_Q8_0)
+void GGUFFile::dequantize_q8_0_blocks(const uint8_t* data, size_t n_elements,
+                                      float* out, size_t max_out) {
+    size_t wr = 0;
+    size_t n_blocks = n_elements / 32;
+    size_t rem = n_elements % 32;
+    for (size_t b = 0; b <= n_blocks && wr < max_out; ++b) {
+        size_t elems_here = (b < n_blocks) ? 32 : rem;
+        if (elems_here == 0) break;
+        const uint8_t* blk = data + b * 34;
+        float d = f16_to_f32(rd16(blk));
+        const int8_t* x = reinterpret_cast<const int8_t*>(blk + 2);
+        for (size_t k = 0; k < elems_here && wr < max_out; ++k)
+            out[wr++] = d * (float)x[k];
+    }
+}
+
+// Q2_K: block = scales(16) | qs(64) | d(f16) | dmin(f16) = 84 B / 256 elems
+//   subband s = e>>4 (16 elems): dl = d*(sc[s]&0xF), ml = dmin*(sc[s]>>4)
+//   v = (qs[e>>2] >> ((e&3)*2)) & 3;  out = dl*v - ml
+//   (ComfyUI-GGUF/dequant.py dequantize_blocks_Q2_K; CPU ref = f32 semantics)
+void GGUFFile::dequantize_q2_k_blocks(const uint8_t* data, size_t n_elements,
+                                      float* out, size_t max_out) {
+    size_t wr = 0;
+    size_t n_blocks = n_elements / 256;
+    size_t rem = n_elements % 256;
+    for (size_t b = 0; b <= n_blocks && wr < max_out; ++b) {
+        size_t elems_here = (b < n_blocks) ? 256 : rem;
+        if (elems_here == 0) break;
+        const uint8_t* blk = data + b * 84;
+        const uint8_t* sc = blk;
+        const uint8_t* qs = blk + 16;
+        float d = f16_to_f32(rd16(blk + 80));
+        float dmin = f16_to_f32(rd16(blk + 82));
+        float dl[16], ml[16];
+        for (int s = 0; s < 16; ++s) {
+            dl[s] = d * (float)(sc[s] & 0xF);
+            ml[s] = dmin * (float)(sc[s] >> 4);
+        }
+        for (size_t e = 0; e < elems_here && wr < max_out; ++e) {
+            int v = (qs[e >> 2] >> ((e & 3) * 2)) & 3;
+            out[wr++] = dl[e >> 4] * (float)v - ml[e >> 4];
+        }
+    }
+}
+
+// Q3_K: block = hmask(32) | qs(64) | scales(12) | d(f16) = 110 B / 256 elems
+//   16 subbands of 16 elems; 6-bit scale[s] = (ls[s] & 0xF) | ((hs[s] & 3) << 4), -32:
+//     ls from scales[0..7]:  s<8  -> scales[s] & 0xF      (low nibbles, in order)
+//                          s>=8 -> (scales[s-8] >> 4) & 0xF (high nibbles, in order)
+//     hs from scales[8..11]: hs[s] = (scales[8 + (s>>2)] >> (2*(s&3))) & 3
+//   q bits: ql = (qs[e>>2] >> ((e&3)*2)) & 3; hb = (hmask[e>>3] >> (e&7)) & 1
+//   q = ql - 4*(1-hb)  (range [-4,3]);  out = (d * (scale-32)) * q
+//   (ComfyUI-GGUF/dequant.py dequantize_blocks_Q3_K; CPU ref = f32 semantics)
+void GGUFFile::dequantize_q3_k_blocks(const uint8_t* data, size_t n_elements,
+                                      float* out, size_t max_out) {
+    size_t wr = 0;
+    size_t n_blocks = n_elements / 256;
+    size_t rem = n_elements % 256;
+    for (size_t b = 0; b <= n_blocks && wr < max_out; ++b) {
+        size_t elems_here = (b < n_blocks) ? 256 : rem;
+        if (elems_here == 0) break;
+        const uint8_t* blk = data + b * 110;
+        const uint8_t* hmask = blk;
+        const uint8_t* qs = blk + 32;
+        const uint8_t* scb = blk + 96;
+        float d = f16_to_f32(rd16(blk + 108));
+        float dscale[16];
+        for (int s = 0; s < 16; ++s) {
+            int ls = (s < 8) ? (scb[s] & 0xF) : ((scb[s - 8] >> 4) & 0xF);
+            int hs = (scb[8 + (s >> 2)] >> (2 * (s & 3))) & 3;
+            int sc6 = (ls & 0xF) | ((hs & 3) << 4);
+            dscale[s] = d * ((float)(int)(unsigned)sc6 - 32.0f);
+        }
+        for (size_t e = 0; e < elems_here && wr < max_out; ++e) {
+            int ql = (qs[e >> 2] >> ((e & 3) * 2)) & 3;
+            int hb = (hmask[e >> 3] >> (e & 7)) & 1;
+            int q = ql - 4 * (1 - hb);
+            out[wr++] = dscale[e >> 4] * (float)q;
+        }
+    }
+}
+
 GgufStatus GGUFFile::dequantize_to_f32(const GGUFTensorInfo& t, float* out,
                                        size_t max_elements, size_t* written) const {
     *written = 0;
@@ -472,6 +559,21 @@ GgufStatus GGUFFile::dequantize_to_f32(const GGUFTensorInfo& t, float* out,
         }
         case GGUF_Q6_K: {
             dequantize_q6_k_blocks(data, t.n_elements, out, max_elements);
+            *written = t.n_elements < max_elements ? t.n_elements : max_elements;
+            return GgufStatus::OK;
+        }
+        case GGUF_Q8_0: {
+            dequantize_q8_0_blocks(data, t.n_elements, out, max_elements);
+            *written = t.n_elements < max_elements ? t.n_elements : max_elements;
+            return GgufStatus::OK;
+        }
+        case GGUF_Q2_K: {
+            dequantize_q2_k_blocks(data, t.n_elements, out, max_elements);
+            *written = t.n_elements < max_elements ? t.n_elements : max_elements;
+            return GgufStatus::OK;
+        }
+        case GGUF_Q3_K: {
+            dequantize_q3_k_blocks(data, t.n_elements, out, max_elements);
             *written = t.n_elements < max_elements ? t.n_elements : max_elements;
             return GgufStatus::OK;
         }

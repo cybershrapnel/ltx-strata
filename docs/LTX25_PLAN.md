@@ -1,8 +1,9 @@
 # LTX-2.5 Mode — research & port plan
 
-**Status: P0 research COMPLETE with hard data (§7, 2026-12-30 night). Implementation
-starting: GGUF loader compat (3 dequant types + bias-free FF) then Gemma-4 encoder port.
-First 2.5 GGUF (distilled UD-Q4_K_XL) downloading to J:.**
+**Status: P0 COMPLETE (§7) + GGUF loader compat IMPLEMENTED & VERIFIED on real
+hardware (§7.2): engine parses + dequantizes 2.5 UD-Q4_K_XL (ktest 6/6 types),
+2.3 path byte-exact regression holds. Next: P1 gemma4 encoder port (bf16
+weights downloading to J:), then 2.5 variant wiring.**
 Everything below was verified against: the HuggingFace `Lightricks/LTX-2.5`
 file list, the `Lightricks/LTX-2` README (the 2.5 reference code, Apache-2.0),
 the installed ComfyUI 0.49.3 (`comfy/ldm/lightricks/`, `comfy_extras/nodes_lt*.py`,
@@ -198,8 +199,24 @@ Both 2.5 files: `general.architecture = ltxv` (same as 2.3). Name diff 2.3dev→
   `net.2.bias`; 2.5 lacks them → make optional + a bias-less `linear()` path. Math
   unchanged: reference `gelu_approx.py` = `F.gelu(proj(x), approximate="tanh")`,
   then bias-less `Linear` out.
-- `keyframes_abs_pos_embedding`: new weight slot + conditioning wiring (P2+; not
-  needed for basic T2V/A2V first render).
+- `keyframes_abs_pos_embedding`: new weight slot + conditioning wiring (P2+;
+  not needed for basic T2V/A2V first render).
+- **Implemented + verified on real hardware (2026-12-30 night):** Q8_0/Q2_K/Q3_K
+  CPU references (gguf.cpp) + GPU kernels with prod f16-chain emulation
+  (kernels.cu) + bias-free-FF tolerance (dit_block.cpp: video-FF biases optional,
+  `linear()` zero-fills a missing bias tile). Gates: `--ktest` on the real
+  UD-Q4_K_XL → **all 6 types PASS** (relL2 2.1e-4…1.1e-3 vs the f32 CPU ref =
+  f16-rounding level; an indexing bug would be O(1)); LN/modulation/GEMM batteries
+  PASS. NOTE: ktest's old bit-exact gates were **stale since b13cb86** (when GPU
+  dequant switched to prod f16-chain emulation while CPU refs stayed f32) — the
+  gates now check formula agreement + bf16 write-path self-consistency and are
+  meaningful again. `--inspect`/`--dump-names` on the 2.5 GGUF: 4349 tensors,
+  type histogram and name set **identical** to the independent Python header
+  parse. 2.3 production regression: T2V 5s K=2 re-render sha256
+  `d66ee04320fc195e8befee7e799635c25bc1417d272edc223eb00b0347a94312` == baseline
+  (run 2026-12-30_09-16-52_132, 5.8 min, exit 0). The engine now PARSES +
+  DEQUANTS 2.5 weights end-to-end; a full 2.5 render still needs the gemma4
+  encoder port (P1) + VAE/variant wiring (P3/P5).
 
 ### 7.3 Gemma-4-12B-with-proj (encoder port scope — better than feared)
 

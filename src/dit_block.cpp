@@ -219,7 +219,15 @@ ErrorCode linear(const WRef& wgt, const WRef& bias, const uint16_t* x, uint16_t*
             }
         }
     }
-    if (tile(bias, act, act.btile, act.btile_elems) != ErrorCode::OK) return ErrorCode::ERR_ARENA_EXHAUSTED;
+    if (bias.valid()) {
+        if (tile(bias, act, act.btile, act.btile_elems) != ErrorCode::OK) return ErrorCode::ERR_ARENA_EXHAUSTED;
+    } else {
+        // LTX-2.5 bias-free FF: zero the bias tile (gemm + zero bias == no bias).
+        // The arena always sizes btile for the largest bias (16384), so N <= cap.
+        size_t bbytes = (size_t)N * sizeof(uint16_t);
+        if (bbytes > act.btile_elems * sizeof(uint16_t)) bbytes = act.btile_elems * sizeof(uint16_t);
+        if (cudaMemset(act.btile, 0, bbytes) != cudaSuccess) return ErrorCode::ERR_CUDA_OOM;
+    }
     if (gemm_bf16_bias_bf16out_bt((const __nv_bfloat16*)x, (const __nv_bfloat16*)act.wtile, act.btile,
                                   y, M, K, N) != KernelStatus::OK) {
         std::fprintf(stderr, "main gemm FAIL M=%d K=%d N=%d: %s\n",
@@ -333,14 +341,31 @@ ErrorCode resolve_block_weights(GGUFFile& g, int block, DitBlockW& w, const Lora
     fill_attn("audio_attn2", w.a_text);
     fill_attn("audio_to_video_attn", w.a2v);
     fill_attn("video_to_audio_attn", w.v2a);
-    auto fill_ff = [&](const char* pre, FFW& f) {
+    // LTX-2.5: the video FF is bias-free (all 96 ff.net.*.bias tensors are gone
+    // from the 2.5 GGUFs); the audio FF keeps biases in both 2.3 and 2.5.
+    // opt_bias => a missing bias tensor is legal and does NOT count as missing.
+    auto get_opt = [&](const std::string& suffix, WRef& r) {
+        const GGUFTensorInfo* t = g.find_tensor(p + suffix);
+        if (!t) return;
+        r.data = g.tensor_data(*t);
+        r.type = t->type;
+        r.ndim = (int)t->dims.size();
+        r.d0 = (int64_t)t->dims[0];
+        r.d1 = r.ndim > 1 ? (int64_t)t->dims[1] : 1;
+    };
+    auto fill_ff = [&](const char* pre, FFW& f, bool opt_bias) {
         const std::string s = std::string(pre) + ".";
-        get(s + "net.0.proj.weight", f.p1);     get(s + "net.0.proj.bias", f.b1);
-        get(s + "net.2.weight", f.p2);          get(s + "net.2.bias", f.b2);
+        get(s + "net.0.proj.weight", f.p1);
+        get(s + "net.2.weight", f.p2);
+        if (opt_bias) {
+            get_opt(s + "net.0.proj.bias", f.b1); get_opt(s + "net.2.bias", f.b2);
+        } else {
+            get(s + "net.0.proj.bias", f.b1);     get(s + "net.2.bias", f.b2);
+        }
         lget(s + "net.0.proj.weight", f.lp1);   lget(s + "net.2.weight", f.lp2);
     };
-    fill_ff("ff", w.v_ff);
-    fill_ff("audio_ff", w.a_ff);
+    fill_ff("ff", w.v_ff, true);
+    fill_ff("audio_ff", w.a_ff, false);
     get("scale_shift_table", w.v_tbl);
     get("audio_scale_shift_table", w.a_tbl);
     get("prompt_scale_shift_table", w.v_ptbl);

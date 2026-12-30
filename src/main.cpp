@@ -409,20 +409,30 @@ int ktest(const std::string& gguf_path) {
     }
 
     const GGUFTensorInfo *t4 = nullptr, *t5 = nullptr, *t6 = nullptr;
+    const GGUFTensorInfo *t8 = nullptr, *t2 = nullptr, *t3 = nullptr;
     for (size_t i = 0; i < g.tensor_count(); ++i) {
         const auto& t = g.tensor_info(i);
         if (!t4 && t.type == GGUF_Q4_K) t4 = &t;
         if (!t5 && t.type == GGUF_Q5_K) t5 = &t;
         if (!t6 && t.type == GGUF_Q6_K) t6 = &t;
+        if (!t8 && t.type == GGUF_Q8_0) t8 = &t;
+        if (!t2 && t.type == GGUF_Q2_K) t2 = &t;
+        if (!t3 && t.type == GGUF_Q3_K) t3 = &t;
     }
 
-    std::printf("== GPU dequant vs CPU reference (bit-exact gates) ==\n");
+    std::printf("== GPU dequant vs CPU reference (GPU = prod f16-chain; gates = formula agreement) ==\n");
     {
-        const GGUFTensorInfo* cases[3] = {t4, t5, t6};
-        const char* names[3] = {"Q4_K", "Q5_K", "Q6_K"};
-        for (int ci = 0; ci < 3; ++ci) {
+        // Q8_0/Q2_K/Q3_K only exist in LTX-2.5 GGUFs (UD-Q4_K_XL mixes them in);
+        // absent cases are skipped on 2.3 files, not failed.
+        const GGUFTensorInfo* cases[6] = {t4, t5, t6, t8, t2, t3};
+        const char* names[6] = {"Q4_K", "Q5_K", "Q6_K", "Q8_0", "Q2_K", "Q3_K"};
+        for (int ci = 0; ci < 6; ++ci) {
             const GGUFTensorInfo* t = cases[ci];
-            if (!t) { std::snprintf(buf, sizeof(buf), "%s tensor found", names[ci]); check(false, buf); continue; }
+            if (!t) {
+                if (ci < 3) { std::snprintf(buf, sizeof(buf), "%s tensor found", names[ci]); check(false, buf); }
+                else std::printf("  [skip] %s not present in this file\n", names[ci]);
+                continue;
+            }
             size_t n = t->n_elements;
             std::vector<float> cpu(n);
             size_t w = 0;
@@ -445,23 +455,32 @@ int ktest(const std::string& gguf_path) {
             cudaDeviceSynchronize();
             check(rc == cudaSuccess, "cuda memcpys");
 
-            bool f32_exact = true;
-            size_t first_bad = 0;
+            // GPU dequant emulates ComfyUI's production f16 chain (dtype=None — proven
+            // bit-exact vs prod W16 tiles, b13cb86); the CPU reference is pure f32.
+            // They agree to f16-rounding level (~1e-3 rel), NOT bit-exactly. Gates:
+            //   1) relL2(gpu_f32, cpu_f32) < 3e-3 — formula agreement (index bugs are O(1))
+            //   2) gpu bf16 output == RNE(gpu f32) — write-path self-consistency
+            double se = 0, sc = 0, mx = 0;
+            size_t worst = 0;
             for (size_t i = 0; i < n; ++i) {
-                uint32_t a, b;
-                std::memcpy(&a, &cpu[i], 4);
-                std::memcpy(&b, &gpu_f[i], 4);
-                if (a != b) { f32_exact = false; first_bad = i; break; }
+                double d = (double)gpu_f[i] - (double)cpu[i];
+                se += d * d;
+                sc += (double)cpu[i] * (double)cpu[i];
+                double ad = d < 0 ? -d : d;
+                if (ad > mx) { mx = ad; worst = i; }
             }
-            bool bf_exact = true;
-            for (size_t i = 0; i < n; ++i) {
-                if (gpu_bf[i] != f32_to_bf16_rne(cpu[i])) { bf_exact = false; break; }
+            double rel = sc > 0 ? std::sqrt(se / sc) : (se > 0 ? 1e9 : 0.0);
+            bool bf_consistent = true;
+            for (size_t i =  0; i < n; ++i) {
+                if (gpu_bf[i] != f32_to_bf16_rne(gpu_f[i])) { bf_consistent = false; break; }
             }
             std::printf("  %s '%s' n=%zu on-disk=%zu\n", names[ci], t->name.c_str(), n, t->n_bytes);
-            std::snprintf(buf, sizeof(buf), "%s f32 bit-exact (first mismatch @%zu)", names[ci], first_bad);
-            check(f32_exact, buf);
-            std::snprintf(buf, sizeof(buf), "%s bf16 RNE bit-exact", names[ci]);
-            check(bf_exact, buf);
+            std::printf("    cpu[0]=%.6g gpu[0]=%.6g  relL2=%.3e maxabs=%.3e @%zu\n",
+                        (double)cpu[0], (double)gpu_f[0], rel, mx, worst);
+            std::snprintf(buf, sizeof(buf), "%s formula agreement relL2<3e-3 (got %.3e)", names[ci], rel);
+            check(rel < 3e-3, buf);
+            std::snprintf(buf, sizeof(buf), "%s bf16 write-path self-consistent", names[ci]);
+            check(bf_consistent, buf);
             cudaFree(raw_d); cudaFree(outf_d); cudaFree(outbf_d);
         }
     }

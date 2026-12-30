@@ -114,6 +114,13 @@ public:
                                        float* out, size_t max_out);
     static void dequantize_q6_k_blocks(const uint8_t* data, size_t n_elements,
                                        float* out, size_t max_out);
+    // LTX-2.5 GGUF family (UD-Q4_K_XL mixes these in): CPU references, same sources.
+    static void dequantize_q8_0_blocks(const uint8_t* data, size_t n_elements,
+                                       float* out, size_t max_out);
+    static void dequantize_q2_k_blocks(const uint8_t* data, size_t n_elements,
+                                       float* out, size_t max_out);
+    static void dequantize_q3_k_blocks(const uint8_t* data, size_t n_elements,
+                                       float* out, size_t max_out);
     static float f16_to_f32(uint16_t h) noexcept;
     static float bf16_to_f32(uint16_t h) noexcept;
 

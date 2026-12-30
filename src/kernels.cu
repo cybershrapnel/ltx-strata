@@ -181,6 +181,66 @@ __global__ void k_dequant_q6_k(const uint8_t* __restrict__ raw, size_t n_element
     d_write<TO_BF16>(out, idx, res);
 }
 
+// LTX-2.5 GGUF family (UD-Q4_K_XL). One thread per element; same f16-chain
+// emulation as Q4_K/Q5_K/Q6_K above (ComfyUI dequant.py with dtype=None keeps
+// d*scale and products in float16; f32 _rn ops + d_round_f16 reproduce it).
+
+template <bool TO_BF16>
+__global__ void k_dequant_q8_0(const uint8_t* __restrict__ raw, size_t n_elements, void* out) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_elements) return;
+    size_t blk = idx >> 5;
+    int e = (int)(idx & 31);
+    const uint8_t* b = raw + blk * 34;
+    float d = d_f16_to_f32(d_rd16(b));
+    int8_t x = (int8_t)b[2 + e];
+    float res = d_round_f16(__fmul_rn(d, (float)x));
+    d_write<TO_BF16>(out, idx, res);
+}
+
+template <bool TO_BF16>
+__global__ void k_dequant_q2_k(const uint8_t* __restrict__ raw, size_t n_elements, void* out) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_elements) return;
+    size_t blk = idx >> 8;
+    int e = (int)(idx & 255);
+    const uint8_t* b = raw + blk * 84;
+    uint8_t sc = b[e >> 4];
+    const uint8_t* qs = b + 16;
+    float d = d_f16_to_f32(d_rd16(b + 80));
+    float dmin = d_f16_to_f32(d_rd16(b + 82));
+    int v = (qs[e >> 2] >> ((e & 3) * 2)) & 3;
+    float dl = d_round_f16(__fmul_rn(d, (float)(sc & 0xF)));
+    float ml = d_round_f16(__fmul_rn(dmin, (float)(sc >> 4)));
+    float p  = d_round_f16(__fmul_rn(dl, (float)v));
+    float res = d_round_f16(__fsub_rn(p, ml));
+    d_write<TO_BF16>(out, idx, res);
+}
+
+template <bool TO_BF16>
+__global__ void k_dequant_q3_k(const uint8_t* __restrict__ raw, size_t n_elements, void* out) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_elements) return;
+    size_t blk = idx >> 8;
+    int e = (int)(idx & 255);
+    const uint8_t* b = raw + blk * 110;
+    const uint8_t* hmask = b;
+    const uint8_t* qs = b + 32;
+    const uint8_t* scb = b + 96;
+    float d = d_f16_to_f32(d_rd16(b + 108));
+    int s = e >> 4;
+    int ls = (s < 8) ? (scb[s] & 0xF) : ((scb[s - 8] >> 4) & 0xF);
+    int hs = (scb[8 + (s >> 2)] >> (2 * (s & 3))) & 3;
+    int sc6 = (ls & 0xF) | ((hs & 3) << 4);
+    float scf = (float)(int)(unsigned)sc6 - 32.0f;
+    int ql = (qs[e >> 2] >> ((e & 3) * 2)) & 3;
+    int hb = (hmask[e >> 3] >> (e & 7)) & 1;
+    int q = ql - 4 * (1 - hb);   // [-4, 3]
+    float dl = d_round_f16(__fmul_rn(d, scf));
+    float res = d_round_f16(__fmul_rn(dl, (float)q));
+    d_write<TO_BF16>(out, idx, res);
+}
+
 // Plain-type cast kernels (defined after the bf16 helpers below).
 template <bool TO_BF16> __global__ void k_cast_f32(const float* __restrict__ x, size_t n, void* out);
 template <bool TO_BF16> __global__ void k_cast_bf16(const uint16_t* __restrict__ x, size_t n, void* out);
@@ -203,6 +263,18 @@ void dequant_gguf_gpu(const void* raw, uint32_t type, size_t n_elements,
         case GGUF_Q6_K:
             if (to_bf16) k_dequant_q6_k<true><<<blocks, threads, 0, stream>>>(r, n_elements, out);
             else         k_dequant_q6_k<false><<<blocks, threads, 0, stream>>>(r, n_elements, out);
+            break;
+        case GGUF_Q8_0:
+            if (to_bf16) k_dequant_q8_0<true><<<blocks, threads, 0, stream>>>(r, n_elements, out);
+            else         k_dequant_q8_0<false><<<blocks, threads, 0, stream>>>(r, n_elements, out);
+            break;
+        case GGUF_Q2_K:
+            if (to_bf16) k_dequant_q2_k<true><<<blocks, threads, 0, stream>>>(r, n_elements, out);
+            else         k_dequant_q2_k<false><<<blocks, threads, 0, stream>>>(r, n_elements, out);
+            break;
+        case GGUF_Q3_K:
+            if (to_bf16) k_dequant_q3_k<true><<<blocks, threads, 0, stream>>>(r, n_elements, out);
+            else         k_dequant_q3_k<false><<<blocks, threads, 0, stream>>>(r, n_elements, out);
             break;
         case GGUF_F32:
             if (to_bf16) k_cast_f32<true><<<blocks, threads, 0, stream>>>((const float*)r, n_elements, out);
