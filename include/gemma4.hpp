@@ -22,7 +22,20 @@
 //                          zero-frequency (identity rotation)
 //   Block: 4-norm Gemma2 structure (input/post_attn/pre_ff/post_ff) + NEW
 //   per-layer `layer_scalar` [1] bf16 (tensor name has NO .weight suffix)
-//   multiplied into the block OUTPUT after both residuals (gemma4.py:362-363).
+//   multiplied into the block OUTPUT after both residuals (gemma4.py:362-363,
+//   HF modeling_gemma4_unified.py:513 — both stacks agree).
+//   V is ALWAYS weightless-RMSNormed (v_norm): sliding layers normalize the
+//   v_proj output, global layers normalize the raw K projection (k_eq_v) —
+//   comfy gemma4.py `xv = rms_norm(xv)` (all layers) == HF
+//   modeling_gemma4_unified.py:418 `value_states = self.v_norm(...)`.
+//   Attention logits are UNSCALED (HF Gemma4UnifiedTextAttention.scaling = 1.0,
+//   modeling_gemma4_unified.py:346; comfy's attention likewise has no /sqrt(d)).
+//   Tap 48 = FINAL-NORMED layer-47 output: the reference 49-tuple is
+//   [embeddings, layer0_out, ..., layer47_out, normed_final] — entry 48 ==
+//   last_hidden_state (model.norm applied), VERIFIED empirically by the HF
+//   parity run (raw-vs-normed tap48 relL2 ~1.0; normed matches at bf16 noise).
+//   Taps 0-47 are raw (pre-norm) layer outputs, each including the previous
+//   layer's layer_scalar scaling.
 //   Norm weights are applied AS-IS: comfy's RMSNorm (llama.py:624-632) has
 //   add=False by default -> standard x*w, NOT gemma3's +1.0 folding. Verified
 //   empirically on the real file (q_norm ~1.02 const, k_norm ~0.12 const, block
@@ -32,9 +45,10 @@
 //   file (no dequant/materialization; the file must stay open while weights
 //   live; lin_fwd streams each linear host->device per use).
 //
-// 49 taps (same contract as gemma3 / text_projection.hpp): embedding + 48
-//   layer outputs (each INCLUDING the previous layer's layer_scalar scaling,
-//   captured BEFORE the next layer runs — gemma4.py:567-569) + final-normed
+// 49 taps (same contract as gemma3 / text_projection.hpp): embedding + 47 raw
+//   layer outputs + raw layer-47 output ... precisely: [embed, L0_out, ...,
+//   L46_out, L47_out, norm(L47_out)] — tap i (1..47) captured BEFORE layer i
+//   runs (includes layer i-1's layer_scalar), tap 48 = final-normed layer-47
 //   output -> [49, S, 3840] bf16 (device).
 
 #include "safetensors.hpp"   // SafetensorsFile
@@ -74,6 +88,10 @@ struct Gemma4Weights {
     int vocab = 262144, hidden = 3840, intermediate = 15360;
     int n_layers = 48;
     float rms_eps = 1e-6f;
+    // Attention logit scale: HF hardcodes 1.0 (modeling_gemma4_unified.py:346
+    // `self.scaling = 1.0`) and comfy's gemma4 attention is likewise unscaled —
+    // q/k norms keep logit magnitudes bounded. NOT 1/sqrt(head_dim).
+    float attn_scale = 1.0f;
     // RoPE constants (gemma4.py:59 partial_rotary_factor 0.25 — base config,
     // NOT overridden by Gemma4_12B_Config; freqs built at :398-407):
     double rope_theta_global = 1e6;    // theta[0] — global layers, partial rotary

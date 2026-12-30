@@ -65,10 +65,10 @@ __global__ void gemma4_gqa_attention_kernel(const uint16_t* __restrict__ q,
                                             const uint16_t* __restrict__ v,
                                             uint16_t* __restrict__ out,
                                             int S, int NH, int NKV, int HD,
-                                            int sliding_window, int pad_start) {
+                                            int sliding_window, int pad_start, float qk_scale) {
     int h = blockIdx.x;
     int kv = h / (NH / NKV);            // GQA repeat (sliding 16/8 -> h/2; global 16/1 -> 0)
-    const float scale = rsqrtf((float)HD);
+    const float scale = qk_scale;       // 1.0 — HF/comfy gemma4 attention is unscaled
     extern __shared__ float scores[];   // ONE row [S] (S*S would exceed shmem -> silent fail)
     int tid = threadIdx.x;
     for (int i = 0; i < S; i++) {
@@ -153,9 +153,10 @@ Gemma4Status gemma4_forward(const Gemma4Weights& w, const int32_t* tokens, int S
     if (S <= 0 || !tokens || !hidden_out) return Gemma4Status::ERR_ARG;
     const int H = w.hidden, I = w.intermediate, NL = w.n_layers;
 
-    // ---- host embedding gather, sqrt(H)-scaled (comfy _make_scaled_embedding;
-    //      same numerics as gemma3's load-time materialization: f32 mul, one RNE)
-    const float escale = std::sqrt((float)H);
+    // ---- host embedding gather, sqrt(H)-scaled (comfy _make_scaled_embedding /
+    //      HF ScaledWordEmbedding: embed_scale is cast to the weight dtype first
+    //      -> bf16(sqrt(3840)) = 62.0 exactly; f32 mul, one RNE rounding)
+    const float escale = bf16_to_f32_host(f32_to_bf16_rne(std::sqrt((float)H)));
     std::vector<uint16_t> x_host((size_t)S * H);
     for (int s = 0; s < S; s++) {
         int32_t t = tokens[s];
@@ -225,7 +226,7 @@ Gemma4Status gemma4_forward(const Gemma4Weights& w, const int32_t* tokens, int S
         d_post_ff_ln[i]   = copy_norm(L.post_ff_ln, H);
         d_layer_scalar[i] = copy_norm(L.layer_scalar, 1);
     }
-    uint16_t* d_final_norm = copy_norm(w.final_norm, H);
+    uint16_t* d_final_norm = copy_norm(w.final_norm, H);  // tap 48 = norm(L47 out)
 
     size_t shmem = (size_t)S * sizeof(float);  // ONE row of scores
     for (int i = 0; i < NL; i++) {
@@ -245,9 +246,13 @@ Gemma4Status gemma4_forward(const Gemma4Weights& w, const int32_t* tokens, int S
         if (lin_fwd(L.k.w, (size_t)KVO*H, h, k, S, H, KVO, zero_bias, stream)) { free_all(); return Gemma4Status::ERR_CUDA; }
         if (sliding) {
             if (lin_fwd(L.v.w, (size_t)KVO*H, h, v, S, H, KVO, zero_bias, stream)) { free_all(); return Gemma4Status::ERR_CUDA; }
+            // v_norm (ALL layers, comfy `xv = rms_norm(xv)` == HF value_states =
+            // self.v_norm(...)): sliding V = weightless RMSNorm(v_proj output).
+            rms_norm_bf16_gpu(v, v, (size_t)S*NKV, HD, w.rms_eps);
         } else {
-            // k_eq_v (gemma4.py:219-222): V = WEIGHTLESS RMSNorm(raw K projection),
-            // computed BEFORE k_norm overwrites the raw K. rows = S*NKV (NKV=1), D = HD.
+            // k_eq_v (gemma4.py:219-222, HF :411-418): V = weightless RMSNorm(raw
+            // K projection), computed BEFORE k_norm overwrites the raw K.
+            // rows = S*NKV (NKV=1), D = HD.
             rms_norm_bf16_gpu(k, v, (size_t)S*NKV, HD, w.rms_eps);
         }
         // q/k norm over head_dim (rows = S*heads, D = HD), in place
@@ -266,7 +271,7 @@ Gemma4Status gemma4_forward(const Gemma4Weights& w, const int32_t* tokens, int S
         }
         // GQA causal attention (+ pad-key mask), per-layer geometry
         gemma4_gqa_attention_kernel<<<NH, 256, shmem, stream>>>(q, k, v, attn, S, NH, NKV, HD,
-            sliding ? L.sliding_window : 0, pad_start);
+            sliding ? L.sliding_window : 0, pad_start, w.attn_scale);
         { cudaError_t lerr = cudaGetLastError();
           if (lerr != cudaSuccess) {
               std::fprintf(stderr, "gemma4 attn kernel launch FAIL (layer %d): %s\n",
@@ -297,7 +302,9 @@ Gemma4Status gemma4_forward(const Gemma4Weights& w, const int32_t* tokens, int S
             }
         }
     }
-    // tap 48 = norm(output of layer 47, after its layer_scalar)
+    // tap 48 = norm(output of layer 47, after its layer_scalar) — the reference
+    // 49-tuple's last entry IS the final-normed hidden state (== last_hidden_state);
+    // verified by the HF parity run (raw tap48 relL2 ~1.0 vs normed at noise level).
     cudaMemcpy(&hidden_out[(size_t)NL * S * H], x, (size_t)S*H*2, cudaMemcpyDeviceToDevice);
     rms_norm_weighted_bf16_gpu(x, d_final_norm, &hidden_out[(size_t)NL * S * H], S, H, w.rms_eps);
 

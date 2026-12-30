@@ -1,9 +1,10 @@
 # LTX-2.5 Mode — research & port plan
 
-**Status: P0 COMPLETE (§7) + GGUF loader compat IMPLEMENTED & VERIFIED on real
-hardware (§7.2): engine parses + dequantizes 2.5 UD-Q4_K_XL (ktest 6/6 types),
-2.3 path byte-exact regression holds. Next: P1 gemma4 encoder port (bf16
-weights downloading to J:), then 2.5 variant wiring.**
+**Status: P0 + P1 COMPLETE & VERIFIED — GGUF loader compat (§7.2: ktest 6/6 on
+real 2.5 UD-Q4_K_XL, 2.3 byte-exact) + gemma4-12B-LTX encoder port (§7.6: HF
+parity v_ctx relL2 5.8e-3 / a_ctx 4.2e-3, tap0 bit-exact). Next: P1b tokenizer
+wiring (tokenizer_json in-file), then 2.5 variant wiring (P3/P5) for the first
+2.5 render.**
 Everything below was verified against: the HuggingFace `Lightricks/LTX-2.5`
 file list, the `Lightricks/LTX-2` README (the 2.5 reference code, Apache-2.0),
 the installed ComfyUI 0.49.3 (`comfy/ldm/lightricks/`, `comfy_extras/nodes_lt*.py`,
@@ -240,7 +241,10 @@ gemma4 module subsumes the family):
 - Distribution: unsloth `ltx-2.5-22b-gemma4-with-proj-{BF16,Q4_K_M,Q8_0}.gguf` —
   encoder+projection in ONE file, ungated, types gguf.cpp already reads. Replaces
   today's fp4-mixed safetensors + separate projection file for 2.5 mode.
-- Tokenizer: same gemma sentencepiece family → engine `tokenizer.cpp` reusable.
+- Tokenizer: the with-proj file bundles `tokenizer_json` (32 MB, HF tokenizers
+  format) + `hf_asset__tokenizer_config.json` — NOT gemma3's sentencepiece
+  spiece; load via `PreTrainedTokenizerFast(tokenizer_object=Tokenizer.from_buffer(...))`
+  (reference `build_gemma_hf_tokenizer` pattern). Wiring = P1b.
 
 ### 7.4 Reference repo map (`J:\LTX-2`, Apache-2.0, CHANGELOG to 1.6.3)
 
@@ -281,6 +285,61 @@ gemma4 module subsumes the family):
 - Official `Lightricks/LTX-2.5` bf16 set = **gated (HTTP 401)** — needs the owner's
   HF token; only required later for Python parity references. unsloth GGUF family
   is ungated (both header fetches returned HTTP 206).
+- DONE: `gemma4-12b-with-proj-ltx-2.5-bf16.safetensors` → `J:\...\models\text_encoders\`
+  — complete, 26,263,858,182 B == content-length.
+
+### 7.6 P1 IMPLEMENTED — gemma4-12B-LTX encoder port + HF parity (2026-12-30 night)
+
+- New files: `include/gemma4.hpp`, `src/gemma4.cpp` (loader), `src/gemma4.cu`
+  (forward); CLI `--gemma4-load-test` / `--gemma4-fwd-test <st> <prompt> [dump_prefix]`
+  (dump writes hidden/vctx/actx raw bf16 for the parity harness). Weights are
+  zero-copy bf16 refs (the file is native BF16 — no dequant/materialization;
+  `lin_fwd` streams per linear, device peak ~120 MB); first encode 15.1 s.
+- Port spec — every item cross-verified against comfy `gemma4.py`, HF
+  `modeling_gemma4_unified.py` (transformers 5.20.2, in the ComfyUI venv), and
+  the real file shapes:
+  - per-layer geometry: sliding (i%6 != 5) 16q/8kv/HD256 + v_proj + window 1024;
+    global (i%6 == 5) 16q/1kv/HD512 (global_head_dim), NO v_proj — k_eq_v.
+  - **V = weightless RMSNorm on ALL layers** (sliding: v_proj output; global:
+    raw K proj pre-k_norm/pre-rope) — comfy `xv = rms_norm(xv)` == HF
+    `value_states = self.v_norm(...)` (with_scale=False). Both stacks agree.
+  - **Attention logits UNSCALED** — HF `self.scaling = 1.0`
+    (modeling_gemma4_unified.py:346); comfy's attention likewise has no /sqrt(d).
+    NOT the gemma3 1/sqrt(HD) convention.
+  - RoPE: sliding theta 1e4 full HD256 (== engine gemma3 group1); global theta
+    1e6 PARTIAL — partial_rotary_factor 0.25 → int(0.25*512/2) = 64 of 256
+    pairs rotated, remaining 192 pairs zero-frequency (identity).
+  - `layer_scalar` [1] bf16 per layer (tensor name has NO `.weight` suffix),
+    multiplied into the block output after both residuals (comfy :362-363 ==
+    HF :513). Values are small learned scalars (0.053 … 0.355).
+  - Norms AS-IS (comfy llama.py RMSNorm `add=False` → standard x*w; NOT
+    gemma3's +1.0 folding). Verified empirically on the file: q_norm 1.0234
+    const, k_norm 0.1221 const, block norms wild multipliers (max 512) — safe
+    because the projection RMS-normalizes per tap.
+  - Embed scale = **bf16(sqrt(3840)) = 62.0 exactly** — HF casts embed_scale
+    to the weight dtype (ScaledWordEmbedding); f32 61.9677 would be 0.05% off.
+  - vocab **262144** (not gemma3's padded 262208); eps 1e-6; MLP bias-free
+    gelu-tanh gated (no double-wide: num_kv_shared_layers = 0).
+  - Taps = [embed, L0_out, …, L46_out, **norm(L47_out)**] — tap 48 is the
+    FINAL-NORMED hidden state (HF tuple entry 48 == last_hidden_state; a raw
+    tap48 scored relL2 0.997 vs the reference — the parity gate caught it).
+- Projection: the with-proj file bundles `text_embedding_projection.*` under
+  the SAME names/shapes as the 2.3 projection file → `text_projection_load`
+  + `text_projection_forward` reused **unchanged**. Formula == reference
+  FeatureExtractorV2 (per-tap RMS eps 1e-6, d-major flatten p = d*L + l,
+  sqrt(out/D) rescale, dual linear+bias).
+- **HF parity gate** (`scratch/parity_gemma4.py`, reusable): Gemma4UnifiedTextModel
+  bf16 CPU on the same 13 placeholder tokens + the file's own projection weights.
+  `load_state_dict missing=0 unexpected=0`; config asserts pass (layer_types
+  40/8, per_layer_config[5] = HD 512/kv 1/k_eq_v true, rope params exact).
+  Per-tap relL2: tap0 = **0.0 (bit-exact)** → 1.6e-2 worst mid-network →
+  tap48 = 2.7e-3. **v_ctx relL2 = 5.8e-3, a_ctx = 4.2e-3** — bf16 GEMM-order
+  level. (One harness bug found+fixed en route: variance was taken over L
+  instead of D in the script's reference projection — the ENGINE was right.)
+- Regression: 2.3 T2V 5s byte-exact on the gemma4 build — run
+  `2026-12-30_10-23-09_424`, sha256 d66ee043… == baseline.
+- Remaining for a first 2.5 render: P1b tokenizer wiring (tokenizer_json from
+  the file), then P3 (2.5 conv-VAE delta) + P5 (variant wiring/selector).
 
 ## 8. Carries over unchanged
 

@@ -2003,7 +2003,10 @@ int gemma4_load_test_cmd(const std::string& st_path) {
 // --gemma4-fwd-test: full LTX-2.5 text stack on placeholder tokens:
 // gemma4_forward (49 taps) -> DualLinearProjection (same file) -> v/a contexts.
 // Tokenizer integration comes later; tokens here are fixed valid ids.
-int gemma4_fwd_test_cmd(const std::string& st_path, const std::string& prompt) {
+// Optional dump_prefix: writes <prefix>.hidden.bin [49,S,3840] + .vctx.bin [S,4096]
+// + .actx.bin [S,2048] (raw bf16) for HF-reference parity comparison.
+int gemma4_fwd_test_cmd(const std::string& st_path, const std::string& prompt,
+                        const std::string& dump_prefix) {
     SafetensorsFile st;
     if (st.open(st_path) != ErrorCode::OK) { std::printf("gemma4 fwd: safetensors open FAIL\n"); return 1; }
     Gemma4Weights w;
@@ -2058,6 +2061,17 @@ int gemma4_fwd_test_cmd(const std::string& st_path, const std::string& prompt) {
     cudaMemcpy(a_ctx.data(), d_audio, a_ctx.size()*2, cudaMemcpyDeviceToHost);
     stats(v_ctx.data(), v_ctx.size(), "v_ctx [S,4096]");
     stats(a_ctx.data(), a_ctx.size(), "a_ctx [S,2048]");
+    if (!dump_prefix.empty()) {
+        auto dump = [&](const char* suffix, const void* data, size_t bytes) {
+            std::string p = dump_prefix + suffix;
+            FILE* f = std::fopen(p.c_str(), "wb");
+            if (f) { std::fwrite(data, 1, bytes, f); std::fclose(f); std::printf("dump: %s (%zu B)\n", p.c_str(), bytes); }
+            else std::printf("dump: cannot write %s\n", p.c_str());
+        };
+        dump(".hidden.bin", h_hidden.data(), h_hidden.size() * 2);
+        dump(".vctx.bin", v_ctx.data(), v_ctx.size() * 2);
+        dump(".actx.bin", a_ctx.data(), a_ctx.size() * 2);
+    }
     cudaFree(d_wv); cudaFree(d_bv); cudaFree(d_wa); cudaFree(d_ba);
     cudaFree(d_video); cudaFree(d_audio); cudaFree(d_aggv); cudaFree(d_agga); cudaFree(d_rstd);
     cudaFree(d_hidden);
@@ -7182,7 +7196,7 @@ int main(int argc, char** argv) {
     if (mode == "--gemma4-load-test" && argc > 2)
         return gemma4_load_test_cmd(argv[2]);
     if (mode == "--gemma4-fwd-test" && argc > 3)
-        return gemma4_fwd_test_cmd(argv[2], argv[3]);
+        return gemma4_fwd_test_cmd(argv[2], argv[3], argc > 4 ? argv[4] : "");
     if (mode == "--gemma3-e2e-test" && argc > 4) {
         bool chat_tpl = (argc > 5) && (std::string(argv[5]) == "1" || std::string(argv[5]) == "true");
         return gemma3_e2e_test_cmd(argv[2], argv[3], argv[4], chat_tpl);
