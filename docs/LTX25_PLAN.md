@@ -91,6 +91,11 @@ mlx q4/q8 (Apple). HF download for the quick-start set ≈ **66 GiB** (bf16).
 ## 4. Engine work breakdown (phases)
 
 - **P0 — research & references (enables everything; low risk).**
+  **Model placement rule: every 2.5 download goes to the J: drive** (project
+  standard — large assets/models never on C:). J: currently has ~235 GB free:
+  enough for both the ~13 GB GGUF path (unsloth UD-Q4_K_XL) and the ~66 GiB
+  bf16 reference set. Suggested root: `J:\ComfyUI-Dekstop\ComfyUI\ComfyUI\models\`
+  alongside the 2.3 files (29.3 GB, all verified present on J: 2026-12-30).
   Clone `Lightricks/LTX-2` (Apache-2.0 code). Read `packages/ltx-pipelines/docs`
   (pipelines.md, installation.md, optimization.md#diffusion-vae-decoder).
   Diff 2.5 transformer code vs `comfy/ldm/lightricks/av_model.py`.
