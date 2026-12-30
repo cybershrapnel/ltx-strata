@@ -2,3 +2,5 @@ build/
 build_vs_garbage/
 *.obj
 *.pdb
+*.log
+__pycache__/

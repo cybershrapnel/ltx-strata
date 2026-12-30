@@ -57,7 +57,9 @@ struct DitModelScratch {
     size_t raw_stage_bytes = 0;
 };
 
-ErrorCode dit_model_scratch_alloc(size_t Tv, size_t Ta, size_t Tp_v, size_t Tp_a, DitModelScratch& sc);
+// qblock_ovr > 0 overrides the engine's attention query-block size (Pro knob:
+// smaller = less scores/probs VRAM, more gemm batches; 0 = LTX_ATTN_QBLOCK).
+ErrorCode dit_model_scratch_alloc(size_t Tv, size_t Ta, size_t Tp_v, size_t Tp_a, DitModelScratch& sc, size_t qblock_ovr = 0);
 void dit_model_scratch_free(DitModelScratch& sc);
 
 // Run `n_blocks` (default 48) transformer blocks in-place on act.vx/act.ax. The caller must have

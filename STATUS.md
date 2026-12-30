@@ -1,6 +1,181 @@
 # ltx-strata — Status & Handoff
 
-_Last updated: 2026-12-28. `--generate` VERIFIED vs production; GUI rev 3 (dark theme, Options page, duration field) shipped; duration parameterization verified (D=5 bit-identical to the reference run, D=3 end-to-end coherent). Bug hunt stood down by owner._
+_Last updated: 2026-12-29. `--generate` VERIFIED vs production; V2V + A2V implemented
+(engine+server+web UI; GPU-numeric gate pending on the owner's 16 GB card); duration UNCAPPED at
+every layer (owner's hard rule); FULL MUSIC VIDEO mode built (one audio → N chained segments →
+one mp4; CPU mechanics smoke PASS, GPU gate pending). Bug hunt stood down by owner._
+
+## 2026-12-29 — Pro knobs (full customization surface, zero lockouts)
+- **GenKnobs** threaded through engine + server + UI: `--steps` (base sampler steps,
+  prod 8; sigma curve resampled piecewise-linear — prod counts reproduce the tables
+  bit-exactly, proven by `--sig-test`), `--refine-steps` (prod 3), `--qblock`
+  (attention query-block rows, 0 = engine default 4096; bit-identical math, VRAM dial),
+  `--tile-w` (decode tile width latent cols; 0/16 = production [0:16)+[14:24) with the
+  production GPU blend kernel — K≠2 uses a normalized host feather blend), `--chunk` /
+  `--carry` (temporal decode window; 0 = 16/17 or LTX_TWIN_* env), `--res` (1 = 768×512
+  native; 2 = 1536×1024 EXPERIMENTAL — preflight scales, warns but attempts), plus a
+  full-mode `chain` strength UI field.
+- **No lockouts anywhere**: UI number inputs carry no max/min; the server never clamps
+  (empty = engine default); the engine refuses plainly BEFORE any GPU work (steps≥1,
+  refine≥1, tile-w 0-or-≥3, res≥1, chunk/carry≥0); unrecognized trailing args are refused,
+  never silently ignored. Defaults reproduce the production path exactly (sig-test
+  bit-exact; K=2 tile layout = production pair; K==2 keeps the GPU blend kernel).
+- **CPU offload is the existing architecture**: DiT weights already stream from host RAM
+  per tile (GGUFFile + dequant arenas); the knobs are VRAM↔speed dials on top — qblock /
+  tile-w / chunk trade VRAM for speed, res scales output. Encoder frees after prompt
+  encode; full mode encodes the prompt once for all segments.
+- **CLI**: trailing flags in ANY order after the 8 model paths (lora/seed/dur positionals
+  are flag-aware and omittable); `--sig-test` = CPU-only math proof; both `--generate`
+  and `--generate-full` take the knobs; full mode passes them to every segment.
+- **UI presets + persistence** (browser-verified): Production (clears all) / Quick test
+  (4+2 steps — fast iteration) / Low VRAM (qblock 2048, tile-w 8, chunk 8) / 2× res (exp).
+  Presets only FILL the fields (cumulative, everything stays editable); values persist
+  across reloads via localStorage `ltx_knobs` (same pattern as ltx_prompt/ltx_run).
+- **res=2 structural audit (CPU) — COMPLETE**: no silent-corruption path found — col arena
+  fails LOUD (`conv3d_same` checks M1*K > col_numel → ERR_ARENA_EXHAUSTED + diagnostics; col is
+  frame-batched so it's a throughput dial, and res=2 fits: worst case batch=1 ~169M/268M);
+  image-pin encodes + insertion derive from knob-scaled HB/WB (`HBx = HB*2`), V2V
+  (`video_conditioning_pl`) encodes at base+refine resolution through the same
+  `image_to_pixels_pl` path with runtime HB/WB (no hardcoded dims); upscaler forward +
+  scratch are formula-driven (`ups_max_*_numel(FB,HB,WB)`); progress parser is dynamic
+  (`base step (\d+)/(\d+)` regex — any step count works). Remaining res=2 unknowns are
+  GPU-only: real VRAM behavior (preflight warns) + output quality at 2× latent input.
+- **Blend-weight math now CPU-proven**: the K≠2 host blend's per-column feather weights live
+  in a shared `tile_blend_weight(tl, i, gx, feather)` helper — the tested code IS the shipped
+  code. `--sig-test` proves across 5 layouts (prod 24/16 K=2, single-tile 24/32, res-2 width
+  48/16 K=4, odd 30/16, extreme 24/3 K=22): every weight ∈ [0,1], every column covered with
+  total ≥ 1 (w/wsum normalization is brightness-preserving, incl. 3-tile columns at TW=3),
+  single-tile columns exactly 1. Direction verified against the production kernel
+  (`k_tile_blend_w`: m1=(W1-w)/feather out, m2=(w-seam+1)/feather in — same crossfade;
+  K=2 still uses the kernel, so the default stays byte-identical).
+- **Orchestrator pill (UI)**: footer indicator — `orch: off` / `orch: peer idle · depth N` /
+  `orch: holding GPU` (accent) — polled from /api/orch-status every 10 s, independent of the
+  job poller; browser-verified.
+- **Server audit + Range fix (2026-12-29)**: user-controlled file routes (/api/video,
+  /api/openfolder, /uploads/) already guarded by `safe_name` (rejects `..`, `/`, `\`);
+  runs list capped at 40. FIXED: `send_file` advertised `Accept-Ranges: bytes` but never
+  honored `Range` — always 200 full-file (a protocol lie the video element pays for in
+  seek stalls on 48 MB full-mode videos). Now: single-range 206 + Content-Range + exact
+  partial bytes (suffix form `bytes=-N` too; invalid/out-of-range → graceful full 200);
+  `read_request` exposes the header block. Verified byte-exact vs a real run video:
+  head/mid/tail ranges cmp-identical, headers correct. Also removed a stale 284 MB
+  `frames.rgb24` from output/ (pre-fix leftover; the engine deletes these by design now).
+  Harness finding: the browser_exec Chromium has NO working media stack (known-good
+  external mp4 canary also stalls at readyState 0; blobs stall too) — player-handshake
+  element-side behavior is untestable here; verify the server side with curl range tests
+  instead. The owner's Edge app window has full codecs.
+- **Swarm v1 — LAN GPU network (2026-12-30)**: machines enroll their GPU with a HOSTING
+  instance; the host keeps a member registry (heartbeat, 30 s stale sweep, self-healing
+  re-enroll) + FIFO queue; clients submit whole-clip jobs (payload = BYTES via b64 — never
+  paths); workers pull jobs via /next, render with the NORMAL engine CLI into
+  %APPDATA%\ltx-strata\swarm\jobs\<id>\, POST the mp4 back; clients poll + download into
+  their own run dir (UI/stop/runs all behave like local jobs). Endpoints /api/swarm/*
+  (status/enroll/heartbeat/next/submit/result/job/result-file/requeue/cancel); config keys
+  swarm_host/open/lan/enroll/use/name/url; UI Swarm panel (toggles + name/URL + live status/
+  members/queue, 5 s poll). Closed swarm = plain refusal; open/closed gates submits.
+  Workers take the canonical gpu-orch lock per job (user jobs always win; start_job refuses
+  while a swarm job renders). LAN bind (swarm_lan) = 0.0.0.0 + firewall prompt, restart to
+  change; loopback stays default. v1 scope: single clips; full music-video mode renders
+  locally (chained segments are sequential by design). VERIFIED CPU-ONLY end-to-end:
+  client submit → assignment → worker materialize (prompt byte-exact through the whole
+  b64/JSON wire) → engine refusal (steps:0, pre-CUDA) → failure upload → poller shows the
+  full lifecycle → exit 1; result upload/download byte-exact via curl fake workers;
+  gate/enroll/busy/requeue/cancel/unknown-worker all exact. Bugs found+fixed while testing:
+  (1) handler-thread HTTP to our OWN server deadlocks the single-threaded accept loop →
+  local submits go in-process; (2) swarm_poll_thread ran INLINE (name ≠ thread) → must be
+  std::thread(...).detach()ed by the caller; (3) worker busy-check self-blocked on the
+  client's own poll job → exclude "swarm:" cmdlines; (4) swarm_mkdirs dropped the drive
+  root ("C:\..." built junk prefixes, real dirs never created → silent write failures);
+  (5) cancelled jobs counted as "failed" in stats. Long renders: keepalive thread refreshes
+  the gpu lock AND heartbeats busy (membership can't go stale mid-render).
+- **Swarm audit round (2026-12-30, CPU-only)**: fresh-eyes pass over the whole swarm block
+  found + fixed: (1) **keepalive/sweep race** — the render keepalive's FIRST busy beat fired
+  at T+30 s while eviction pulled stale members at T+30 s; a slow job could be requeued
+  mid-render, its result then rejected (job no longer "assigned"), and the worker would
+  re-pickup the same job in a zombie re-render loop — FIXED: keepalive beats IMMEDIATELY on
+  start + eviction threshold 30 s → 75 s (> one beat period). (2) **dead-worker stranding** —
+  a job assigned to a vanished worker never completed; sweep now REQUEUES jobs whose worker
+  is gone. (3) **zombie result uploads** — results now require state==assigned AND a
+  matching worker_id (query param) so a requeued/reassigned job can't be overwritten by the
+  old worker. (4) **Stop couldn't kill a same-machine swarm render** (client poll job has no
+  process) — capture_run gained a proc-sink; stop_job TerminateProcess-es the worker engine.
+  (5) **poller could write a plain-text 404 as video.mp4** — done-branch now validates the
+  ftyp box at offset 4. (6) worker image triplets default empty strength/pos like the local
+  path; (7) http_req_to resolves hostnames via getaddrinfo (coordinator URL by computer
+  name); (8) b64_decode now stops at '=' padding instead of skipping it. INCIDENT during
+  verification: one e2e request body arrived corrupted (one-off, never reproducible —
+  3/3 inline retries + file-based body byte-exact; client's own prompt_gui.txt proved the
+  corruption was in the arriving body, not the app) — the corrupted spec lost steps:0, the
+  engine fell back to 8 steps and STARTED A REAL RENDER (blackout!) — caught via
+  nvidia-smi compute-apps + CIM CommandLine forensics, killed (main+engine), GPU freed;
+  the zombie loop it triggered is exactly what fixes (1)-(3) now prevent. LESSON (testing):
+  byte-exact test bodies MUST go through --data-binary @file, never inline multi-line -d
+  through the tool-call chain. DIAGNOSTIC PLAYBOOK: swarm job dirs under
+  %APPDATA%\ltx-strata\swarm\jobs\<id>\{meta.txt,prompt.txt} show the exact spec a worker
+  received; nvidia-smi --query-compute-apps + Get-CimInstance Win32_Process CommandLine
+  identify stray engine children instantly. Final e2e re-verified on the fixed build
+  (file body → refusal → failure upload with worker_id → poller lifecycle → exit 1 →
+  worker idle); SIG_TEST PASS, refusals exact, swarm neutral, 1 process, UI 200.
+- **Bug-hunt pass (2026-12-29) — full-mode + conditioning audit**: full-mode mechanics
+  verified sound by reading (chunk walker handles LIST/odd padding, truncated-data loud
+  failure, fractional last segment, chain-extraction failure degrades with a warning,
+  single-segment copy bypasses concat, pin strength clamped [0,1] engine-side). TWO FIXES:
+  (1) V2V frame extraction + A2V audio decode used `std::system` (cmd.exe — metacharacters
+  `& | ^ %` in paths break it) → now `ltx_run_process` (CreateProcessA, no shell);
+  (2) `full_concat` now escapes `'` in the concat list (`'\''`) — CLI run dirs CAN contain
+  apostrophes. Audited clean: `image_to_pixels_pl` (center-crop NOT stretch, crf-35 x264
+  LTXVPreprocess parity, raw-size checked, res-aware dims), `audio_conditioning_pl`
+  (plain refusals never fallback, formula-driven scratch, fit_audio tail-generate/trim +
+  keep-mask correct, channel-major indexing exact). FULLPIPE regression EXACT after the
+  fixes: 45+45+10, final 48,542,220 B, chain 72,817 B, 00:01:40.02.
+- **Fail-fast + truth chip (2026-12-29)**: the prompt-file read now runs BEFORE the VRAM
+  preflight — a typo'd path refuses instantly without spinning up a CUDA context (all
+  fake-path CLI tests are now completely GPU-free; verified: refusals/env-fallback/passthrough
+  print no preflight WARNING). `LTX_TWIN_CHUNK`/`LTX_TWIN_CARRY` env fallback verified
+  end-to-end through the knob echo. The result card's resolution chip (`#specRes`) now tracks
+  the engine's actual `output WxH` geometry line — a res=2 run shows 1536 × 1024 instead of a
+  stale static label. The failure toast now catches EVERY engine refusal phrasing (must be /
+  invalid / not found / cannot / required / unrecognized / out of range / no ffmpeg) —
+  browser-verified 11/11 refusals caught, benign progress lines clean; a knob typo used to
+  surface as a generic "Engine exited with code 1".
+- Verified (CPU): build GREEN; SIG_TEST PASS (bit-exact tables, monotone resample at 12
+  counts, tile-layout coverage); 7 entry-point refusals exact; passthrough echo + res=2
+  preflight scaling; server-format argv intact; app restarted, Pro panel served (HTTP 200,
+  browser-verified). GPU numerics for res=2 / K≠2 blends / non-prod step counts = owner's
+  16 GB card (copy `build\ltx-strata.exe` + `web\index.html`).
+
+## 2026-12-29 — V2V + A2V + full music video mode
+- **V2V** (`--video <path> [strength]`): source decoded + pinned through the proven image-pin
+  path (extended pins, every latent frame from evenly-spaced keyframes). Compiled; GPU gate pending.
+- **A2V** (`--audio <path>`): ffmpeg → 16k mono f32 → mel frontend → audio-VAE encode (46/46
+  weight tensors verified vs the real safetensors) → fit_audio trim/pad → content-pin in the x+x0
+  sampler passes → output audio decoded from the encoded latent (muxed track = exact source
+  roundtrip). UI audio drive live. GPU-numeric gate pending (owner tests 45 s on the 16 GB card).
+- **Duration UNCAPPED** at every layer (UI number input, server pass-through, engine clamps
+  removed, VRAM preflight warns-but-attempts). Owner's rule: "if it errors it errors."
+- **Full music video mode**: `--generate-full` / server body `full:1` / UI "Full music video"
+  checkbox. One source audio → sample-exact whole-second segments (Duration field = seconds per
+  segment) → `generate_cmd` per segment with the prompt encoded ONCE (`pre_enc`) → last frame of
+  segment i chained into segment i+1's first pin (`-sseof` extraction; strength 1.0 default, 0 =
+  off) → ffmpeg concat (stream copy, re-encode fallback) → one `video.mp4`. Progress bar shows
+  Seg i/N. `--fullpipe-test` (CPU-only mechanics smoke) PASSED: 100 s → 45+45+10, exact slice
+  bytes, chain png extracted, concat duration 00:01:40.02. GPU end-to-end gate pending with A2V.
+- **Test topology**: the owner runs the app on the separate 16 GB machine (192.168.7.218). This
+  box maps Z: = `\\192.168.7.218\ComfyUI-Shared` but it is READ-ONLY from here, and the server
+  binds 127.0.0.1 only. After exe/web changes the test machine stays on the OLD build until the
+  owner copies `build\ltx-strata.exe` + `web\index.html` (the only two files that change).
+- **Orchestrator client (GPU sharing with mequavamp) — two layers**: Settings → "Share GPU with
+  MEQUAVAMP" (`share_gpu`) gates every job on a gate thread. (1) Politeness HTTP layer:
+  free_vram → wait-idle (600 s cap) → hold → auto-release; transports HTTP 8181 → snapshot
+  (15 s freshness) → agent files. (2) Canonical file lock (mequavamp docs/GPU_ORCHESTRATOR.md,
+  authoritative; works with mequavamp OFF): %APPDATA%\gpu-orch\gpu-owner.json acquire
+  (free/stale/ours only, never steal a fresh lock, bounded 30-min force-acquire escape), 30 s
+  refresh thread during the render, release + idle publish on exit; publishes
+  gpu-orch\ltx-strata.json (state idle|waiting_gpu|rendering, depth, wants_gpu) at startup +
+  every transition, atomic tmp+rename writes. Verified 2026-12-29: mock HTTP sequence exact;
+  lock tests — startup publish, free-lock acquire+release, fresh foreign lock waits then
+  bounded-escapes, stale foreign lock acquires immediately, final shared state clean
+  (owner null, mequavamp.json untouched). Real-player run still pending.
 
 ## What this is
 `ltx-strata.exe` — a standalone, zero-Python C++/CUDA inference engine for the
@@ -74,7 +249,9 @@ Remaining:
 2. ~~Settle the 4–5% PE element mismatch~~ **settled benign**: the connector-fix run
    produced the correct video with geometry-built PEs, so the built-vs-dump5d
    element differences are bf16-rounding level (cos/sin last-bit), not structural.
-3. I2V / V2V / Audio / Last-frame / Mid-frame conditioning branches.
+3. ~~I2V / V2V / Audio conditioning branches~~ DONE 2026-12-29 (image pins, `--video`,
+   `--audio`; GPU-numeric gates pending on the 16 GB card). Last-frame/Mid-frame ride the
+   same pin triplets. Full music video (multi-segment) mode also built — see top section.
 4. GUI rev 3: prompt + negative fields, mode toggles, **all directory/model-path
    settings in an Options page** (owner rejected rev 2's layout).
 
@@ -148,8 +325,8 @@ paths not on an options page). Rev 3 is the accepted shape — screenshot-verifi
 - **Generate page**: mode combo (T2V / I2V / V2V / A2V / Last-frame / Mid-frame
   — only T2V runs; the rest are engine work items and say so in the log),
   prompt + negative prompt fields (persisted to `gui_prompt.txt` /
-  `gui_negative.txt`), seed, **Duration (sec)** (integer D 1..30 →
-  frames=24D+1, FB=3D+1, Ta=25D+1, mel=100D+1; D=5 bit-identical to the
+  `gui_negative.txt`), seed, **Duration (sec)** (UNCAPPED per owner rule — plain
+  input, no max/clamp/refusal; integer D → frames=24D+1, FB=3D+1, Ta=25D+1, mel=100D+1; D=5 bit-identical to the
   verified reference, D=3 verified end-to-end), live **streaming** log
   (engine stdout `_IONBF`), Generate/Stop/Open-output buttons.
 - **Options page**: every model path + output folder (persisted to
@@ -183,3 +360,209 @@ checkbox or `--serve`. Previously verified end-to-end (`--run --selftest-arena`
 - **VRAM**: as of 2026-12-26 no stray ltx-strata/Python/CUDA process of mine was
   holding VRAM; the ~4.5 GB in use is the owner's ComfyUI Desktop (port 8188).
   Free it from ComfyUI if the engine needs the headroom.
+
+## Full music video — mode 2 (per-image), 2026-12-29
+- **What**: Full mode gained a second driving mode beside the proven simple one.
+  Simple (mode 1, default): same pinned images on every chunk, Duration = chunk
+  length. Per-image (mode 2): upload N images → N chunks, chunk i driven by
+  image i, chunks timed evenly from the audio (audio ÷ N; whole-second middle
+  slices, last chunk absorbs the remainder; ≥1 s geometry enforced — plain
+  refusal when N images can't fit). Per-image role toggle: **First only** (1 pin)
+  or **First+Middle+Last** (3 pins, wire role `all`).
+- **Pin order**: per-image mode puts the chain pin FIRST, then the chunk's image
+  pins — later-wins stacking means the user's image takes frame 0. Simple mode
+  keeps the old order (chain deliberately overrides the user's first pin).
+- **Wire**: body `fullmode:2` + `image:` triplets (pos = first|all) + trailing
+  `--full-per-image` flag; seg_dur argv ignored in mode 2. Engine writes
+  `full_plan.txt` in the run dir (chunk timings + image roles + per-chunk seed).
+- **UI**: Full-video mode selector under the Full music video checkbox; mode 2
+  reveals the image-set manager (multi-upload via /api/upload, role select,
+  ▲▼ reorder, remove, thumbnails, localStorage `ltx_imgset`). generate() sends
+  imgSet lines (strength 1.0) instead of the 3 slots when mode 2 is active.
+- **Verified (CPU, zero-GPU)**: fullpipe even:3 → 33+33+34 PASS; even:7 →
+  6×14+16 PASS; even:101 on 100 s audio → clean refusal; 45 s regression
+  byte-identical to the FULLPIPE reference (48,542,220 B); refusals before any
+  model load: no images / bad role / missing image / steps:0; server: mode-2
+  no-image refusal + argv carries `--full-per-image` + triplet (checked via
+  /api/status; engine refused at steps:0, zero GPU); UI: toggles, real upload
+  flow, role/reorder/remove, guard toast, generate() body capture, mode-1
+  regression; SIG_TEST PASS. **Real render: GPU-gated (owner's 16 GB card).**
+- **Dispatch argv contract** (--generate-full): 8 model paths (argv[2..9]), then
+  optional positional lora/seed/seg_dur/chain, then image triplets (path,
+  strength, pos as 3 separate args), then trailing flags (--audio, knobs,
+  --full-per-image) in any order. Manual test commands MUST match this layout
+  or tokens shift into the wrong slots (cost two false "unrecognized argument").
+- **Mode 3**: not specified yet — owner to define (candidates: per-chunk prompt,
+  per-chunk video drive, AI-suggested scenes).
+
+## Second video: original-audio overlay — BUILT 2026-12-29 (CPU-verified, zero-GPU)
+- **What**: every audio-driven render now emits TWO mp4s: `video.mp4` (engine's
+  VAE-decoded audio, byte-unchanged) + `video_orig_audio.mp4` (same picture,
+  ORIGINAL source audio). Single clips (A2V / V2V-with-audio): one mux after
+  PHASE 5 (`-map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -af apad -shortest` —
+  apad pads a short source, -shortest trims a long one; both streams start at
+  t=0 so sync is exact by construction). Full mode: **per-segment** mux +
+  concat — each segment's video runs 1/24 s longer than its audio slice
+  (+1-frame geometry), so one global overlay would drift i/24 s per boundary
+  (10 chunks ≈ 0.4 s); muxing each segment against its own source slice
+  (`-ss` accumulated offset, `-t` slice length, apad/-shortest) and concat-ing
+  keeps every chunk locked to its picture. Source sample rate/channels
+  preserved (aac 192k). Warn-only: a mux failure never fails the render.
+- **Serving/UI**: `/api/video?run=X&v=orig` + `/api/has-orig?run=X`; `/api/runs`
+  carries a per-run `orig` flag. Result card: "🎵 Watch with original audio"
+  player swap + "⬇ Original audio MP4" download — discovery fires BEFORE the
+  video stream so the buttons land ~500 ms in (single-threaded server answers
+  the small request first). Recent rows get a "⬇ orig" chip (stopPropagation).
+  Mode-2 set manager also gained per-image pin strength (wire
+  `image:path|strength|role`, persisted in `ltx_imgset`).
+- **Verified (CPU)**: `--orig-mux-test` PASS (2 s source pads to the 5.00 s
+  video, 8 s source trims to 5.00 s, video stream copied); fullpipe even:3 →
+  per-segment orig muxes 33/33/34 s + concat 1:40.06 with the primary
+  byte-identical (48,602,386 B); 45 s regression byte-identical (48,542,220 B)
+  + second video emitted (47,550,027 B); SIG_TEST PASS; server routes exact
+  (633,563 B served = source file), 404s clean, runs `orig` field correct;
+  UI: buttons appear/swap/hide, chip stop-propagation, strength
+  render/persist/body-capture (`|0.7|`, `|2.5|`), discovery timing. Swarm jobs
+  Swarm jobs still upload only video.mp4 (protocol extension = future). Real-render
+  GPU-gated (owner's 16 GB card).
+
+## Swarm spec corruption — CASE CLOSED 2026-12-30 (bisect run, app INNOCENT)
+- **Verdict**: the incident's corrupted worker meta (`prompt:YXVksW==`, no
+  `steps:0`) was a **corrupted ARRIVING BODY** — a harness/transfer artifact,
+  not an app bug. The app chain is byte-exact, proven by five independent wire
+  captures: `-1` file body → exact spec incl. `steps:0`; `-2` direct
+  `/api/swarm/submit` exact bytes → byte-identical (isolates store/jesc);
+  `-4` inline `-d` body whose COMMAND TEXT had `steps:0` → wire had NO steps
+  line; `-6` file body WITHOUT a steps line → wire **byte-identical to `-4`**
+  (so `-4`'s body genuinely arrived without steps — the app echoed faithfully);
+  `-7` second file body → exact. `prompt_gui.txt` = "audit sweep" (11 B) exact.
+- **Mechanism**: inline test bodies traverse JSON→bash→curl escaping layers
+  that drop/alter fields in transit (demonstrated controlled: command text vs
+  arrived bytes). The original incident body was altered the same way (prompt
+  field changed + steps line lost); the repro files written afterwards didn't
+  match the original command's actual bytes.
+- **Rule (now evidence-backed)**: byte-exact request bodies go through
+  `curl --data-binary @file` ONLY — inline `-d` is untrustworthy.
+- **Bonus runtime verifications during the bisect** (audit fixes, live):
+  sweep requeued `-2` after its sim worker was swept (75 s TTL) and it
+  re-fetched correctly (vanished-worker fix works); stop → poller-cancel →
+  swarm-cancel chain works; `/next` "unknown worker" for swept members and
+  re-enroll refresh works; one swarm client job per instance (the poller owns
+  g_job) — by design. No code changes needed.
+
+## Swarm music video — BUILT + CPU-verified 2026-12-30
+- **What**: full mode + 🐝 "Render on swarm" = one audio → N INDEPENDENT
+  whole-second slices → N **parallel** swarm jobs (real speedup — no chain
+  links, montage-style) → client collects, concatenates, muxes the ORIGINAL
+  audio. Chained full mode stays LOCAL by design (segments are sequential).
+- **Engine helpers** (CPU-only, zero models): `--split-audio <audio> <out>
+  <seg:S|even:N>` reuses the tested full-mode splitters + writes
+  `swarm_mv_slices.txt` ("sec\twav" per line); `--mv-concat <run_dir>` reads
+  `swarm_mv_final.txt` (slice mp4s in order + optional `orig:<audio>` line) →
+  full_concat → orig_mux_single. Both in --help.
+- **Server**: body key `fullswarm:1` (needs audio; mode 2 needs images; needs
+  swarm_use=1 — plain refusal otherwise). Branch: split via engine CLI →
+  manifest → N×swarm_submit_clip (slice i: dur=sec_i, seed=base+i, image i in
+  mode 2, all knobs passthrough) → `swarm_mv_poll_thread` aggregator: polls the
+  N jobs every 3 s, ftyp-checks downloads into `run\slices\`, writes the final
+  manifest, runs `--mv-concat` via capture_run (stop-killable via proc sink).
+  Failure → cancel queued siblings + honest message + finish(1); stop/abort →
+  same cancel, finish(130). Busy-check predicate extended: `swarm-mv:` cmdlines
+  don't block same-machine worker pickup (the self-deadlock class).
+- **UI**: 🐝 checkbox in fullOpts + guard toast (needs swUse) + `fullswarm:1`
+  body key + swarm-panel note. Result card / has-orig / Recent chip work
+  UNCHANGED — the aggregator's video.mp4 + video_orig_audio.mp4 land in the run
+  dir like any local render.
+- **Verified (CPU, fake worker)**: splits seg:45 → 45/45/10, even:3 → 33/33/34,
+  refusals (seg:0 / even:101 / bogus mode); standalone mv-concat (3 fakes →
+  video.mp4 284,466 B + orig 311,707 B); FULL e2e: 100 s song → 3 jobs on the
+  wire with duration 45/45/10 + seeds 7/8/9 + slice audio BYTES → fake uploads →
+  aggregator → concat BYTE-IDENTICAL to standalone → has-orig true → /api/runs
+  orig flag; failure path (slice 2 failed → "2 other slice job(s) stopped —
+  queued ones cancelled; a rendering one finishes on its own", exit 1, no
+  video); refusal at swarm_use=0; UI (checkbox visibility, guard toast with 0
+  fetches, mode-1 + mode-2 body capture incl. role/strength, no-checkbox
+  regression).
+- **Worker side: ZERO changes** — slice jobs are plain single-clip A2V specs, so
+  old workers render them (no worker version-mix hazard). The CLIENT machine
+  (submitting) still needs the new build; both machines same build for 2-machine
+  runs (standing rule). Real-render e2e is GPU-gated (owner's 16 GB card).
+- Cleanup after verify: config all-0, test run dirs + all test jobdirs removed
+  (j758662453-1 evidence kept), 7 stale audit-round jobdirs purged, app
+  restarted neutral.
+
+## Full GPU verification campaign — 2026-12-30 night (owner unlocked the dev 12 GB GPU)
+Everything below ran on the REAL engine + REAL worker (RTX 3060 12 GB). ENV
+FACT: the owner's strata.exe (mequa worker) DYNAMICALLY YIELDS VRAM —
+nvidia-smi can read ~0.8 GB free pre-render, then renders fit anyway and
+~10 GB frees up after; NEVER kill strata.exe for VRAM.
+
+### Verified PASS (real renders, tonight's runs kept in build\output\)
+- T2V 5s: 4.6 min; coherent frame (vision); frames.rgb24 deleted by design.
+- A2V 5s: + orig second video; AUDIO ROUNDTRIP NUMERIC PASS — 220 Hz source
+  tone dominant in output audio (f220 2.7e8; f440/f880 100x down).
+- I2V 5s: frame-0 pin VISUAL PASS (SMPTE bars recognizable).
+- V2V 5s: composition tracked at 2 timestamps (vision grid); texture
+  softening on some frames = model/style behavior, NOT a pinning failure.
+- Full mode 1 (2x5s chained): seam frames "essentially identical —
+  continuous" (vision); plan + chain png + per-segment orig mux correct.
+- Full mode 2 (3 imgs, even 3/3/4s): plan perfect (seeds 42/43/44, roles
+  first/all/first, strengths 1.0/0.8/1.0); chunk-start frames 3/3 derived
+  from their pins (vision; img_c was a mandelbrot fractal — asset surprise).
+- SWARM MV REAL e2e: worker rendered both slices (~4.6 min each), aggregator
+  concat 10.10s/4,171,279 B + orig 3,992,592 B; slices/ + manifests; has-orig
+  true. ~10.5 min total.
+- Swarm single-clip REAL worker: PASS (bonus — the knobs body rode it).
+- Knobs: engine echoed "steps=4 refine=2", samplers ran 4/2 steps (3.9 min);
+  swarm jobdir meta proved knobs ride the wire spec.
+- Abort path on a real run: /api/stop -> exit 130, queued slices cancelled,
+  honest message ("queued ones cancelled; a rendering one finishes on its own").
+- steps:0 refusal: instant, pre-CUDA.
+- res=2 5s: WORKS on 12 GB — preflight warned (~16.5 GB est vs 11.8 free) but
+  the estimate is conservative; finished 17.1 min, 1536x1024, 6.27 MB video.
+- Duration floors: D=2 (Tv=672) + D=3 (Tv=960) PASS.
+
+### Bugs found + fixed (build 05:21)
+1. **swarm_enroll was boot-only** — the Swarm panel checkbox implies runtime,
+   but the worker thread spawned only at boot with enroll=1 (a flipped flag did
+   NOTHING: swarm mv sat queued 8+ min with enrolled:false). FIXED: loop spawns
+   always, checks the flag every cycle (off -> step down, host TTL sweeps; on
+   -> re-enroll), coordinator resolved IN the loop, no early return ever kills
+   the thread, nvidia-smi query moved into the enroll branch. Verified: boot
+   self-enroll, OFF -> enrolled:false ~3s, ON -> true ~2s, no restart.
+2. **v2v_frames left behind: 76 MB / 241 PNGs per 5s V2V run** (~350 MB per
+   45s source). FIXED: remove_all after keyframe encode.
+3. **a2v_pcm.raw left behind** (320 KB/run). FIXED: removed after the read
+   (failure paths keep it for debugging).
+4. **D=1 opaque crash** — "dit_model: block 0 forward FAIL (-3)" (=
+   ERR_ARENA_EXHAUSTED, arena.hpp) after the 2.4-min encoder load. FIXED:
+   generate_cmd refuses duration < 2 s BEFORE the encoder; full_split_audio +
+   full_split_audio_even floors 1s->2s; even degenerate last-chunk guard
+   0.5->1.5s. Verified: D=1/D=0 instant plain refusals; seg:1 / even:6(10s) /
+   even:3(4s) split refusals.
+5. **K!=2 host tile blend: bright ghost bands at EVERY tile boundary** — the
+   normalized host blend divided each tile's weight by the PARTIAL wsum (only
+   tiles processed so far), so earlier tiles contributed w/w = 1.0 on top of
+   later tiles' partial weights -> bright superimposed bands over each 64 px
+   overlap. Invisible at res=1 (K=2 uses the production GPU kernel blend);
+   res=2's K=4 layout hit it 3x — static seams at latent cols 16/30/44 =
+   0.33/0.62/0.92 of width, confirmed at 2 timestamps by vision (old run
+   05-23-00_080 = before). FIXED (build 05:53): two-pass — accumulate all
+   tiles' weights first, then blend with the FINAL per-column totals. Verified:
+   res=2 re-render (06-05-01_052) vision-clean at all boundaries; tilew=8
+   res=1 (K=4 host blend) vision-clean 2 frames; K=2 regression BYTE-IDENTICAL
+   (sha256 d66ee043... = original t2v5 run 03-27-10_750); --sig-test PASS.
+   NOTE: the tilew knob's non-default layouts were ALWAYS on this buggy path —
+   nobody had eyeballed a K!=2 render until tonight.
+
+### Known limits (documented, not bugs)
+- res=2: ~13-17 min for 5s on 12 GB; longer durations will hit the real wall —
+  use qblock=1 and/or shorter clips; his 16 GB card has more headroom. Runs at
+  res=2 are NOT bit-reproducible across renders on a VRAM-pressured card
+  (cuDNN algo/launch variance under the ~16.5 GB estimate vs ~11.8 GB free):
+  scene content identical, fine pixels diverge (~21 dB PSNR run-to-run).
+  res=1 IS bit-reproducible — verified byte-identical across builds.
+- Seg-mode splits whose LAST chunk lands < 2s fail per-segment with the plain
+  engine refusal (splitter floors only the base chunk; even mode is guarded).
+- Off-prompt subjects on short clips = 22B distilled model behavior (refs
+  bit-exact vs production), not engine drift.

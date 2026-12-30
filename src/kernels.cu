@@ -1593,6 +1593,37 @@ void im2col2d_causal_pl_gpu(const uint16_t* x, uint16_t* col, size_t T, size_t F
     k_im2col2d_causal<<<blocks < 65535 ? blocks : 65535, 256>>>(x, col, T, F, C);
 }
 
+// Audio VAE ENCODE Downsample: stride-2 causal im2col. Downsample pads time FRONT 2 +
+// freq RIGHT 1 (HEIGHT causality), then Conv2d k3 s2 on BOTH axes. Output positions
+// T_out=(T-1)/2+1, F_out=(F-2)/2+1. Same k-order as the stride-1 kernel (c*9+dt*3+df):
+//   col[(t_out*F_out+f_out), c*9+dt*3+df] = x[2*t_out+dt-2, 2*f_out+df, c]  (0 outside).
+// time: ti=2*t_out+dt-2 (front-pad 2). freq: fi=2*f_out+df (right-pad 1 -> fi==F is 0).
+__global__ void k_im2col2d_causal_s2(const uint16_t* __restrict__ x, uint16_t* __restrict__ col,
+                                     size_t T, size_t F, size_t C, size_t T_out, size_t F_out) {
+    const size_t total = T_out * F_out * C * 9;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (size_t)gridDim.x * blockDim.x) {
+        const size_t m = i / (C * 9);
+        const size_t rem = i % (C * 9);
+        const size_t c = rem / 9;
+        const size_t k9 = rem % 9;                 // dt*3 + df
+        const size_t dt = k9 / 3, df = k9 % 3;
+        const size_t t_out = m / F_out, f_out = m % F_out;
+        const int64_t ti = (int64_t)2 * t_out + (int64_t)dt - 2;   // time front-pad 2, stride 2
+        const int64_t fi = (int64_t)2 * f_out + (int64_t)df;        // freq right-pad 1, stride 2
+        float v = 0.f;
+        if (ti >= 0 && ti < (int64_t)T && fi >= 0 && fi < (int64_t)F)
+            v = d_bf2f(x[((size_t)ti * F + fi) * C + c]);
+        col[i] = d_f2bf(v);
+    }
+}
+void im2col2d_causal_s2_gpu(const uint16_t* x, uint16_t* col, size_t T, size_t F, size_t C,
+                            size_t T_out, size_t F_out) {
+    const size_t total = T_out * F_out * C * 9;
+    const int blocks = (int)((total + 255) / 256);
+    k_im2col2d_causal_s2<<<blocks < 65535 ? blocks : 65535, 256>>>(x, col, T, F, C, T_out, F_out);
+}
+
 // nearest x2 upsample, position-last [T,F,C] -> [2T,2F,C]  (out[2t+a,2f+b] = x[t,f])
 __global__ void k_nearest_up2d(const uint16_t* __restrict__ x, uint16_t* __restrict__ out,
                                size_t T, size_t F, size_t C) {
@@ -1635,6 +1666,35 @@ void denorm_patch_pl_gpu(const uint16_t* lat, uint16_t* out, size_t T, size_t F,
     const size_t total = 8 * T * F;
     const int blocks = (int)((total + 255) / 256);
     k_denorm_patch_pl<<<blocks < 65535 ? blocks : 65535, 256>>>(lat, out, T, F, stdm, meanm);
+}
+
+// Audio VAE ENCODE tail (fused mode+normalize+transpose): encoder conv_out PL [T,F,16]
+// (mean+logvar, double_z) -> normalized latent CT [8,T,F]. mode() = mean = first 8 ch
+// (DiagonalGaussian chunk(dim=1)); normalize = (x-mean)/std per patch (pidx=c*F+f),
+// per-op bf16 rounding mirroring processor.normalize on bf16 + k_denorm_patch_pl:
+//   t1 = bf16(x - mean);  out = bf16(t1 / std)  (IEEE div). Exact inverse of denorm.
+__global__ void k_enc_mode_norm_pl_ct(const uint16_t* __restrict__ x_pl, uint16_t* __restrict__ out_ct,
+                                      size_t T, size_t F, const uint16_t* __restrict__ stdm,
+                                      const uint16_t* __restrict__ meanm) {
+    const size_t total = 8 * T * F;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (size_t)gridDim.x * blockDim.x) {
+        const size_t c = i / (T * F);            // out CT [8,T,F]: i = (c*T+t)*F+f
+        const size_t tf = i % (T * F);
+        const size_t t = tf / F;
+        const size_t f = tf % F;
+        const size_t pidx = c * F + f;
+        const uint16_t v = x_pl[(t * F + f) * 16 + c];   // mode: channel c (0..7) = mean
+        const float xv = d_bf2f(v), mu = d_bf2f(meanm[pidx]), sd = d_bf2f(stdm[pidx]);
+        const uint16_t t1 = d_f2bf(xv - mu);             // bf16(x - mean)
+        out_ct[i] = d_f2bf(__fdiv_rn(d_bf2f(t1), sd));   // bf16(t1 / std)
+    }
+}
+void enc_mode_norm_pl_ct_gpu(const uint16_t* x_pl, uint16_t* out_ct, size_t T, size_t F,
+                             const uint16_t* stdm, const uint16_t* meanm) {
+    const size_t total = 8 * T * F;
+    const int blocks = (int)((total + 255) / 256);
+    k_enc_mode_norm_pl_ct<<<blocks < 65535 ? blocks : 65535, 256>>>(x_pl, out_ct, T, F, stdm, meanm);
 }
 
 // ===================== BigVGAN vocoder kernels (channel-first [C,T], bf16, fp32 accum) ====

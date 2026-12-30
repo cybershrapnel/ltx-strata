@@ -70,9 +70,40 @@ int usage() {
         "           <ups_st> <video_vae_st> <audio_vae_st> [lora_st] [seed] [duration_s]\n"
         "           [img1_st] [str1] [pos1] [img2_st] [str2] [pos2] [img3_st] [str3] [pos3]\n"
         "           (pos = first|middle|last; each image pinned into the latent)\n"
+        "  Pro knobs (trailing, any order; defaults = the production path exactly):\n"
+        "        --steps N           base sampler steps (prod 8; other counts resample the sigma curve)\n"
+        "        --refine-steps N    refine sampler steps (prod 3)\n"
+        "        --qblock N          attention query block rows (0 = engine default 4096; smaller = less VRAM)\n"
+        "        --tile-w N          decode tile width, latent cols (0/16 = prod; smaller = less VRAM, more tiles)\n"
+        "        --chunk N           temporal decode kept frames/chunk (0 = 16 / LTX_TWIN_CHUNK; smaller = less VRAM)\n"
+        "        --carry N           temporal decode carry frames (0 = 17 / LTX_TWIN_CARRY; below ~17 risks seams)\n"
+        "        --res N             output resolution scale (1 = 768x512 native; 2 = 1536x1024 EXPERIMENTAL)\n"
+        "        --sig-test          CPU-only proof of the sigma-resample + tile-layout math\n"
         "        encoder -> 8-step base -> x2 upscaler -> 3-step refine -> tiled\n"
         "        VAE decode -> frames.rgb24 + audio.wav (+ video.mp4 via ffmpeg).\n"
         "        121f @ 24fps, 512x768. Env LTX_PE_CHECK=<dump5d> diffs built PEs.\n"
+        "  Full music video (ONE audio -> segments -> single mp4):\n"
+        "  --generate-full <gemma3_st> <textproj_st> <prompt_file> <out_dir> <gguf>\n"
+        "           <ups_st> <video_vae_st> <audio_vae_st> [lora_st] [seed] [seg_dur_s]\n"
+        "           [chain_strength] [img1_st] [str1] [pos1] ... --audio <path>\n"
+        "        splits the audio into ~seg_dur_s segments, runs the A2V engine per\n"
+        "        segment (prompt encoded ONCE), chains each segment's last frame into\n"
+        "        the next as a 'first' pin (chain_strength, 0 = off), concats one mp4.\n"
+        "        --full-per-image: one chunk per image triplet, equal timing\n"
+        "        (audio/N each, last chunk absorbs the remainder); role 'all' pins the\n"
+        "        image first+middle+last, any other role pins just that position and\n"
+        "        wins frame 0 over the chain pin.\n"
+        "        Audio-driven runs also emit video_orig_audio.mp4: the same picture\n"
+        "        with the ORIGINAL source audio, muxed per segment (no cumulative\n"
+        "        drift) so both versions stay in perfect sync.\n"
+        "  --fullpipe-test <audio> <seg_dur_s|even:N> <out_dir>  CPU-only split/chain/concat smoke.\n"
+        "  --orig-mux-test <out_dir>  CPU smoke: original-audio mux pad+trim paths.\n"
+        "  Swarm music video (client-side helpers, CPU-only):\n"
+        "  --split-audio <audio> <out_dir> <seg:S|even:N>  splits the audio into\n"
+        "        whole-second slices (the tested full-mode splitter) + writes the\n"
+        "        swarm_mv_slices.txt manifest (seconds<TAB>path per line).\n"
+        "  --mv-concat <run_dir>  concatenates the slice mp4s listed in\n"
+        "        run_dir\\swarm_mv_final.txt and muxes the 'orig:' audio line.\n"
         "\n"
         "  Desktop app (native window) + optional web interface:\n"
         "  (no args)                        open the native desktop GUI window\n"
@@ -4543,77 +4574,448 @@ static bool image_to_pixels_pl(const std::string& ffmpeg, const std::string& pat
     return true;
 }
 
+// V2V conditioning shares the I2V pin struct: one latent-frame pin per guide frame.
+struct ImgPin { size_t lidx = 0; float mask = 0.f; std::vector<float> encB, encR; };
+
+// ---- V2V: decode a source video and pin EVERY latent frame to a keyframe ----
+// Decode ALL source frames to PNG (one ffmpeg pass), count N, select FB = 3*D+1 evenly
+// spaced keyframes (first+last included: idx = round(i*(N-1)/(FB-1))), then VAE-encode each
+// at base+refine resolution through the SAME verified image_to_pixels_pl path as I2V and pin
+// latent frame i with mask = 1-strength. Pins are appended to img_pins AFTER any image pins,
+// so the later video blend wins shared frames -- "video overrides images" via the proven
+// later-wins stacking. The DiT then denoises from per-frame anchors t=(1-strength)*sigma:
+// strength 1.0 = full structural follow of the source, lower = more generated motion.
+// ffmpeg binary resolution mirrors the I2V path (bundled imageio_ffmpeg first, then PATH).
+static bool video_conditioning_pl(const std::string& video_path, const std::string& out_dir,
+                                  size_t FB, size_t HB, size_t WB, const std::string& vae_st,
+                                  float strength, std::vector<ImgPin>& img_pins) {
+    using namespace ltx_strata;
+    if (!std::filesystem::exists(video_path)) {
+        std::printf("v2v: video not found: %s\n", video_path.c_str());
+        return false;
+    }
+    const char* ffc[] = {
+        "J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\.venv\\Lib\\site-packages\\imageio_ffmpeg\\binaries\\ffmpeg-win-x86_64-v9.0.2.exe",
+        "ffmpeg",
+    };
+    std::string ff;
+    for (const char* c : ffc) {
+        ff = c;
+        if (ff != "ffmpeg" && !std::filesystem::exists(ff)) { ff.clear(); continue; }
+        break;
+    }
+    if (ff.empty()) { std::printf("v2v: no ffmpeg binary found for video decode\n"); return false; }
+    float vstr = strength;
+    if (vstr < 0.0f) vstr = 0.0f;
+    if (vstr > 1.0f) vstr = 1.0f;
+    const size_t HBx = HB * 2, WBx = WB * 2;
+    // Decode ALL source frames to PNG (one fast pass); subsample FB keyframes afterward.
+    const std::string vdir = out_dir + "/v2v_frames";
+    std::filesystem::create_directories(vdir);
+    std::string cmd = "\"" + ff + "\" -hide_banner -loglevel error -y -i \"" + video_path +
+                      "\" -fps_mode passthrough \"" + vdir + "/all_%06d.png\"";
+    if (ltx_run_process(cmd) != 0) { std::printf("v2v: frame extraction FAIL\n"); return false; }
+    std::vector<std::string> frames;
+    for (const auto& e : std::filesystem::directory_iterator(vdir))
+        if (e.is_regular_file() && e.path().filename().string().rfind("all_", 0) == 0)
+            frames.push_back(e.path().string());
+    std::sort(frames.begin(), frames.end());
+    const size_t N = frames.size();
+    if (N == 0) { std::printf("v2v: no frames decoded from '%s'\n", video_path.c_str()); return false; }
+    // VAE encode scratch -- identical layout to the I2V pin path in generate_cmd.
+    SafetensorsFile vst;
+    if (vst.open(vae_st) != ErrorCode::OK) { std::printf("v2v: encode vae open FAIL\n"); return false; }
+    VaeW vw;
+    if (vw.load(vst) != ErrorCode::OK) { std::printf("v2v: encode vae load FAIL\n"); return false; }
+    const size_t eact = vae_encode_max_act_numel(HBx * 32, WBx * 32);
+    const size_t ecol = vae_encode_max_col_numel(HBx * 32, WBx * 32);
+    const size_t ewt = 28311552, ebt = 4096;
+    uint16_t *e_px = nullptr, *e_lat = nullptr, *e_a = nullptr, *e_a2 = nullptr, *e_a3 = nullptr,
+             *e_col = nullptr, *e_wt = nullptr, *e_bt = nullptr;
+    if (cudaMalloc(&e_px, WBx * 32 * HBx * 32 * 3 * 2) ||
+        cudaMalloc(&e_lat, (size_t)128 * HBx * WBx * 2) ||
+        cudaMalloc(&e_a, eact * 2) || cudaMalloc(&e_a2, eact * 2) || cudaMalloc(&e_a3, eact * 2) ||
+        cudaMalloc(&e_col, ecol * 2) || cudaMalloc(&e_wt, ewt * 2) || cudaMalloc(&e_bt, ebt * 2)) {
+        std::printf("v2v: encode scratch alloc FAIL\n"); return false;
+    }
+    VaeScratch esc;
+    if (esc.bind(e_a, eact, e_a2, eact, e_a3, eact, e_col, ecol, e_wt, ewt, e_bt, ebt) != ErrorCode::OK) {
+        std::printf("v2v: encode scratch bind FAIL\n"); return false;
+    }
+    union B2F { uint32_t u; float f; };
+    auto enc_to_f32 = [&](const std::vector<uint16_t>& px, size_t H, size_t W,
+                          size_t HW, std::vector<float>& dst) -> bool {
+        cudaMemcpy(e_px, px.data(), px.size() * 2, cudaMemcpyHostToDevice);
+        if (vae_video_encode(vw, esc, e_px, H, W, e_lat) != ErrorCode::OK) return false;
+        std::vector<uint16_t> hl(128 * HW);
+        cudaMemcpy(hl.data(), e_lat, hl.size() * 2, cudaMemcpyDeviceToHost);
+        dst.resize(hl.size());
+        for (size_t i = 0; i < hl.size(); ++i) { B2F b; b.u = (uint32_t)hl[i] << 16; dst[i] = b.f; }
+        return true;
+    };
+    for (size_t i = 0; i < FB; i++) {
+        size_t idx = (FB > 1 && N > 1) ? (i * (N - 1) + (FB - 1) / 2) / (FB - 1) : 0;
+        if (idx >= N) idx = N - 1;
+        std::vector<uint16_t> pxR, pxB;
+        const std::string tag = "/v2v_pin_" + std::to_string(i);
+        if (!image_to_pixels_pl(ff, frames[idx], out_dir + tag + "_R.raw", (int)WBx * 32, (int)HBx * 32, pxR) ||
+            !image_to_pixels_pl(ff, frames[idx], out_dir + tag + "_B.raw", (int)WB * 32, (int)HB * 32, pxB)) {
+            std::printf("v2v: keyframe %zu decode/resize FAIL\n", i);
+            cudaFree(e_px); cudaFree(e_lat); cudaFree(e_a); cudaFree(e_a2); cudaFree(e_a3);
+            cudaFree(e_col); cudaFree(e_wt); cudaFree(e_bt);
+            return false;
+        }
+        ImgPin pin;
+        pin.lidx = i;
+        pin.mask = 1.0f - vstr;
+        if (!enc_to_f32(pxR, HBx * 32, WBx * 32, HBx * WBx, pin.encR) ||
+            !enc_to_f32(pxB, HB * 32, WB * 32, HB * WB, pin.encB)) {
+            std::printf("v2v: keyframe %zu VAE encode FAIL\n", i);
+            cudaFree(e_px); cudaFree(e_lat); cudaFree(e_a); cudaFree(e_a2); cudaFree(e_a3);
+            cudaFree(e_col); cudaFree(e_wt); cudaFree(e_bt);
+            return false;
+        }
+        img_pins.push_back(std::move(pin));
+    }
+    cudaFree(e_px); cudaFree(e_lat); cudaFree(e_a); cudaFree(e_a2); cudaFree(e_a3);
+    cudaFree(e_col); cudaFree(e_wt); cudaFree(e_bt);
+    { std::error_code ec0; std::filesystem::remove_all(vdir, ec0); }   // source-frame PNGs: ~76 MB+/run of intermediates; the pins live in the latents now
+    std::printf("v2v: %zu latent frames pinned from %zu source frames (stride ~%.1f, strength %.2f)\n",
+                FB, N, (double)N / (double)FB, vstr);
+    return true;
+}
+
+// ---- A2V audio conditioning: mp3 -> 16k mono f32 -> mel -> audio VAE encode -> normalized
+// latent CT [8,Ta,16] (f32) + per-frame keep mask. Mirror of video_conditioning_pl: ffmpeg decode,
+// VAE encode, plain refusal (never silently falls back to T2V). The encoded latent drops straight
+// into the sampler's audio stream (NA = 8*Ta*16, same channel-major layout the decoder consumes);
+// for exact D-second audio Ta_enc = (T_mel+3)/4 = 25D+1 = Ta, so no resample. fit_audio parity:
+// short audio zero-pads + mask=1 tail (model generates it); long audio trims to Ta.
+static bool audio_conditioning_pl(const std::string& audio_path, const std::string& out_dir,
+                                  size_t Ta, const std::string& aud_st,
+                                  std::vector<float>& enc_audio,   // NA = 8*Ta*16 f32, CT [8,Ta,16]
+                                  std::vector<float>& audio_mask) { // Ta; 0=keep encoded, 1=generate
+    using namespace ltx_strata;
+    if (!std::filesystem::exists(audio_path)) {
+        std::printf("a2v: audio not found: %s\n", audio_path.c_str());
+        return false;
+    }
+    const char* ffc[] = {
+        "J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\.venv\\Lib\\site-packages\\imageio_ffmpeg\\binaries\\ffmpeg-win-x86_64-v9.0.2.exe",
+        "ffmpeg",
+    };
+    std::string ff;
+    for (const char* c : ffc) {
+        ff = c;
+        if (ff != "ffmpeg" && !std::filesystem::exists(ff)) { ff.clear(); continue; }
+        break;
+    }
+    if (ff.empty()) { std::printf("a2v: no ffmpeg binary found for audio decode\n"); return false; }
+    // Decode to raw f32 LE mono 16 kHz. (ffmpeg resampler vs comfy sinc_interp_hann is a later
+    // parity refinement -- both bandlimited, the difference is far below bf16 mel resolution.)
+    const std::string raw = out_dir + "/a2v_pcm.raw";
+    std::string cmd = "\"" + ff + "\" -hide_banner -loglevel error -y -i \"" + audio_path +
+                      "\" -f f32le -ar 16000 -ac 1 \"" + raw + "\"";
+    if (ltx_run_process(cmd) != 0) { std::printf("a2v: audio decode FAIL\n"); return false; }
+    std::vector<float> pcm;
+    {
+        std::FILE* f = std::fopen(raw.c_str(), "rb");
+        if (!f) { std::printf("a2v: cannot read pcm %s\n", raw.c_str()); return false; }
+        std::fseek(f, 0, SEEK_END);
+        const long n = std::ftell(f);
+        std::fseek(f, 0, SEEK_SET);
+        pcm.resize((size_t)(n / 4));
+        if (n > 0 && std::fread(pcm.data(), 4, pcm.size(), f) != pcm.size()) {
+            std::printf("a2v: pcm read FAIL\n"); std::fclose(f); return false;
+        }
+        std::fclose(f);
+    }
+    { std::error_code ec0; std::filesystem::remove(raw, ec0); }   // decode intermediate — not needed after the read (failure paths keep it for debugging)
+    const size_t T_wav = pcm.size();
+    if (T_wav == 0) { std::printf("a2v: empty audio decode\n"); return false; }
+    // mel frontend (host f32 DSP) -> mel CT bf16 [2, T_mel, 64]; mono replicated to 2 inside.
+    const size_t T_mel = mel_frontend_t_mel(T_wav);
+    std::vector<uint16_t> mel(2 * T_mel * 64);
+    if (waveform_to_mel_ct(pcm.data(), 1, T_wav, mel.data()) != ErrorCode::OK) {
+        std::printf("a2v: mel frontend FAIL\n"); return false;
+    }
+    size_t Ta_enc = 0, F_enc = 0;
+    audio_vae_latent_shape(T_mel, 64, Ta_enc, F_enc);   // Ta_enc=(T_mel+3)/4, F_enc=16
+    // Audio VAE ENCODER weights (audio_vae.encoder.* + shared per_channel_statistics).
+    SafetensorsFile ast;
+    if (ast.open(aud_st) != ErrorCode::OK) { std::printf("a2v: audio vae open FAIL\n"); return false; }
+    AudioVaeEncW aw;
+    if (aw.load(ast) != ErrorCode::OK) {
+        std::printf("a2v: audio vae ENCODE weight load FAIL (encoder keys missing in %s?)\n", aud_st.c_str());
+        return false;
+    }
+    // Scratch -- mirrors the decode alloc with encoder sizing (act/col via enc_max helpers).
+    const size_t maxact = audio_vae_enc_max_act_numel(T_mel, 64);
+    const size_t maxcol = audio_vae_enc_max_col_numel(T_mel, 64);
+    const size_t wtile_n = 2400ull * 1024;     // max conv weight (512x512x9 ~2.36M)
+    const size_t btile_n = 1024;               // conv bias (<=512) + 256 normalize stats
+    const size_t mel_n = 2 * T_mel * 64;
+    const size_t lat_n = 8 * Ta_enc * F_enc;
+    uint16_t *d_mel = nullptr, *d_act = nullptr, *d_act2 = nullptr, *d_act3 = nullptr,
+            *d_col = nullptr, *d_w = nullptr, *d_b = nullptr, *d_lat = nullptr;
+    if (cudaMalloc(&d_mel, mel_n * 2) || cudaMalloc(&d_act, maxact * 2) || cudaMalloc(&d_act2, maxact * 2) ||
+        cudaMalloc(&d_act3, maxact * 2) || cudaMalloc(&d_col, maxcol * 2) || cudaMalloc(&d_w, wtile_n * 2) ||
+        cudaMalloc(&d_b, btile_n * 2) || cudaMalloc(&d_lat, lat_n * 2)) {
+        std::printf("a2v: encode scratch alloc FAIL (maxact=%zu maxcol=%zu)\n", maxact, maxcol);
+        return false;
+    }
+    cudaMemcpy(d_mel, mel.data(), mel_n * 2, cudaMemcpyHostToDevice);
+    if (lt_init_workspace(64ull * 1024 * 1024) != KernelStatus::OK)
+        std::printf("a2v: lt workspace init non-OK (continuing)\n");
+    AudioVaeScratch sc;
+    if (sc.bind(d_act, maxact, d_act2, maxact, d_act3, maxact, d_col, maxcol, d_w, wtile_n, d_b, btile_n)
+        != ErrorCode::OK) { std::printf("a2v: encode scratch bind FAIL\n"); return false; }
+    if (audio_vae_encode(aw, sc, d_mel, T_mel, 64, d_lat) != ErrorCode::OK) {
+        std::printf("a2v: audio_vae_encode FAIL\n");
+        cudaFree(d_mel); cudaFree(d_act); cudaFree(d_act2); cudaFree(d_act3);
+        cudaFree(d_col); cudaFree(d_w); cudaFree(d_b); cudaFree(d_lat);
+        return false;
+    }
+    std::vector<uint16_t> h_lat(lat_n);
+    cudaMemcpy(h_lat.data(), d_lat, lat_n * 2, cudaMemcpyDeviceToHost);
+    cudaFree(d_mel); cudaFree(d_act); cudaFree(d_act2); cudaFree(d_act3);
+    cudaFree(d_col); cudaFree(d_w); cudaFree(d_b); cudaFree(d_lat);
+    // fit_audio: align Ta_enc -> Ta. Copy min(Ta_enc,Ta) frames; tail (Ta_enc<Ta) stays zero +
+    // mask=1 so the model generates it; long audio trims. Channel-major [8,Ta,16] index match.
+    const size_t NA = 8 * Ta * 16;
+    enc_audio.assign(NA, 0.0f);
+    audio_mask.assign(Ta, 0.0f);
+    const size_t Tcopy = Ta_enc < Ta ? Ta_enc : Ta;
+    auto b2f = [](uint16_t b) -> float { uint32_t u = (uint32_t)b << 16; float v; std::memcpy(&v, &u, 4); return v; };
+    for (size_t c = 0; c < 8; c++)
+        for (size_t t = 0; t < Tcopy; t++)
+            for (size_t f = 0; f < 16; f++)
+                enc_audio[c * Ta * 16 + t * 16 + f] = b2f(h_lat[c * Ta_enc * F_enc + t * F_enc + f]);
+    if (Ta_enc < Ta)
+        for (size_t t = Ta_enc; t < Ta; t++) audio_mask[t] = 1.0f;
+    std::printf("a2v: encoded %zu s -> mel %zu -> latent %zux%zu (Ta=%zu%s), %zu frames pinned\n",
+                T_wav / 16000, T_mel, Ta_enc, (size_t)F_enc, Ta,
+                Ta_enc == Ta ? "" : (Ta_enc < Ta ? ", tail generated" : ", trimmed"), Tcopy);
+    return true;
+}
+
+// ================= PRO KNOBS (owner rule: no lockouts — expose every dial,
+// "if it errors it errors"; the defaults reproduce the production path exactly) ====
+struct GenKnobs {
+    int steps  = 8;   // base sampler steps             (production: 8)
+    int refine = 3;   // refine sampler steps           (production: 3)
+    int qblock = 0;   // attention query-block rows     (0 = engine default 4096)
+    int tile_w = 16;  // decode tile width, latent cols (production: 16 -> 2 W-tiles)
+    int chunk  = 0;   // temporal decode kept frames/chunk (0 = 16 / LTX_TWIN_CHUNK)
+    int carry  = 0;   // temporal decode carry frames   (0 = 17 / LTX_TWIN_CARRY)
+    int res    = 1;   // output resolution scale (1 = 768x512 native; 2 = 1536x1024 EXPERIMENTAL)
+};
+
+// Production sigma tables (ManualSigmas — production-verified, bit-exact at the
+// production step counts).
+static const float SIG_BASE_TABLE[9] = {1.0f, 0.99375f, 0.9875f, 0.98125f, 0.975f,
+                                        0.909375f, 0.725f, 0.421875f, 0.0f};
+static const float SIG_REF_TABLE[4]  = {0.8025f, 0.6332f, 0.3425f, 0.0f};
+
+// Piecewise-linear resample of a production sigma table to steps+1 points.
+// steps == tn-1 reproduces the table EXACTLY (the default path stays byte-identical);
+// any other count walks the same curve at new points (monotone table[0] -> 0).
+inline void build_sigmas(const float* table, int tn, int steps, std::vector<float>& out) {
+    out.assign((size_t)steps + 1, 0.0f);
+    for (int j = 0; j <= steps; j++) {
+        const double pos = (double)j * (double)(tn - 1) / (double)(steps > 0 ? steps : 1);
+        const int i0 = (int)std::floor(pos);
+        const double frac = pos - (double)i0;
+        out[j] = (i0 >= tn - 1) ? table[tn - 1]
+                                : (float)(table[i0] * (1.0 - frac) + table[i0 + 1] * frac);
+    }
+}
+
+// Decode W-tiling layout: tiles of TW latent cols with OVL cols of feather overlap
+// between neighbours. Production (W=24, TW=16, OVL=2) -> K=2, [0:16)+[14:24) —
+// exactly the hardcoded TW1/TW2 pair this generalizes (any tile width works).
+struct TileLayout { int K = 0; int start[64] = {0}; int width[64] = {0}; };
+inline bool tile_layout(size_t W, int TW, int OVL, TileLayout& out) {
+    if (TW <= OVL || W == 0) return false;
+    const int stride = TW - OVL;
+    const int K = (TW >= (int)W) ? 1 : (int)((W - (size_t)OVL + (size_t)stride - 1) / (size_t)stride);
+    if (K < 1 || K > 64) return false;
+    out.K = K;
+    for (int i = 0; i < K; i++) {
+        out.start[i] = i * stride;
+        const size_t rem = W - (size_t)out.start[i];
+        out.width[i] = ((size_t)TW < rem) ? TW : (int)rem;
+    }
+    return true;
+}
+
+// Per-column feather weight for tile i — SHARED by the PHASE 4 K!=2 host blend
+// and --sig-test (so the tested math IS the shipped math): 1.0 in the tile
+// interior; linear ramp up from this tile's start while the previous tile still
+// covers the column; linear ramp down toward this tile's end while the next tile
+// already covers it. Same crossfade direction as the production GPU kernel
+// (k_tile_blend_w: m1=(W1-w)/feather fades tile0 out, m2=(w-seam+1)/feather fades
+// tile1 in). Callers accumulate a per-column total and divide — normalization keeps
+// the blend brightness-preserving even where >2 tiles share a column (TW<4).
+inline float tile_blend_weight(const TileLayout& tl, int i, size_t gx, size_t feather) {
+    const size_t OWk = (size_t)tl.width[i] * 32, x0 = (size_t)tl.start[i] * 32;
+    float wgt = 1.0f;
+    if (i > 0) {
+        const size_t pend = (size_t)tl.start[i - 1] * 32 + (size_t)tl.width[i - 1] * 32;
+        if (gx < pend) {
+            const float r = (float)(gx - x0) / (float)feather;
+            if (r < wgt) wgt = r;
+        }
+    }
+    if ((size_t)i + 1 < (size_t)tl.K && gx >= (size_t)tl.start[i + 1] * 32) {
+        const float r = (float)(x0 + OWk - gx) / (float)feather;
+        if (r < wgt) wgt = r;
+    }
+    return wgt;
+}
+
+// Dispatch-time validation: plain refusals BEFORE any GPU work (never silent clamps).
+inline bool knobs_validate(const GenKnobs& k, std::string& err) {
+    if (k.steps   < 1) { err = "steps must be >= 1"; return false; }
+    if (k.refine  < 1) { err = "refine steps must be >= 1"; return false; }
+    if (k.qblock  < 0) { err = "attention block must be >= 0 (0 = engine default)"; return false; }
+    if (k.tile_w < 0 || (k.tile_w > 0 && k.tile_w <= 2)) { err = "tile width must be 0 (default) or >= 3 latent cols (2 = the feather overlap)"; return false; }
+    if (k.chunk < 0 || k.carry < 0) { err = "decode chunk/carry must be >= 0 (0 = default)"; return false; }
+    if (k.res    < 1) { err = "resolution scale must be >= 1"; return false; }
+    return true;
+}
+
+// --sig-test: CPU-only proof of the knob math (no models, no GPU):
+//  1. production step counts reproduce both sigma tables bit-exactly
+//  2. any other step count: right size, monotone non-increasing, table[0] -> 0
+//  3. tile layout: production W=24/TW=16 -> K=2 [0:16)+[14:24); coverage at res-2/odd/extreme
+int sig_test_cmd() {
+    int fails = 0;
+    std::vector<float> v;
+    build_sigmas(SIG_BASE_TABLE, 9, 8, v);
+    for (int i = 0; i < 9; i++)
+        if (v[i] != SIG_BASE_TABLE[i]) { fails++; std::printf("FAIL sig_base[%d]: %g != %g\n", i, v[i], SIG_BASE_TABLE[i]); }
+    build_sigmas(SIG_REF_TABLE, 4, 3, v);
+    for (int i = 0; i < 4; i++)
+        if (v[i] != SIG_REF_TABLE[i]) { fails++; std::printf("FAIL sig_ref[%d]: %g != %g\n", i, v[i], SIG_REF_TABLE[i]); }
+    const int counts[] = {1, 2, 3, 4, 5, 6, 7, 10, 12, 16, 24, 32};
+    for (int s : counts) {
+        build_sigmas(SIG_BASE_TABLE, 9, s, v);
+        if (v.size() != (size_t)s + 1) { fails++; std::printf("FAIL base steps=%d size\n", s); continue; }
+        if (v[0] != SIG_BASE_TABLE[0] || v[s] != 0.0f) { fails++; std::printf("FAIL base steps=%d endpoints %g/%g\n", s, v[0], v[s]); }
+        for (int i = 0; i < s; i++)
+            if (!(v[i] >= v[i + 1]) || v[i + 1] < 0.0f) { fails++; std::printf("FAIL base steps=%d monotone at %d (%g -> %g)\n", s, i, v[i], v[i + 1]); break; }
+        build_sigmas(SIG_REF_TABLE, 4, s, v);
+        if (v.size() != (size_t)s + 1 || v[0] != SIG_REF_TABLE[0] || v[s] != 0.0f) { fails++; std::printf("FAIL ref steps=%d shape/endpoints\n", s); }
+        for (int i = 0; i < s; i++)
+            if (!(v[i] >= v[i + 1])) { fails++; std::printf("FAIL ref steps=%d monotone at %d\n", s, i); break; }
+    }
+    struct TC { size_t W; int tw; int K; int s1; int w1; };
+    const TC tcs[] = {
+        {24, 16, 2, 14, 10},   // production
+        {24, 32, 1,  0,  0},   // single tile (TW >= W)
+        {48, 16, 4, 14, 16},   // res-2 native width
+        {30, 16, 2, 14, 16},   // odd width
+        {24,  3, 22, 1,  3},   // extreme small tiles
+    };
+    for (const TC& t : tcs) {
+        TileLayout tl;
+        if (!tile_layout(t.W, t.tw, 2, tl) || tl.K != t.K) { fails++; std::printf("FAIL layout W=%zu TW=%d: K=%d want %d\n", t.W, t.tw, tl.K, t.K); continue; }
+        if (tl.start[0] != 0 || tl.width[0] != ((size_t)t.tw < t.W ? t.tw : (int)t.W))
+            { fails++; std::printf("FAIL layout W=%zu TW=%d tile0 [%d:%d]\n", t.W, t.tw, tl.start[0], tl.start[0] + tl.width[0]); }
+        if (t.K >= 2 && (tl.start[1] != t.s1 || tl.width[1] != t.w1))
+            { fails++; std::printf("FAIL layout W=%zu TW=%d tile1 [%d:%d] want [%d:%d]\n", t.W, t.tw, tl.start[1], tl.start[1] + tl.width[1], t.s1, t.s1 + t.w1); }
+        size_t end = 0;
+        for (int i = 0; i < tl.K; i++) {
+            const size_t e = (size_t)tl.start[i] + (size_t)tl.width[i];
+            if (e > end) end = e;
+        }
+        if (end != t.W) { fails++; std::printf("FAIL layout W=%zu TW=%d coverage end %zu != %zu\n", t.W, t.tw, end, t.W); }
+        // Blend-weight invariants — the SAME helper PHASE 4's K!=2 path uses:
+        // every weight in [0,1]; every column covered with total >= 1 (so the
+        // w/wsum normalization is brightness-preserving); single-tile columns
+        // carry exactly 1 (a K==1 layout is therefore a plain copy).
+        std::vector<float> wsum(t.W * 32, 0.0f);
+        std::vector<int> cov(t.W * 32, 0);
+        bool wfail = false;
+        for (int i = 0; i < tl.K && !wfail; i++)
+            for (size_t x = 0; x < (size_t)tl.width[i] * 32; x++) {
+                const size_t gx = (size_t)tl.start[i] * 32 + x;
+                const float w = tile_blend_weight(tl, i, gx, 64);
+                if (w < 0.0f || w > 1.0f) { fails++; std::printf("FAIL blend W=%zu TW=%d tile %d col %zu: w=%g\n", t.W, t.tw, i, x, w); wfail = true; break; }
+                wsum[gx] += w; cov[gx]++;
+            }
+        if (!wfail)
+            for (size_t gx = 0; gx < t.W * 32; gx++) {
+                if (!(wsum[gx] >= 1.0f - 1e-6f)) { fails++; std::printf("FAIL blend W=%zu TW=%d col %zu: total %g < 1 (uncovered?)\n", t.W, t.tw, gx, wsum[gx]); break; }
+                if (cov[gx] == 1 && std::fabs(wsum[gx] - 1.0f) > 1e-6f) { fails++; std::printf("FAIL blend W=%zu TW=%d col %zu: single-tile total %g != 1\n", t.W, t.tw, gx, wsum[gx]); break; }
+            }
+    }
+    std::printf("SIG_TEST: %s (%d fails)\n", fails ? "FAIL" : "PASS", fails);
+    return fails ? 1 : 0;
+}
+
+// Second video for single-clip audio-driven renders: the same picture with the
+// ORIGINAL source audio instead of the VAE-decoded track. Both streams start at
+// t=0, so sync is exact by construction; apad pads the source when it is shorter
+// than the video, -shortest trims it when longer. Warn-only: the primary video
+// is already complete when this runs.
+static void orig_mux_single(const std::string& ff, const std::string& video_in,
+                            const std::string& audio_src, const std::string& video_out) {
+    if (ff.empty() || audio_src.empty()) return;
+    const std::string cmd = "\"" + ff + "\" -y -loglevel error"
+        " -i \"" + video_in + "\" -i \"" + audio_src + "\""
+        " -map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a 192k"
+        " -af apad -shortest \"" + video_out + "\"";
+    std::error_code ec;
+    if (ltx_run_process(cmd) == 0 && std::filesystem::exists(video_out))
+        std::printf("orig-audio: %s -> %s (%lld bytes)\n", audio_src.c_str(), video_out.c_str(),
+                    (long long)std::filesystem::file_size(video_out, ec));
+    else
+        std::printf("orig-audio: WARNING - mux failed - %s not produced\n", video_out.c_str());
+}
+
 int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
                  const std::string& prompt_file, const std::string& out_dir,
                  const std::string& gguf_path, const std::string& ups_st,
                  const std::string& vae_st, const std::string& aud_st,
                  const std::string& lora = "", int seed = 42, double duration = 5.0,
-                 const std::vector<std::string>& img_args = {}) {
+                 const std::vector<std::string>& img_args = {},
+                 const std::string& video_path = "", float video_strength = 1.0f,
+                 const std::string& audio_path = "", EncodedContext* pre_enc = nullptr,
+                 const GenKnobs& kn_in = {}, const std::string& orig_audio = "") {
     using namespace ltx_strata;
+    // Verified floor: 1 s clips exhaust the DiT scratch arena in the block forward
+    // (ERR_ARENA_EXHAUSTED at Tv=384); D=2 (Tv=672) verified working. Refuse HERE —
+    // before the ~2.4 min text-encoder load — with a plain message.
+    if (duration < 2.0) {
+        std::printf("generate: duration %.2f s is below the verified 2 s floor - 1 s clips exhaust the DiT scratch arena (Tv=384); D=2 works\n", duration);
+        return 1;
+    }
+    // Effective knobs: explicit values win; 0 = "default" (chunk/carry fall back to
+    // the LTX_TWIN_* env vars, then production). Dispatch validates user input up
+    // front; the fallbacks here keep internal callers (full mode) safe.
+    GenKnobs k = kn_in;
+    if (k.chunk <= 0) { const char* e = std::getenv("LTX_TWIN_CHUNK"); k.chunk = (e && std::atoi(e) > 0) ? std::atoi(e) : 16; }
+    if (k.carry <= 0) { const char* e = std::getenv("LTX_TWIN_CARRY"); k.carry = (e && std::atoi(e) > 0) ? std::atoi(e) : 17; }
+    if (k.tile_w < 3) k.tile_w = 16;
+    if (k.qblock < 0) k.qblock = 0;
+    if (k.res < 1) k.res = 1;
+    if (k.steps < 1) k.steps = 8;
+    if (k.refine < 1) k.refine = 3;
+    std::printf("generate: knobs steps=%d refine=%d qblock=%d tile_w=%d chunk=%d carry=%d res=%d\n",
+                k.steps, k.refine, k.qblock, k.tile_w, k.chunk, k.carry, k.res);
+    if (k.res > 1)
+        std::printf("generate: WARNING - res scale %d (%dx%d output) is EXPERIMENTAL: only 768x512 is parity-verified; if it errors it errors\n",
+                    k.res, 768 * k.res, 512 * k.res);
     const auto t_start = std::chrono::steady_clock::now();
     auto mins = [&]() {
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() / 60.0;
     };
     std::filesystem::create_directories(out_dir);
 
-    // ---- VRAM preflight: fail BEFORE any compute when this duration's peak
-    // scratch cannot fit. PHASE 4 decode is now TEMPORALLY CHUNKED (window-bounded
-    // arenas), so it no longer scales with duration; the binding constraint at long
-    // durations is PHASE 3 refine (attention scores ~ Tv^2 + the ada_v expansion).
-    // Geometry re-derived here (mirrors the block after PHASE 0) so the check
-    // runs before the 2.3-min encoder. Refine side counts refine-only scratch
-    // (base scratch is freed before refine allocates) INCLUDING ada_v = 14*Tv*VD*2.
-    {
-        auto peak_for = [](int D) -> double {
-            const size_t FB = 3ull * (size_t)D + 1;       // base latent frames
-            const size_t TvB = FB * 8 * 12, TvR = FB * 16 * 24;
-            // refine scratch: scores+probs are QUERY-BLOCKED = qblk*TvR*6 (qblk=min(QBLOCK,TvR),
-            // not TvR^2*6), work = TvR*65536, ada_v = 14*Tv*VD*2 = Tv*114688 (VD=4096).
-            // base is freed before refine.
-            const size_t qblkR = LTX_ATTN_QBLOCK < TvR ? LTX_ATTN_QBLOCK : TvR;
-            const double refine_side = (double)qblkR * TvR * 6.0
-                                     + (double)TvR * (65536.0 + 114688.0);
-            // PHASE 4 video decode is window-bounded (matches the chunked decode):
-            const size_t CARRY = 17, CHUNK_LAT = 16, TWIN = CHUNK_LAT + 2 * CARRY;
-            const size_t maxact_w = vae_max_act_numel(TWIN, 16, 16);  // window arena, tile W=16
-            const size_t Tout_w = 8 * TWIN - 7;
-            const size_t NWC = 3ull * Tout_w * 512 * 768;
-            const double video_window = (double)maxact_w * 6.0          // act/act2/act3 bf16
-                                  + 268435456.0 * 2.0                   // col arena
-                                  + 4096.0 * 1024.0 * 27.0 * 2.0        // weight-tile arena
-                                  + (double)NWC * 4.0                   // window blend f32
-                                  + (double)(3ull * Tout_w * 512 * 512 * 2 + 3ull * Tout_w * 512 * 320 * 2);
-            const size_t Ta = 25ull * (size_t)D + 1;
-            const double audio = (double)audio_vae_max_act_numel(Ta, 16) * 6.0  // co-resident
-                               + (double)audio_vae_max_col_numel(Ta) * 2.0;
-            const double phase4 = video_window + audio;
-            double peak = refine_side > phase4 ? refine_side : phase4;
-            return peak + 1.5e9;   // + weights/latents/PE/CUDA context
-        };
-        int Dv = (int)lround(duration);
-        if (Dv < 1) Dv = 1;
-        if (Dv > 30) Dv = 30;
-        cudaFree(0);   // ensure a CUDA context exists
-        size_t freeb = 0, totalb = 0;
-        if (cudaMemGetInfo(&freeb, &totalb) == cudaSuccess) {
-            const double budget = (double)freeb - 3.0e8;   // 300 MB headroom
-            const double need = peak_for(Dv);
-            if (need > budget) {
-                int best = 0;
-                for (int d = Dv; d >= 1; d--)
-                    if (peak_for(d) <= budget) { best = d; break; }
-                std::printf("generate: VRAM preflight FAIL - duration %d s needs ~%.1f GB peak scratch, but only %.1f GB of %.1f GB is free.\n",
-                            Dv, need / 1e9, freeb / 1e9, totalb / 1e9);
-                if (best > 0)
-                    std::printf("generate: max duration that fits right now: %d s. Decode is temporally chunked and refine attention is query-blocked; 30 s needs ~%.1f GB peak - close other GPU apps to fit it.\n", best, peak_for(30) / 1e9);
-                else
-                    std::printf("generate: even 1 s does not fit - close other GPU apps and retry.\n");
-                return 1;
-            }
-        }
-    }
-
-    // ---- prompt ----
+    // ---- prompt (read BEFORE the preflight: a typo'd path must refuse
+    // instantly, without spinning up a CUDA context) ----
     std::string prompt;
     {
         FILE* f = std::fopen(prompt_file.c_str(), "rb");
@@ -4624,10 +5026,68 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
     }
     std::printf("generate: prompt %zu bytes, seed %d, out %s\n", prompt.size(), seed, out_dir.c_str());
 
+    // ---- VRAM preflight: WARNING ONLY, never refuses. The owner runs uncapped
+    // durations ("if it errors it errors") - a real OOM surfaces from the allocator.
+    // PHASE 4 decode is TEMPORALLY CHUNKED (window-bounded arenas) and spatially
+    // TILED (knob), so both scale with the knobs, not just the duration. Geometry
+    // re-derived here (mirrors the block after PHASE 0) so the check runs before
+    // the 2.3-min encoder. Refine side counts refine-only scratch (base scratch is
+    // freed before refine allocates) INCLUDING ada_v = 14*Tv*VD*2.
+    {
+        auto peak_for = [&](int D) -> double {
+            const size_t S = (size_t)k.res;
+            const size_t FB = 3ull * (size_t)D + 1;       // base latent frames
+            const size_t TvB = FB * 8 * S * 12 * S, TvR = FB * 16 * S * 24 * S;
+            // refine scratch: scores+probs are QUERY-BLOCKED = qblk*TvR*6 (qblk = the
+            // knob or the engine default, capped at TvR), work = TvR*65536,
+            // ada_v = 14*Tv*VD*2 = Tv*114688 (VD=4096). base is freed before refine.
+            const size_t qblk_want = k.qblock > 0 ? (size_t)k.qblock : LTX_ATTN_QBLOCK;
+            const size_t qblkR = qblk_want < TvR ? qblk_want : TvR;
+            const double refine_side = (double)qblkR * TvR * 6.0
+                                     + (double)TvR * (65536.0 + 114688.0);
+            // PHASE 4 video decode: window-bounded chunks x spatial tiles (knobs):
+            const size_t TWIN = (size_t)k.chunk + 2 * (size_t)k.carry;
+            TileLayout tl;
+            tile_layout(24ull * S, k.tile_w, 2, tl);      // refine latent W = 24 cols native
+            const size_t Hout = 512 * S, Wout = 768 * S;
+            const size_t maxact_w = vae_max_act_numel(TWIN, 16 * S, (size_t)k.tile_w);
+            const size_t Tout_w = 8 * TWIN - 7;
+            const size_t NWC = 3ull * Tout_w * Hout * Wout;
+            size_t out_px = 0;
+            for (int i = 0; i < tl.K; i++) out_px += (size_t)tl.width[i] * 32;
+            const double video_window = (double)maxact_w * 6.0          // act/act2/act3 bf16
+                                  + 268435456.0 * 2.0                   // col arena (frame-batched)
+                                  + 4096.0 * 1024.0 * 27.0 * 2.0        // weight-tile arena
+                                  + (tl.K == 2 ? (double)NWC * 4.0 : 0.0) // window blend f32 (2-tile kernel)
+                                  + (double)(3ull * Tout_w * Hout * out_px * 2);
+            const size_t Ta = 25ull * (size_t)D + 1;
+            const double audio = (double)audio_vae_max_act_numel(Ta, 16) * 6.0  // co-resident
+                               + (double)audio_vae_max_col_numel(Ta) * 2.0;
+            const double phase4 = video_window + audio;
+            double peak = refine_side > phase4 ? refine_side : phase4;
+            return peak + 1.5e9;   // + weights/latents/PE/CUDA context
+        };
+        int Dv = (int)lround(duration);
+        if (Dv < 1) Dv = 1;
+        cudaFree(0);   // ensure a CUDA context exists
+        size_t freeb = 0, totalb = 0;
+        if (cudaMemGetInfo(&freeb, &totalb) == cudaSuccess) {
+            const double budget = (double)freeb - 3.0e8;   // 300 MB headroom
+            const double need = peak_for(Dv);
+            if (need > budget)
+                std::printf("generate: WARNING - duration %d s needs ~%.1f GB peak scratch but only %.1f GB of %.1f GB is free. Attempting anyway; if it truly does not fit the allocator will error (no duration cap).\n",
+                            Dv, need / 1e9, freeb / 1e9, totalb / 1e9);
+        }
+    }
+
     // ================= PHASE 0: text encoder =================
+    // Full-music-video mode hands in a pre-encoded context: the ~2.3-min prompt
+    // encode runs ONCE for the whole pipeline instead of once per segment.
     EncodedContext enc;
     std::string err;
-    if (!encode_prompt_to_context(gemma3_st, textproj_st, prompt, false, enc, &err, 1024)) {
+    if (pre_enc) {
+        enc = *pre_enc;
+    } else if (!encode_prompt_to_context(gemma3_st, textproj_st, prompt, false, enc, &err, 1024)) {
         std::printf("generate: PHASE 0 encode FAIL: %s\n", err.c_str());
         return 1;
     }
@@ -4658,18 +5118,17 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
     //   T16 = mel*160 (16 kHz) ; F48 = T16/80 ; T48 = 3*T16 (48 kHz)
     int D = (int)std::lround(duration);
     if (D < 1) D = 1;
-    if (D > 30) D = 30;
     if ((double)D != duration)
         std::printf("generate: duration %.2f s -> %d s (integer seconds; frames = 24*s+1)\n", duration, D);
     const int FPS = 24;
-    const int FB = 3 * D + 1, HB = 8, WB = 12;           // base latent (384x256 px)
+    const int FB = 3 * D + 1, HB = 8 * k.res, WB = 12 * k.res;  // base latent (384x256 px at res 1)
     const size_t frames_n = (size_t)(FPS * D + 1);
     const size_t TvB = (size_t)FB * HB * WB;
     const size_t Ta = (size_t)(25 * D + 1);
     const size_t NVB = 128 * TvB;
     const size_t NA = 8 * Ta * 16;
     const size_t NPB = NVB + NA;
-    const int FR = FB, HR = 16, WR = 24;                 // refine latent (x2 spatial)
+    const int FR = FB, HR = 16 * k.res, WR = 24 * k.res;         // refine latent (x2 spatial)
     const size_t TvR = (size_t)FR * HR * WR;
     const size_t NVR = 128 * TvR;
     const size_t NPR = NVR + NA;
@@ -4677,15 +5136,17 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
     const size_t T16 = mel_frames * 160;
     const size_t F48 = T16 / 80;
     const size_t T48 = T16 * 3;
-    std::printf("generate: duration %d s -> %zu frames @ %d fps | latent %dx%dx%d -> refine %dx%dx%d | Ta=%zu mel=%zu\n",
-                D, frames_n, FPS, FB, HB, WB, FR, HR, WR, Ta, mel_frames);
+    std::printf("generate: duration %d s -> %zu frames @ %d fps | latent %dx%dx%d -> refine %dx%dx%d | Ta=%zu mel=%zu | output %dx%d\n",
+                D, frames_n, FPS, FB, HB, WB, FR, HR, WR, Ta, mel_frames, (int)(WR * 32), (int)(HR * 32));
     // DiT consumes CONNECTOR output: register-padded to 1024 rows, rms-normed
     // (per-row RMS=1) — dump5d's v_context/a_context ARE this tensor.
     const size_t S_ctx = 1024;
     const size_t Tp_v = S_ctx, Tp_a = S_ctx;
-    const float sig_base[9] = {1.0f, 0.99375f, 0.9875f, 0.98125f, 0.975f,
-                               0.909375f, 0.725f, 0.421875f, 0.0f};
-    const float sig_ref[4] = {0.8025f, 0.6332f, 0.3425f, 0.0f};
+    // Sigma schedules: production step counts reproduce the tables bit-exactly;
+    // knob counts resample the same curve (build_sigmas, proven by --sig-test).
+    std::vector<float> sig_base, sig_ref;
+    build_sigmas(SIG_BASE_TABLE, 9, k.steps, sig_base);
+    build_sigmas(SIG_REF_TABLE, 4, k.refine, sig_ref);
     const float s0 = sig_ref[0], om = 1.0f - sig_ref[0];
 
     // ---- position embeddings from geometry (pe_build verified on the refine
@@ -4890,8 +5351,7 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
     // each pinned latent frame every step = KSamplerX0Inpaint parity (noise_mask ->
     // denoise_mask: x = x*mask + latent_image*(1-mask), out likewise; mask = 1-strength).
     // Multiple slots stack: same-position pins blend in slot order (later wins).
-    struct ImgPin { size_t lidx = 0; float mask = 0.f; std::vector<float> encB, encR; };
-    std::vector<ImgPin> img_pins;
+    std::vector<ImgPin> img_pins;   // ImgPin is file-scope (shared with video_conditioning_pl)
     if (!img_args.empty()) {
         if (img_args.size() % 3 != 0) {
             std::printf("generate: image args must be triples (path strength pos), got %zu\n", img_args.size());
@@ -4983,6 +5443,20 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
         std::printf("generate: I2V encode OK: %zu pin(s), base latent %zux%zu, refine %zux%zu (%.1f min)\n",
                     img_pins.size(), (size_t)HB, (size_t)WB, HBx, WBx, mins());
     }
+    // ---- V2V conditioning: video pins are appended AFTER image pins, so on shared latent
+    // frames the later (video) blend wins -- "video overrides images" via later-wins stacking.
+    // Plain refusal if the source can't be decoded (never silently falls back to T2V). ----
+    if (!video_path.empty() &&
+        !video_conditioning_pl(video_path, out_dir, (size_t)FB, (size_t)HB, (size_t)WB,
+                               vae_st, video_strength, img_pins))
+        return 1;
+    // ---- A2V audio conditioning: encode source audio -> normalized latent [8,Ta,16] + keep mask.
+    // Pinned into the sampler audio stream every step (KSamplerX0Inpaint parity, mirrors the video
+    // pin blend) so the video is generated FROM the music. Empty (T2V path) when no --audio given.
+    std::vector<float> enc_audio, audio_mask;
+    if (!audio_path.empty() &&
+        !audio_conditioning_pl(audio_path, out_dir, (size_t)Ta, aud_st, enc_audio, audio_mask))
+        return 1;
     // Per-frame denoise mask (production noise_mask parity): 1.0 = free (fully denoised),
     // pin.mask = 1-strength on pinned frames. It multiplies into the timestep (process_timestep,
     // model_base.py:1305-1312) so a pinned frame is projected at t=(1-strength)*sigma -- the clean
@@ -4994,9 +5468,9 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
     const bool pf_ts = !img_pins.empty();   // per-frame timestep only when image conditioning exists
 
     // ================= PHASE 1: base sampler (8 steps) =================
-    std::printf("generate: PHASE 1 base sampler, 8 steps, Tv=%zu (%.1f min)\n", TvB, mins());
+    std::printf("generate: PHASE 1 base sampler, %d steps, Tv=%zu (%.1f min)\n", k.steps, TvB, mins());
     DitModelScratch scm;
-    if (dit_model_scratch_alloc(TvB, Ta, Tp_v, Tp_a, scm) != ErrorCode::OK) { std::printf("generate: base scratch FAIL\n"); return 1; }
+    if (dit_model_scratch_alloc(TvB, Ta, Tp_v, Tp_a, scm, (size_t)k.qblock) != ErrorCode::OK) { std::printf("generate: base scratch FAIL\n"); return 1; }
     uint16_t *tok_v = nullptr, *tok_a = nullptr, *stg = nullptr, *out_v = nullptr, *mod_v = nullptr,
              *out_a = nullptr, *mod_a = nullptr;
     cudaMalloc((void**)&tok_v, TvB * 4096 * 2); cudaMalloc((void**)&stg, TvB * 128 * 2);
@@ -5012,7 +5486,7 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
     std::vector<uint16_t> ev_h(4096), ea_h(2048);
     std::vector<uint16_t> lat_v(NVB), lat_a(NA), vpack(NPB);
     std::vector<uint16_t> ov_h(TvB * 128), oa_h(Ta * 128);
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < k.steps; i++) {
         float t_scaled = sig_base[i] * 1000.0f;
         // Per-frame video timestep (av_model.py:753-770 CompressedTimestep per-frame): pinned frames
         // get t=(1-strength)*sigma, free frames t=sigma. Video embedders (0 v_t, 4 av_sv, 6 av_a2v)
@@ -5040,6 +5514,18 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
                 for (size_t t = 0; t < HW; t++)
                     xp[t] = pin.mask * xp[t] + (1.0f - pin.mask) * ep[t];
             }
+        }
+        // A2V: blend encoded audio into the audio tail (mirrors the video pin; mask 0=keep,1=free).
+        if (!enc_audio.empty()) {
+            for (size_t c = 0; c < 8; c++)
+                for (size_t t = 0; t < Ta; t++) {
+                    const float am = audio_mask[t];
+                    if (am >= 1.0f) continue;
+                    float* xp = x_h.data() + NVB + c * Ta * 16 + t * 16;
+                    const float* ep = enc_audio.data() + c * Ta * 16 + t * 16;
+                    for (size_t f = 0; f < 16; f++)
+                        xp[f] = am * xp[f] + (1.0f - am) * ep[f];
+                }
         }
         for (size_t k = 0; k < NVB; k++) lat_v[k] = ltx::f32_to_bf16_rne(x_h[k]);
         for (size_t k = 0; k < NA; k++) lat_a[k] = ltx::f32_to_bf16_rne(x_h[NVB + k]);
@@ -5081,10 +5567,22 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
                     op[t] = pin.mask * op[t] + (1.0f - pin.mask) * ep[t];
             }
         }
+        // A2V: pin the audio x0 prediction to the encoded audio too (same blend as the x pass).
+        if (!enc_audio.empty()) {
+            for (size_t c = 0; c < 8; c++)
+                for (size_t t = 0; t < Ta; t++) {
+                    const float am = audio_mask[t];
+                    if (am >= 1.0f) continue;
+                    float* op = x0_h.data() + NVB + c * Ta * 16 + t * 16;
+                    const float* ep = enc_audio.data() + c * Ta * 16 + t * 16;
+                    for (size_t f = 0; f < 16; f++)
+                        op[f] = am * op[f] + (1.0f - am) * ep[f];
+                }
+        }
         cudaMemcpy(d_x0, x0_h.data(), NPB * 4, cudaMemcpyHostToDevice);
         if ((rc = ltx_noise_cuda(d_noise, NPB, seed, (uint64_t)i)) != 0) { std::printf("generate: base step %d noise FAIL rc=%d\n", i + 1, rc); return 1; }
         if ((rc = ltx_rf_step(d_x, d_x0, d_noise, sig_base[i], sig_base[i + 1], 1.0f, 1.0f, NPB)) != 0) { std::printf("generate: base step %d rf_step FAIL rc=%d\n", i + 1, rc); return 1; }
-        std::printf("  base step %d/8 done (%.1f min)\n", i + 1, mins());
+        std::printf("  base step %d/%d done (%.1f min)\n", i + 1, k.steps, mins());
     }
     cudaMemcpy(x_h.data(), d_x, NPB * 4, cudaMemcpyDeviceToHost);
     std::vector<float> x_base = x_h;
@@ -5139,9 +5637,9 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
     cudaFree(d_bv); cudaFree(d_upin); cudaFree(d_upout);
 
     // ================= PHASE 3: refine sampler (3 steps) =================
-    std::printf("generate: PHASE 3 refine sampler, 3 steps, Tv=%zu (%.1f min)\n", TvR, mins());
+    std::printf("generate: PHASE 3 refine sampler, %d steps, Tv=%zu (%.1f min)\n", k.refine, TvR, mins());
     DitModelScratch scm2;
-    if (dit_model_scratch_alloc(TvR, Ta, Tp_v, Tp_a, scm2) != ErrorCode::OK) { std::printf("generate: refine scratch FAIL\n"); return 1; }
+    if (dit_model_scratch_alloc(TvR, Ta, Tp_v, Tp_a, scm2, (size_t)k.qblock) != ErrorCode::OK) { std::printf("generate: refine scratch FAIL\n"); return 1; }
     uint16_t *rtok_v = nullptr, *rtok_a = nullptr, *rstg = nullptr, *rout_v = nullptr, *rmod_v = nullptr,
              *rout_a = nullptr, *rmod_a = nullptr;
     cudaMalloc((void**)&rtok_v, TvR * 4096 * 2); cudaMalloc((void**)&rstg, TvR * 128 * 2);
@@ -5154,7 +5652,7 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
     std::vector<float> rx_h(NPR), rx0_h(NPR);
     std::vector<uint16_t> rlat_v(NVR), rlat_a(NA), rvpack(NPR);
     std::vector<uint16_t> rov_h(TvR * 128), roa_h(Ta * 128);
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < k.refine; i++) {
         float t_scaled = sig_ref[i] * 1000.0f;
         std::vector<float> t_frames(FB);
         for (int f = 0; f < FB; f++) t_frames[f] = t_scaled * mask_v[f];
@@ -5222,7 +5720,7 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
         if ((rc = ltx_noise_cuda(rnoise, NPR, seed, (uint64_t)i)) != 0) { std::printf("generate: refine step %d noise FAIL rc=%d\n", i + 1, rc); return 1; }
         if ((rc = ltx_rf_step(rx, rx0, rnoise, sig_ref[i], sig_ref[i + 1], 1.0f, 1.0f, NPR)) != 0) { std::printf("generate: refine step %d rf_step FAIL rc=%d\n", i + 1, rc); return 1; }
         cudaMemcpy(rx_h.data(), rx, NPR * 4, cudaMemcpyDeviceToHost);
-        std::printf("  refine step %d/3 done (%.1f min)\n", i + 1, mins());
+        std::printf("  refine step %d/%d done (%.1f min)\n", i + 1, k.refine, mins());
     }
 
     // ---- free the sampler side before the decode side (VRAM headroom) ----
@@ -5244,17 +5742,23 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
     size_t Tout = 0, Hout = 0, Wout = 0;
     vae_decode_output_shape(T, H, W, &Tout, &Hout, &Wout);          // 121, 512, 768
     const size_t NW = 3 * Tout * Hout * Wout;
-    const int TW1 = 16, TW2 = 10;                                   // production W tiles [0:16)+[14:24)
-    const size_t OW1 = (size_t)TW1 * 32, OW2 = (size_t)TW2 * 32;
-    const int FEATHER = 64;
-    const size_t SEAM = OW1 - (size_t)FEATHER;
-    std::printf("  latent [1,128,%zu,%zu,%zu] -> [%zu,%zu,%zu] | tiles W %d/%d feather %d\n",
-                T, H, W, Tout, Hout, Wout, TW1, TW2, FEATHER);
+    // ---- spatial W-tiling: production = tiles 16+10 with a 64 px feather seam; the
+    // tile-width knob generalizes to any tile count. K==2 keeps the production GPU
+    // blend kernel, so the DEFAULT path stays byte-identical.
+    const int OVL = 2;                          // feather overlap, latent cols (= 64 px), production
+    TileLayout tl;
+    if (!tile_layout(W, k.tile_w, OVL, tl)) {
+        std::printf("generate: tile width %d invalid for latent W=%zu\n", k.tile_w, W);
+        return 1;
+    }
+    const size_t FEATHER = (size_t)OVL * 32;    // 64 px, production
+    std::printf("  latent [1,128,%zu,%zu,%zu] -> [%zu,%zu,%zu] | %d W-tile(s) width %d feather %zu px\n",
+                T, H, W, Tout, Hout, Wout, tl.K, k.tile_w, FEATHER);
     std::vector<uint16_t> h_lat(NVR);
-    for (size_t k = 0; k < NVR; k++) h_lat[k] = ltx::f32_to_bf16_rne(rx_h[k]);
+    for (size_t kk = 0; kk < NVR; kk++) h_lat[kk] = ltx::f32_to_bf16_rne(rx_h[kk]);
     VaeW vw;
     if (vw.load(vst) != ErrorCode::OK) { std::printf("generate: video vae load FAIL\n"); return 1; }
-    // ---- TEMPORAL CHUNKED DECODE (the long-video fix) ----
+    // ---- TEMPORAL CHUNKED DECODE (the long-video fix) — window from the knobs ----
     // The decoder upsamples time 8x (T -> 8T-7) and DROPS frame 0 at each of its 3
     // depth-to-space stages, so a naive time-chunk is frame-shifted. For a window that
     // starts at latent frame a, window output frame s maps to global output frame 8a+s.
@@ -5263,15 +5767,13 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
     // The first window starts at a=0 (its frame 0 IS global frame 0 -> drop is correct).
     // Arena/col/blend are sized for the WINDOW (not full T) at tile width -> the 721-frame
     // 13.6 GB activation monster becomes a ~50-frame ~5 GB window.
-    size_t CARRY = 17;        // carry latent frames (>= decoder temporal receptive field)
-    size_t CHUNK_LAT = 16;    // kept latent frames per chunk
-    if (const char* e = std::getenv("LTX_TWIN_CARRY")) { int v = std::atoi(e); if (v > 0) CARRY = (size_t)v; }
-    if (const char* e = std::getenv("LTX_TWIN_CHUNK")) { int v = std::atoi(e); if (v > 0) CHUNK_LAT = (size_t)v; }
-    const size_t TWIN = CHUNK_LAT + 2 * CARRY;        // max window latent frames (50)
+    const size_t CARRY = (size_t)k.carry;       // >= decoder temporal receptive field (17 prod)
+    const size_t CHUNK_LAT = (size_t)k.chunk;   // kept latent frames per chunk
+    const size_t TWIN = CHUNK_LAT + 2 * CARRY;        // max window latent frames
     const size_t Tout_w_max = 8 * TWIN - 7;
     std::printf("  temporal chunks: carry=%zu chunk=%zu window<=%zu latent frames\n", CARRY, CHUNK_LAT, TWIN);
 
-    const size_t maxact = vae_max_act_numel(TWIN, H, TW1);   // WINDOW-sized, tile width
+    const size_t maxact = vae_max_act_numel(TWIN, H, (size_t)k.tile_w);   // WINDOW-sized, widest tile
     const size_t col_n = 268435456, vwt_n = 4096ull * 1024 * 27, vbt_n = 8192;
     uint16_t *d_act = nullptr, *d_act2 = nullptr, *d_act3 = nullptr, *d_col = nullptr,
             *d_w = nullptr, *d_b = nullptr, *d_lat = nullptr;
@@ -5285,20 +5787,29 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
     if (sc.bind(d_act, maxact, d_act2, maxact, d_act3, maxact, d_col, col_n, d_w, vwt_n, d_b, vbt_n)
         != ErrorCode::OK) { std::printf("generate: vae bind FAIL\n"); return 1; }
 
-    // window-sized tile buffers (reused across chunks); production W tiles [0:16)+[14:24)
-    std::vector<uint16_t> lat1(128 * TWIN * H * TW1), lat2(128 * TWIN * H * TW2);
-    uint16_t *d_lat1 = nullptr, *d_lat2 = nullptr, *d_out1 = nullptr, *d_out2 = nullptr;
-    float *d_blend = nullptr;
-    const size_t NO1 = 3 * Tout_w_max * Hout * OW1, NO2 = 3 * Tout_w_max * Hout * OW2;
-    const size_t NWC = 3 * Tout_w_max * Hout * Wout;
-    if (cudaMalloc(&d_lat1, lat1.size() * 2) || cudaMalloc(&d_lat2, lat2.size() * 2) ||
-        cudaMalloc(&d_out1, NO1 * 2) || cudaMalloc(&d_out2, NO2 * 2) || cudaMalloc(&d_blend, NWC * 4)) {
-        std::printf("generate: tile alloc FAIL\n"); return 1;
+    // per-tile window buffers (reused across chunks); K==2 default == production [0:16)+[14:24)
+    std::vector<uint16_t*> d_latK((size_t)tl.K, nullptr), d_outK((size_t)tl.K, nullptr);
+    std::vector<std::vector<uint16_t>> latK((size_t)tl.K);
+    std::vector<std::vector<uint16_t>> thK;               // host tile outputs (K != 2 blends only)
+    if (tl.K != 2) thK.resize((size_t)tl.K);
+    for (int i = 0; i < tl.K; i++) {
+        latK[i].assign(128 * TWIN * H * (size_t)tl.width[i], 0);
+        const size_t NOk = 3 * Tout_w_max * Hout * (size_t)tl.width[i] * 32;
+        if (tl.K != 2) thK[i].assign(NOk, 0);
+        if (cudaMalloc(&d_latK[i], latK[i].size() * 2) || cudaMalloc(&d_outK[i], NOk * 2)) {
+            std::printf("generate: tile alloc FAIL (tile %d)\n", i); return 1;
+        }
+    }
+    float *d_blend = nullptr;                    // production 2-tile GPU blend kernel only
+    if (tl.K == 2) {
+        const size_t NWCb = 3 * Tout_w_max * Hout * Wout;
+        if (cudaMalloc(&d_blend, NWCb * 4)) { std::printf("generate: blend alloc FAIL\n"); return 1; }
     }
 
     // global host output [3, Tout, Hout, Wout] f32, assembled from chunk interiors
     std::vector<float> blend(NW, 0.0f);
-    std::vector<float> chunk_blend(NWC);
+    std::vector<float> chunk_blend(3 * Tout_w_max * Hout * Wout);
+    std::vector<float> wsum(Wout, 0.0f);         // K != 2 blend normalization (per global column)
     const size_t SP = Hout * Wout;
     for (size_t t0 = 0; t0 < T; t0 += CHUNK_LAT) {
         const size_t t1 = (t0 + CHUNK_LAT < T) ? t0 + CHUNK_LAT : T;
@@ -5311,24 +5822,68 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
         const size_t g_hi = 8 * t1 - 7;
         const size_t s_lo = g_lo - 8 * a;                       // window-output keep range
         const size_t s_hi = g_hi - 8 * a;
-        // gather window [a,b) into contiguous lat1/lat2 (host), then H2D
-        for (size_t c = 0; c < 128; c++)
-            for (size_t t = 0; t < L; t++)
-                for (size_t h = 0; h < H; h++) {
-                    const size_t src = ((c * T + (a + t)) * H + h) * W;
-                    const size_t d1 = ((c * L + t) * H + h) * TW1;
-                    const size_t d2 = ((c * L + t) * H + h) * TW2;
-                    for (size_t w = 0; w < (size_t)TW1; w++) lat1[d1 + w] = h_lat[src + w];
-                    for (size_t w = 0; w < (size_t)TW2; w++) lat2[d2 + w] = h_lat[src + 14 + w];
+        // gather window [a,b) into the per-tile contiguous buffers (host), then H2D
+        for (int i = 0; i < tl.K; i++) {
+            const size_t st = (size_t)tl.start[i], wdt = (size_t)tl.width[i];
+            for (size_t c = 0; c < 128; c++)
+                for (size_t t = 0; t < L; t++)
+                    for (size_t h = 0; h < H; h++) {
+                        const uint16_t* src = h_lat.data() + ((c * T + (a + t)) * H + h) * W + st;
+                        uint16_t* dst = latK[i].data() + ((c * L + t) * H + h) * wdt;
+                        for (size_t w = 0; w < wdt; w++) dst[w] = src[w];
+                    }
+            cudaMemcpy(d_latK[i], latK[i].data(), 128 * L * H * wdt * 2, cudaMemcpyHostToDevice);
+        }
+        for (int i = 0; i < tl.K; i++) {
+            if (vae_video_decode(vw, sc, d_latK[i], L, H, tl.width[i], d_outK[i]) != ErrorCode::OK) {
+                std::printf("generate: chunk %zu tile %d decode FAIL\n", t0, i); return 1;
+            }
+        }
+        if (tl.K == 2) {
+            // production path: GPU feather blend of the two tiles (byte-identical default)
+            const size_t OW1 = (size_t)tl.width[0] * 32, OW2 = (size_t)tl.width[1] * 32;
+            const size_t SEAM = OW1 - FEATHER;
+            const size_t NWC_c = 3 * Tout_w * Hout * Wout;
+            tile_blend_w_gpu(d_outK[0], d_outK[1], d_blend, NWC_c, Wout, OW1, OW2, SEAM, FEATHER);
+            if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("generate: chunk %zu tile blend FAIL\n", t0); return 1; }
+            cudaMemcpy(chunk_blend.data(), d_blend, NWC_c * 4, cudaMemcpyDeviceToHost);
+        } else {
+            // K != 2 (tile-width knob off the production 16, or res=2's 4-tile
+            // layout): normalized host blend. TWO PASSES: accumulate all tiles'
+            // weights FIRST, then blend with the FINAL per-column totals. (The
+            // original single pass divided by the PARTIAL sum — every earlier tile
+            // contributed w/w = 1.0 instead of w/1.0, superimposing bright ghost
+            // bands over each overlap. Found by the 2026-12-30 res=2 campaign
+            // render: static seams exactly at the K=4 boundaries, latent cols
+            // 16/30/44 = 0.33/0.62/0.92 of the width.)
+            for (size_t f = 0; f < chunk_blend.size(); f++) chunk_blend[f] = 0.0f;
+            for (size_t f = 0; f < wsum.size(); f++) wsum[f] = 0.0f;
+            std::vector<std::vector<float>> wcols((size_t)tl.K);
+            for (int i = 0; i < tl.K; i++) {
+                const size_t OWk = (size_t)tl.width[i] * 32, x0 = (size_t)tl.start[i] * 32;
+                wcols[i].assign(OWk, 1.0f);
+                for (size_t x = 0; x < OWk; x++) {
+                    const size_t gx = x0 + x;
+                    wcols[i][x] = tile_blend_weight(tl, i, gx, FEATHER);
+                    wsum[gx] += wcols[i][x];
                 }
-        cudaMemcpy(d_lat1, lat1.data(), 128 * L * H * TW1 * 2, cudaMemcpyHostToDevice);
-        cudaMemcpy(d_lat2, lat2.data(), 128 * L * H * TW2 * 2, cudaMemcpyHostToDevice);
-        if (vae_video_decode(vw, sc, d_lat1, L, H, TW1, d_out1) != ErrorCode::OK) { std::printf("generate: chunk %zu tile1 decode FAIL\n", t0); return 1; }
-        if (vae_video_decode(vw, sc, d_lat2, L, H, TW2, d_out2) != ErrorCode::OK) { std::printf("generate: chunk %zu tile2 decode FAIL\n", t0); return 1; }
-        const size_t NWC_c = 3 * Tout_w * Hout * Wout;
-        tile_blend_w_gpu(d_out1, d_out2, d_blend, NWC_c, Wout, OW1, OW2, SEAM, FEATHER);
-        if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("generate: chunk %zu tile blend FAIL\n", t0); return 1; }
-        cudaMemcpy(chunk_blend.data(), d_blend, NWC_c * 4, cudaMemcpyDeviceToHost);
+            }
+            for (int i = 0; i < tl.K; i++) {
+                const size_t OWk = (size_t)tl.width[i] * 32, x0 = (size_t)tl.start[i] * 32;
+                const size_t nbytes = 3 * Tout_w * Hout * OWk;
+                cudaMemcpy(thK[i].data(), d_outK[i], nbytes * 2, cudaMemcpyDeviceToHost);
+                for (size_t c = 0; c < 3; c++)
+                    for (size_t t = 0; t < Tout_w; t++)
+                        for (size_t h = 0; h < Hout; h++) {
+                            const uint16_t* src = thK[i].data() + ((c * Tout_w + t) * Hout + h) * OWk;
+                            float* dst = chunk_blend.data() + ((c * Tout_w + t) * Hout + h) * Wout + x0;
+                            for (size_t x = 0; x < OWk; x++) {
+                                const float ws = wsum[x0 + x];
+                                dst[x] += (float)ltx::bf16_to_f32_bits(src[x]) * (ws > 0.0f ? wcols[i][x] / ws : 1.0f);
+                            }
+                        }
+            }
+        }
         // assemble interior: chunk_blend [3,Tout_w,Hout,Wout] -> blend [3,Tout,Hout,Wout]
         for (size_t s = s_lo; s < s_hi; s++) {
             const size_t g = 8 * a + s;
@@ -5362,7 +5917,14 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
     }
     // ---- audio: VAE -> vocoder -> BWE -> wav48 ----
     std::vector<uint16_t> h_alat(NA);
-    for (size_t j = 0; j < NA; j++) h_alat[j] = ltx::f32_to_bf16_rne(rx_h[NVR + j]);
+    // A2V: when the source audio was encoded + pinned into the sampler, decode THAT latent
+    // (the exact encode->decode roundtrip of the user's music) instead of the refine output,
+    // so the muxed audio is the source music rather than anything the refine pass drifted.
+    if (!enc_audio.empty()) {
+        for (size_t j = 0; j < NA; j++) h_alat[j] = ltx::f32_to_bf16_rne(enc_audio[j]);
+    } else {
+        for (size_t j = 0; j < NA; j++) h_alat[j] = ltx::f32_to_bf16_rne(rx_h[NVR + j]);
+    }
     SafetensorsFile ast;
     if (ast.open(aud_st) != ErrorCode::OK) { std::printf("generate: audio vae open FAIL\n"); return 1; }
     AudioVaeW aw;
@@ -5476,6 +6038,7 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
         const std::string fwav = out_dir + "/audio.wav";
         const std::string fmp4 = out_dir + "/video.mp4";
         bool done = false;
+        std::string ffs_ok;
         for (const char* ff : cands) {
             const std::string ffs(ff);
             if (ffs != "ffmpeg" && !std::filesystem::exists(ffs)) continue;
@@ -5490,18 +6053,31 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
             if (rc == 0 && std::filesystem::exists(fmp4)) {
                 std::printf("generate: PHASE 5 OK -> %s (%lld bytes)\n", fmp4.c_str(),
                             (long long)std::filesystem::file_size(fmp4));
+                ffs_ok = ffs;
                 done = true;
                 break;
             }
             std::printf("  mux with %s failed (rc=%d), trying next\n", ffs.c_str(), rc);
         }
         if (!done) std::printf("generate: PHASE 5 SKIPPED (no working ffmpeg) - frames.rgb24 + audio.wav kept\n");
+        else {
+            // The mux consumed frames.rgb24 — delete it. A 45 s segment leaves ~1.3 GB
+            // and full music-video mode runs segments back to back; audio.wav is small
+            // and stays for debugging.
+            std::error_code ec;
+            std::filesystem::remove(fframes, ec);
+            // Second video for audio-driven clips: same picture, ORIGINAL source
+            // audio (single segment -> one mux; full mode muxes per segment).
+            if (!orig_audio.empty())
+                orig_mux_single(ffs_ok, fmp4, orig_audio, out_dir + "/video_orig_audio.mp4");
+        }
     }
 
     // ---- cleanup ----
     cudaFree(d_act); cudaFree(d_act2); cudaFree(d_act3); cudaFree(d_col); cudaFree(d_w); cudaFree(d_b);
     cudaFree(d_lat);
-    cudaFree(d_lat1); cudaFree(d_lat2); cudaFree(d_out1); cudaFree(d_out2); cudaFree(d_blend);
+    for (size_t i = 0; i < (size_t)tl.K; i++) { cudaFree(d_latK[i]); cudaFree(d_outK[i]); }
+    cudaFree(d_blend);   // null unless K==2 (cudaFree(nullptr) is a safe no-op)
     cudaFree(a_act); cudaFree(a_act2); cudaFree(a_act3); cudaFree(a_col); cudaFree(a_w); cudaFree(a_b);
     cudaFree(a_lat); cudaFree(a_mel);
     for (int i = 0; i < 16; ++i) cudaFree(hbuf[i]);
@@ -5510,6 +6086,628 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
     lt_destroy_workspace();
     std::printf("generate: DONE in %.1f min -> %s\n", mins(), out_dir.c_str());
     return 0;
+}
+
+// ================= FULL MUSIC VIDEO (A2V multi-segment) =================
+// One source audio -> N segments of ~seg_dur seconds -> generate_cmd per segment
+// (each segment's audio slice goes through the A2V path: encode -> pin -> mux),
+// the last frame of segment i chained into segment i+1 as a "first" pin (the
+// proven I2V-continuation anchor path), then ffmpeg concat. Segments all share
+// identical PHASE-5 encoder settings (h264 crf14 / aac 192k / same resolution),
+// so stream-copy concat is seamless. The prompt is encoded ONCE (pre_enc)
+// instead of ~2.3 min per segment.
+static std::string full_find_ffmpeg() {
+    const char* ffc[] = {
+        "J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\.venv\\Lib\\site-packages\\imageio_ffmpeg\\binaries\\ffmpeg-win-x86_64-v9.0.2.exe",
+        "ffmpeg",
+    };
+    for (const char* c : ffc) {
+        std::string ff = c;
+        if (ff != "ffmpeg" && !std::filesystem::exists(ff)) continue;
+        return ff;
+    }
+    return "";
+}
+
+// Canonical 44-byte-header 16 kHz mono s16le writer (same layout the engine's
+// own audio.wav writer emits; trivially decoded by ffmpeg).
+static bool full_write_wav16(const std::string& path, const int16_t* pcm, size_t n) {
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    const uint32_t datasz = (uint32_t)(n * 2);
+    uint8_t hdr[44];
+    auto u32 = [](uint8_t* p, uint32_t v) {
+        p[0] = (uint8_t)(v & 255); p[1] = (uint8_t)((v >> 8) & 255);
+        p[2] = (uint8_t)((v >> 16) & 255); p[3] = (uint8_t)((v >> 24) & 255);
+    };
+    const uint16_t one = 1, ch = 1, bl = 2, bits = 16;
+    std::memcpy(hdr, "RIFF", 4);            u32(hdr + 4, 36 + datasz);
+    std::memcpy(hdr + 8, "WAVE", 4);
+    std::memcpy(hdr + 12, "fmt ", 4);       u32(hdr + 16, 16);
+    std::memcpy(hdr + 20, &one, 2);         std::memcpy(hdr + 22, &ch, 2);
+    u32(hdr + 24, 16000);                   u32(hdr + 28, 32000);
+    std::memcpy(hdr + 32, &bl, 2);          std::memcpy(hdr + 34, &bits, 2);
+    std::memcpy(hdr + 36, "data", 4);       u32(hdr + 40, datasz);
+    const bool ok = std::fwrite(hdr, 1, 44, f) == 44 && std::fwrite(pcm, 2, n, f) == n;
+    std::fclose(f);
+    return ok;
+}
+
+// Reads 16-bit PCM out of a wav by walking chunks (extra chunks like LIST don't
+// break it). We only ever produce/read our own 16k-mono-s16le slices.
+static bool full_read_wav16(const std::string& path, std::vector<int16_t>& out) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    char id[4]; uint32_t sz;
+    const auto rd = [&](void* p, size_t n) { return std::fread(p, 1, n, f) == n; };
+    bool ok = false;
+    if (rd(id, 4) && std::memcmp(id, "RIFF", 4) == 0 && rd(&sz, 4) &&
+        rd(id, 4) && std::memcmp(id, "WAVE", 4) == 0) {
+        while (rd(id, 4) && rd(&sz, 4)) {
+            if (std::memcmp(id, "data", 4) == 0) {
+                out.resize(sz / 2);
+                ok = sz == 0 || std::fread(out.data(), 1, sz, f) == sz;
+                break;
+            }
+            std::fseek(f, (long)(sz + (sz & 1)), SEEK_CUR);
+        }
+    }
+    std::fclose(f);
+    return ok;
+}
+
+struct FullSeg { std::string wav, dir, mp4; double seconds = 0; size_t samples = 0; };
+
+// Decode source audio -> 16 kHz mono s16le wav -> slice into whole-second
+// segments of seg_dur (llround'ed, so every full segment is sample-exact: the
+// engine's Ta=25D+1 audio geometry matches the slice with no tail and no trim).
+// Only the LAST segment can be fractional (end-of-song remainder); the engine
+// rounds it to nearest, so at most ~0.5 s of music can drop at the very end.
+static bool full_split_audio(const std::string& ff, const std::string& audio_path,
+                             const std::string& out_dir, double seg_dur,
+                             std::vector<FullSeg>& segs, double& total_sec) {
+    const std::string src = out_dir + "\\full_src.wav";
+    const std::string cmd = "\"" + ff + "\" -hide_banner -loglevel error -y -i \"" +
+        audio_path + "\" -ar 16000 -ac 1 -c:a pcm_s16le \"" + src + "\"";
+    if (ltx_run_process(cmd) != 0) {
+        std::printf("full: audio decode FAIL (%s)\n", audio_path.c_str());
+        return false;
+    }
+    std::vector<int16_t> pcm;
+    if (!full_read_wav16(src, pcm) || pcm.empty()) {
+        std::printf("full: cannot read decoded wav\n");
+        return false;
+    }
+    const long long per_ll = std::llround(seg_dur) * 16000;
+    if (per_ll < 32000) {
+        std::printf("full: segment duration must be >= 2 s (got %f) - 1 s clips exhaust the DiT arena at render time\n", seg_dur);
+        return false;
+    }
+    const size_t per = (size_t)per_ll, total = pcm.size();
+    total_sec = (double)total / 16000.0;
+    std::filesystem::create_directories(out_dir + "\\segments");
+    for (size_t s0 = 0; s0 < total; s0 += per) {
+        const size_t s1 = std::min(s0 + per, total);
+        FullSeg g;
+        g.samples = s1 - s0;
+        g.seconds = (double)g.samples / 16000.0;
+        char nm[64];
+        snprintf(nm, sizeof(nm), "seg_%03zu", segs.size());
+        g.dir = out_dir + "\\segments\\" + nm;
+        std::filesystem::create_directories(g.dir);
+        g.wav = g.dir + "\\audio_src.wav";
+        if (!full_write_wav16(g.wav, pcm.data() + s0, g.samples)) {
+            std::printf("full: segment wav write FAIL\n");
+            return false;
+        }
+        g.mp4 = g.dir + "\\video.mp4";
+        segs.push_back(g);
+    }
+    std::printf("full: %.2f s audio -> %zu segment(s) of ~%.1f s\n",
+                total_sec, segs.size(), seg_dur);
+    return true;
+}
+
+// Per-image split (full mode 2): N images -> N equal chunks. Middle slices are
+// whole-second (sample-exact vs the engine's D geometry); the LAST chunk absorbs
+// the remainder — fractional tails are fine (the engine rounds to nearest and
+// fit_audio trims, same as a fixed split's end-of-song tail). Refuses plainly
+// when the audio can't carry N equal chunks >= 1 s: a sub-second chunk is
+// geometrically impossible (frames = 24D+1).
+static bool full_split_audio_even(const std::string& ff, const std::string& audio_path,
+                                  const std::string& out_dir, size_t n_img,
+                                  std::vector<FullSeg>& segs, double& total_sec) {
+    if (n_img == 0) { std::printf("full: per-image split needs >= 1 image\n"); return false; }
+    const std::string src = out_dir + "\\full_src.wav";
+    const std::string cmd = "\"" + ff + "\" -hide_banner -loglevel error -y -i \"" +
+        audio_path + "\" -ar 16000 -ac 1 -c:a pcm_s16le \"" + src + "\"";
+    if (ltx_run_process(cmd) != 0) {
+        std::printf("full: audio decode FAIL (%s)\n", audio_path.c_str());
+        return false;
+    }
+    std::vector<int16_t> pcm;
+    if (!full_read_wav16(src, pcm) || pcm.empty()) {
+        std::printf("full: cannot read decoded wav\n");
+        return false;
+    }
+    total_sec = (double)pcm.size() / 16000.0;
+    const long long base_ll  = std::llround(total_sec / (double)n_img) * 16000;
+    const long long total_ll = (long long)pcm.size();
+    if (base_ll < 32000 || (long long)(n_img - 1) * base_ll >= total_ll) {
+        std::printf("full: %.2f s of audio can't carry %zu equal chunks of >= 2 s - more audio or fewer images\n",
+                    total_sec, n_img);
+        return false;
+    }
+    const size_t base = (size_t)base_ll, total = pcm.size();
+    std::filesystem::create_directories(out_dir + "\\segments");
+    size_t s0 = 0;
+    for (size_t i = 0; i < n_img; i++) {
+        const size_t take = (i + 1 == n_img) ? (total - s0) : std::min(base, total - s0);
+        FullSeg g;
+        g.samples = take;
+        g.seconds = (double)take / 16000.0;
+        char nm[64];
+        snprintf(nm, sizeof(nm), "seg_%03zu", segs.size());
+        g.dir = out_dir + "\\segments\\" + nm;
+        std::filesystem::create_directories(g.dir);
+        g.wav = g.dir + "\\audio_src.wav";
+        if (!full_write_wav16(g.wav, pcm.data() + s0, g.samples)) {
+            std::printf("full: segment wav write FAIL\n");
+            return false;
+        }
+        g.mp4 = g.dir + "\\video.mp4";
+        segs.push_back(g);
+        s0 += take;
+    }
+    if (segs.size() != n_img || segs.back().seconds < 1.5) {
+        std::printf("full: per-image split degenerate (%zu chunks for %.2f s, last chunk would render below the 2 s floor) - reduce the image count\n",
+                    segs.size(), total_sec);
+        segs.clear();
+        return false;
+    }
+    std::printf("full: %.2f s audio -> %zu equal chunk(s): %zu x %.1f s + last %.2f s\n",
+                total_sec, segs.size(), n_img - 1, (double)base / 16000.0, segs.back().seconds);
+    return true;
+}
+
+// Last frame of a segment video -> png (the chain anchor for the next segment).
+static bool full_chain_frame(const std::string& ff, const std::string& seg_mp4,
+                             const std::string& out_png) {
+    const std::string cmd = "\"" + ff + "\" -hide_banner -loglevel error -y -sseof -0.12 -i \"" +
+        seg_mp4 + "\" -frames:v 1 -update 1 \"" + out_png + "\"";
+    if (ltx_run_process(cmd) != 0) return false;
+    std::error_code ec;
+    return std::filesystem::exists(out_png) && std::filesystem::file_size(out_png, ec) > 0;
+}
+
+// Concat segment videos into one mp4 (identical encoder settings -> stream copy;
+// if the demuxer balks, re-encode once at PHASE-5-matching settings).
+static bool full_concat(const std::string& ff, const std::vector<std::string>& mp4s,
+                        const std::string& out_mp4) {
+    const std::string list = out_mp4 + ".txt";
+    {
+        FILE* f = std::fopen(list.c_str(), "wb");
+        if (!f) return false;
+        for (const std::string& m : mp4s) {
+            std::string p = m;
+            for (auto& c : p) if (c == '\\') c = '/';   // concat wants forward slashes
+            // ffmpeg concat demuxer quoting: single-quote the path and escape a
+            // literal ' as '\'' — CLI run dirs CAN contain apostrophes.
+            std::string q = "file '";
+            for (char c : p) { if (c == '\'') q += "'\\''"; else q += c; }
+            q += "'\n";
+            std::fputs(q.c_str(), f);
+        }
+        std::fclose(f);
+    }
+    std::string cmd = "\"" + ff + "\" -y -loglevel error -f concat -safe 0 -i \"" + list +
+        "\" -c copy \"" + out_mp4 + "\"";
+    std::error_code ec;
+    if (ltx_run_process(cmd) == 0 && std::filesystem::exists(out_mp4) &&
+        std::filesystem::file_size(out_mp4, ec) > 0)
+        return true;
+    std::printf("full: concat stream-copy failed, re-encoding once\n");
+    cmd = "\"" + ff + "\" -y -loglevel error -f concat -safe 0 -i \"" + list +
+        "\" -c:v libx264 -pix_fmt yuv420p -crf 14 -preset medium -c:a aac -b:a 192k \"" +
+        out_mp4 + "\"";
+    return ltx_run_process(cmd) == 0 && std::filesystem::exists(out_mp4) &&
+           std::filesystem::file_size(out_mp4, ec) > 0;
+}
+
+// ---- swarm music video client helpers (CPU-only, no models) ------------------------
+// --split-audio: splits the source audio into whole-second slices with the TESTED
+// full-mode splitter and writes the manifest the server turns into one swarm job
+// per slice: "<seconds>\t<slice wav path>" per line in <out_dir>\swarm_mv_slices.txt.
+static int split_audio_cmd(const std::string& audio, const std::string& out_dir, const std::string& mode) {
+    const std::string ff = full_find_ffmpeg();
+    if (ff.empty()) { std::printf("split-audio: no ffmpeg found\n"); return 1; }
+    std::filesystem::create_directories(out_dir);
+    std::vector<FullSeg> segs;
+    double total_sec = 0;
+    bool ok = false;
+    if (mode.rfind("even:", 0) == 0) {
+        const size_t n = (size_t)std::atoll(mode.c_str() + 5);
+        if (n < 1) { std::printf("split-audio: even:N needs N >= 1\n"); return 1; }
+        ok = full_split_audio_even(ff, audio, out_dir, n, segs, total_sec);
+    } else if (mode.rfind("seg:", 0) == 0) {
+        const double s = std::atof(mode.c_str() + 4);
+        ok = full_split_audio(ff, audio, out_dir, s, segs, total_sec);
+    } else {
+        std::printf("split-audio: mode must be seg:<seconds> or even:<N> (got '%s')\n", mode.c_str());
+        return 1;
+    }
+    if (!ok) return 1;
+    const std::string manifest = out_dir + "\\swarm_mv_slices.txt";
+    FILE* f = std::fopen(manifest.c_str(), "wb");
+    if (!f) { std::printf("split-audio: cannot write manifest %s\n", manifest.c_str()); return 1; }
+    for (const FullSeg& g : segs) {
+        long sec = std::llround(g.seconds);
+        if (sec < 1) sec = 1;
+        std::fprintf(f, "%ld\t%s\n", sec, g.wav.c_str());
+    }
+    std::fclose(f);
+    std::printf("split-audio: %zu slice(s) -> manifest %s\n", segs.size(), manifest.c_str());
+    return 0;
+}
+
+// --mv-concat: the swarm music video's final step. Reads <run_dir>\swarm_mv_final.txt
+// (slice mp4 paths in order, optional "orig:<audio path>" line), concatenates the
+// slices into video.mp4 and muxes the ORIGINAL source audio into video_orig_audio.mp4.
+static int mv_concat_cmd(const std::string& run_dir) {
+    const std::string ff = full_find_ffmpeg();
+    if (ff.empty()) { std::printf("mv-concat: no ffmpeg found\n"); return 1; }
+    const std::string manifest = run_dir + "\\swarm_mv_final.txt";
+    std::vector<std::string> slices;
+    std::string orig;
+    FILE* f = std::fopen(manifest.c_str(), "rb");
+    if (!f) { std::printf("mv-concat: manifest not found: %s\n", manifest.c_str()); return 1; }
+    char line[1024];
+    while (std::fgets(line, sizeof(line), f)) {
+        std::string s(line);
+        while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+        if (s.empty()) continue;
+        if (s.rfind("orig:", 0) == 0) orig = s.substr(5);
+        else slices.push_back(s);
+    }
+    std::fclose(f);
+    std::vector<std::string> have;
+    for (const std::string& p : slices) {
+        std::error_code ec;
+        if (!p.empty() && std::filesystem::exists(p) && std::filesystem::file_size(p, ec) > 0)
+            have.push_back(p);
+        else
+            std::printf("mv-concat: WARNING - slice missing/empty, skipped: %s\n", p.c_str());
+    }
+    if (have.empty()) { std::printf("mv-concat: no slice files to concat\n"); return 1; }
+    const std::string out = run_dir + "\\video.mp4";
+    if (!full_concat(ff, have, out)) { std::printf("mv-concat: concat FAIL\n"); return 1; }
+    std::error_code ec;
+    std::printf("mv-concat: DONE -> %s (%llu bytes, %zu slice(s))\n", out.c_str(),
+                (unsigned long long)std::filesystem::file_size(out, ec), have.size());
+    if (!orig.empty()) {
+        if (std::filesystem::exists(orig)) {
+            const std::string oout = run_dir + "\\video_orig_audio.mp4";
+            orig_mux_single(ff, out, orig, oout);
+            if (std::filesystem::exists(oout))
+                std::printf("mv-concat: second video (original audio) -> %s\n", oout.c_str());
+        } else {
+            std::printf("mv-concat: WARNING - original audio not found, second video skipped: %s\n", orig.c_str());
+        }
+    }
+    return 0;
+}
+
+// Second video for FULL mode: same picture, ORIGINAL source audio. Each
+// segment's video runs 1/24 s longer than its audio slice (+1-frame geometry),
+// so one global overlay would drift i/24 s per segment boundary — instead each
+// segment is muxed against its OWN source slice (offset = accumulated slice
+// seconds, apad pads the extra frame, -shortest trims) and the results are
+// concat-ed, keeping every chunk locked to its picture. Warn-only.
+static bool orig_mux_segments(const std::string& ff, const std::string& audio_path,
+                              const std::vector<FullSeg>& segs, const std::string& out_dir) {
+    std::vector<std::string> parts;
+    double acc = 0.0;
+    for (size_t i = 0; i < segs.size(); i++) {
+        const std::string o = segs[i].dir + "\\video_orig_audio.mp4";
+        char ss[64], tt[64];
+        snprintf(ss, sizeof(ss), "%.6f", acc);
+        snprintf(tt, sizeof(tt), "%.6f", segs[i].seconds);
+        const std::string cmd = "\"" + ff + "\" -y -loglevel error"
+            " -i \"" + segs[i].mp4 + "\""
+            " -ss " + std::string(ss) + " -t " + std::string(tt) + " -i \"" + audio_path + "\""
+            " -map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a 192k"
+            " -af apad -shortest \"" + o + "\"";
+        if (ltx_run_process(cmd) != 0 || !std::filesystem::exists(o)) {
+            std::printf("orig-audio: WARNING - segment %zu mux failed - second video skipped\n", i);
+            return false;
+        }
+        parts.push_back(o);
+        acc += segs[i].seconds;
+    }
+    if (parts.empty()) return false;
+    const std::string out = out_dir + "\\video_orig_audio.mp4";
+    std::error_code ec;
+    if (parts.size() == 1) {
+        std::filesystem::copy_file(parts[0], out,
+                                   std::filesystem::copy_options::overwrite_existing, ec);
+        if (ec) { std::printf("orig-audio: WARNING - copy failed: %s\n", ec.message().c_str()); return false; }
+    } else if (!full_concat(ff, parts, out)) {
+        std::printf("orig-audio: WARNING - concat failed - second video skipped\n");
+        return false;
+    }
+    std::printf("orig-audio: %s -> %s (%lld bytes)\n", audio_path.c_str(), out.c_str(),
+                (long long)std::filesystem::file_size(out, ec));
+    return true;
+}
+
+static int generate_full_cmd(const std::string& gemma3_st, const std::string& textproj_st,
+                             const std::string& prompt_file, const std::string& out_dir,
+                             const std::string& gguf_path, const std::string& ups_st,
+                             const std::string& vae_st, const std::string& aud_st,
+                             const std::string& lora, int seed, double seg_dur,
+                             double chain_strength, const std::vector<std::string>& img_args,
+                             const std::string& audio_path, const GenKnobs& kn,
+                             bool per_image = false) {
+    if (audio_path.empty()) {
+        std::printf("full: --audio is required (full music video mode is audio-driven)\n");
+        return 1;
+    }
+    if (!std::filesystem::exists(audio_path)) {
+        std::printf("full: audio not found: %s\n", audio_path.c_str());
+        return 1;
+    }
+    if (!per_image && !(seg_dur > 0.0)) {   // per-image mode times chunks from the audio itself
+        std::printf("full: segment duration must be > 0 (got %f)\n", seg_dur);
+        return 1;
+    }
+    if (per_image) {
+        // Fail fast, BEFORE the (GPU) prompt encode: the image set drives one chunk each.
+        if (img_args.empty()) {
+            std::printf("full: per-image mode needs at least one image\n");
+            return 1;
+        }
+        if (img_args.size() % 3 != 0) {
+            std::printf("full: per-image mode got %zu image args (need groups of 3: path|strength|role)\n",
+                        img_args.size());
+            return 1;
+        }
+        for (size_t i = 0; i < img_args.size(); i += 3) {
+            if (!std::filesystem::exists(img_args[i])) {
+                std::printf("full: image not found: %s\n", img_args[i].c_str());
+                return 1;
+            }
+            const std::string& p = img_args[i + 2];
+            if (!p.empty() && p != "first" && p != "middle" && p != "last" && p != "all") {
+                std::printf("full: image role '%s' invalid (first|middle|last|all)\n", p.c_str());
+                return 1;
+            }
+        }
+    }
+    const std::string ff = full_find_ffmpeg();
+    if (ff.empty()) {
+        std::printf("full: no ffmpeg binary found\n");
+        return 1;
+    }
+    std::filesystem::create_directories(out_dir);
+
+    // Read the prompt + encode it ONCE for the whole pipeline.
+    std::string prompt;
+    {
+        FILE* f = std::fopen(prompt_file.c_str(), "rb");
+        if (!f) {
+            std::printf("full: cannot open prompt file %s\n", prompt_file.c_str());
+            return 1;
+        }
+        char buf[4096]; size_t n;
+        while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) prompt.append(buf, n);
+        std::fclose(f);
+    }
+    EncodedContext pre;
+    std::string err;
+    if (!encode_prompt_to_context(gemma3_st, textproj_st, prompt, false, pre, &err, 1024)) {
+        std::printf("full: PHASE 0 encode FAIL: %s\n", err.c_str());
+        return 1;
+    }
+    std::printf("full: prompt encoded once (%zu real tokens) for the whole pipeline\n",
+                (size_t)pre.S_real);
+
+    std::vector<FullSeg> segs;
+    double total_sec = 0;
+    if (per_image) {
+        const size_t n_img = img_args.size() / 3;
+        if (!full_split_audio_even(ff, audio_path, out_dir, n_img, segs, total_sec)) return 1;
+    } else if (!full_split_audio(ff, audio_path, out_dir, seg_dur, segs, total_sec)) return 1;
+
+    const std::string chain_png = out_dir + "\\chain_last.png";
+    bool chain_ok = chain_strength > 0.0;
+
+    // Self-documenting run dir: the exact plan (chunk timings + per-chunk images).
+    {
+        std::string plan = per_image ? "full music video plan (per-image: one chunk per image, equal timing)\n"
+                                     : "full music video plan (fixed segment duration)\n";
+        char ln[512];
+        snprintf(ln, sizeof(ln), "audio: %s\ntotal: %.2f s\nsegments: %zu\n",
+                 audio_path.c_str(), total_sec, segs.size());
+        plan += ln;
+        for (size_t i = 0; i < segs.size(); i++) {
+            snprintf(ln, sizeof(ln), "seg %zu: %.2f s audio, seed %d", i, segs[i].seconds, seed + (int)i);
+            plan += ln;
+            if (per_image && i * 3 + 2 < img_args.size()) {
+                const std::string role = img_args[i * 3 + 2].empty() ? std::string("first") : img_args[i * 3 + 2];
+                snprintf(ln, sizeof(ln), ", image: %s (role %s, strength %s)",
+                         img_args[i * 3].c_str(), role.c_str(), img_args[i * 3 + 1].c_str());
+                plan += ln;
+            }
+            if (chain_ok && i > 0) plan += ", chained from previous last frame";
+            plan += "\n";
+        }
+        if (FILE* pf = std::fopen((out_dir + "\\full_plan.txt").c_str(), "wb")) {
+            std::fwrite(plan.data(), 1, plan.size(), pf);
+            std::fclose(pf);
+        }
+    }
+    std::vector<std::string> final_mp4s;
+    for (size_t i = 0; i < segs.size(); i++) {
+        std::printf("FULL: segment %zu/%zu START (%.2f s audio, seed %d%s)\n",
+                    i + 1, segs.size(), segs[i].seconds, seed + (int)i,
+                    (chain_ok && i > 0) ? ", chained from previous last frame" : "");
+        std::vector<std::string> pins;
+        if (per_image) {
+            // Chain pin FIRST, then this chunk's own image pins — later-wins
+            // stacking means the user's image takes frame 0 (in simple mode the
+            // chain deliberately overrides the user's first pin instead).
+            if (chain_ok && i > 0) {
+                pins.push_back(chain_png);
+                pins.push_back(std::to_string(chain_strength));
+                pins.push_back("first");
+            }
+            const std::string ipath = img_args[i * 3];
+            const std::string istr  = img_args[i * 3 + 1];
+            const std::string irole = img_args[i * 3 + 2].empty() ? std::string("first") : img_args[i * 3 + 2];
+            if (irole == "all") {
+                pins.push_back(ipath); pins.push_back(istr); pins.push_back("first");
+                pins.push_back(ipath); pins.push_back(istr); pins.push_back("middle");
+                pins.push_back(ipath); pins.push_back(istr); pins.push_back("last");
+            } else {
+                pins.push_back(ipath); pins.push_back(istr); pins.push_back(irole);
+            }
+        } else {
+            pins = img_args;
+            if (chain_ok && i > 0) {
+                // Later-wins pin stacking: the chained frame overrides any user
+                // "first" pin at frame 0; middle/last pins still apply.
+                pins.push_back(chain_png);
+                pins.push_back(std::to_string(chain_strength));
+                pins.push_back("first");
+            }
+        }
+        const int rc = generate_cmd(gemma3_st, textproj_st, prompt_file, segs[i].dir,
+                                    gguf_path, ups_st, vae_st, aud_st, lora,
+                                    seed + (int)i, segs[i].seconds, pins,
+                                    "", 1.0f, segs[i].wav, &pre, kn);
+        if (rc != 0) {
+            std::printf("FULL: segment %zu/%zu FAILED (rc=%d) - pipeline aborted\n",
+                        i + 1, segs.size(), rc);
+            return rc;
+        }
+        std::error_code ec;
+        if (!std::filesystem::exists(segs[i].mp4) || std::filesystem::file_size(segs[i].mp4, ec) == 0) {
+            std::printf("FULL: segment %zu produced no video.mp4\n", i + 1);
+            return 1;
+        }
+        std::printf("FULL: segment %zu/%zu DONE\n", i + 1, segs.size());
+        final_mp4s.push_back(segs[i].mp4);
+        if (chain_ok && i + 1 < segs.size() &&
+            !full_chain_frame(ff, segs[i].mp4, chain_png)) {
+            std::printf("full: WARNING - chain-frame extraction failed; remaining segments run unchained (seams possible)\n");
+            chain_ok = false;
+        }
+    }
+
+    const std::string out_mp4 = out_dir + "\\video.mp4";
+    if (final_mp4s.size() == 1) {
+        std::error_code ec;
+        std::filesystem::copy_file(final_mp4s[0], out_mp4,
+                                   std::filesystem::copy_options::overwrite_existing, ec);
+        if (ec) {
+            std::printf("full: single-segment copy FAIL: %s\n", ec.message().c_str());
+            return 1;
+        }
+    } else if (!full_concat(ff, final_mp4s, out_mp4)) {
+        std::printf("full: concat FAIL\n");
+        return 1;
+    }
+    // Second video: same picture, ORIGINAL source audio (per-segment aligned —
+    // a single global overlay would drift i/24 s per segment boundary).
+    orig_mux_segments(ff, audio_path, segs, out_dir);
+    std::printf("FULL: PIPELINE DONE -> %s (%zu segment(s), %.1f s total audio)\n",
+                out_mp4.c_str(), final_mp4s.size(), total_sec);
+    return 0;
+}
+
+// CPU-only smoke test of the full-pipeline mechanics: split -> dummy segment
+// videos (ffmpeg testsrc2+sine at PHASE-5-matching encoder settings) -> chain-
+// frame extraction -> concat. No GPU, no weights: proves the split/chain/concat
+// math and the exact ffmpeg invocations the real pipeline uses.
+static int fullpipe_test_cmd(const std::string& audio_path, double seg_dur,
+                             const std::string& out_dir, size_t even_n = 0) {
+    const std::string ff = full_find_ffmpeg();
+    if (ff.empty()) { std::printf("fullpipe: no ffmpeg binary found\n"); return 1; }
+    std::filesystem::create_directories(out_dir);
+    std::vector<FullSeg> segs;
+    double total_sec = 0;
+    if (even_n > 0) {
+        if (!full_split_audio_even(ff, audio_path, out_dir, even_n, segs, total_sec)) return 1;
+    } else if (!full_split_audio(ff, audio_path, out_dir, seg_dur, segs, total_sec)) return 1;
+    const std::string chain_png = out_dir + "\\chain_last.png";
+    std::vector<std::string> mp4s;
+    for (size_t i = 0; i < segs.size(); i++) {
+        std::printf("fullpipe: dummy segment %zu/%zu (%.2f s)\n", i + 1, segs.size(), segs[i].seconds);
+        char d[32];
+        snprintf(d, sizeof(d), "%.3f", segs[i].seconds);
+        const std::string cmd = "\"" + ff + "\" -hide_banner -loglevel error -y"
+            " -f lavfi -i \"testsrc2=size=768x512:rate=24:duration=" + d + "\""
+            " -f lavfi -i \"sine=frequency=440:duration=" + std::string(d) + "\""
+            " -c:v libx264 -pix_fmt yuv420p -crf 14 -preset ultrafast"
+            " -c:a aac -b:a 192k -shortest \"" + segs[i].mp4 + "\"";
+        if (ltx_run_process(cmd) != 0) {
+            std::printf("fullpipe: dummy segment %zu encode FAIL\n", i + 1);
+            return 1;
+        }
+        mp4s.push_back(segs[i].mp4);
+        if (i + 1 < segs.size() && !full_chain_frame(ff, segs[i].mp4, chain_png)) {
+            std::printf("fullpipe: chain-frame extraction FAIL after segment %zu\n", i + 1);
+            return 1;
+        }
+    }
+    const std::string out_mp4 = out_dir + "\\video.mp4";
+    if (mp4s.size() == 1) {
+        std::error_code ec;
+        std::filesystem::copy_file(mp4s[0], out_mp4,
+                                   std::filesystem::copy_options::overwrite_existing, ec);
+        if (ec) { std::printf("fullpipe: copy FAIL: %s\n", ec.message().c_str()); return 1; }
+    } else if (!full_concat(ff, mp4s, out_mp4)) {
+        std::printf("fullpipe: concat FAIL\n");
+        return 1;
+    }
+    std::error_code ec;
+    std::printf("fullpipe: %zu segment(s), %.2f s audio, final %lld bytes -> %s\n",
+                mp4s.size(), total_sec,
+                (long long)std::filesystem::file_size(out_mp4, ec), out_mp4.c_str());
+    // The per-segment original-audio mux (second video) runs here too — the
+    // dummy segments have real audio tracks, so the CPU path is fully exercised.
+    orig_mux_segments(ff, audio_path, segs, out_dir);
+    std::printf("FULLPIPE_TEST: PASS\n");
+    return 0;
+}
+
+// CPU test for orig_mux_single (the single-clip second video): builds a dummy
+// 5 s video, then muxes a SHORT (2 s) and a LONG (8 s) source over it — the
+// pad and trim paths must both produce a valid file (~5.04 s = video length).
+static int orig_mux_test_cmd(const std::string& out_dir) {
+    const std::string ff = full_find_ffmpeg();
+    if (ff.empty()) { std::printf("orig-mux-test: no ffmpeg\n"); return 1; }
+    std::filesystem::create_directories(out_dir);
+    const std::string vid = out_dir + "\\t_video.mp4";
+    if (ltx_run_process("\"" + ff + "\" -hide_banner -loglevel error -y"
+                        " -f lavfi -i \"testsrc2=size=320x240:rate=24:duration=5\""
+                        " -f lavfi -i \"sine=frequency=440:duration=5\""
+                        " -c:v libx264 -pix_fmt yuv420p -crf 20 -preset ultrafast"
+                        " -c:a aac -b:a 128k \"" + vid + "\"") != 0) {
+        std::printf("orig-mux-test: dummy video FAIL\n"); return 1;
+    }
+    const std::string shortw = out_dir + "\\t_short.wav";
+    const std::string longw  = out_dir + "\\t_long.wav";
+    if (ltx_run_process("\"" + ff + "\" -y -loglevel error -f lavfi -i \"sine=frequency=440:duration=2\" \"" + shortw + "\"") != 0 ||
+        ltx_run_process("\"" + ff + "\" -y -loglevel error -f lavfi -i \"sine=frequency=440:duration=8\" \"" + longw + "\"") != 0) {
+        std::printf("orig-mux-test: source wavs FAIL\n"); return 1;
+    }
+    orig_mux_single(ff, vid, shortw, out_dir + "\\t_out_pad.mp4");
+    orig_mux_single(ff, vid, longw,  out_dir + "\\t_out_trim.mp4");
+    bool ok = std::filesystem::exists(out_dir + "\\t_out_pad.mp4") &&
+              std::filesystem::exists(out_dir + "\\t_out_trim.mp4");
+    std::printf("ORIGMUX_TEST: %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
 }
 
 // 8d-1 gate: load the distilled LoRA and verify every layer's mapped engine name
@@ -5823,9 +7021,9 @@ int main(int argc, char** argv) {
     // _IOLBF with a user buffer did not flush per-line in practice -> _IONBF.
     static char g_stdout_buf[16];
     std::setvbuf(stdout, g_stdout_buf, _IONBF, sizeof(g_stdout_buf));
-    // No arguments -> launch the native desktop GUI. Headless use is via the
-    // explicit flags below; `--help` still prints the CLI reference.
-    if (argc < 2) return win_gui_run();
+    // No arguments -> launch the polished web UI in a chromeless app window.
+    // The legacy native window remains available via --gui; --serve is headless.
+    if (argc < 2) return gui_launch(gui_default_port());
     std::string mode = argv[1];
 
     // ---- dual-app: native GUI / headless server / client-to-instance ----
@@ -5990,17 +7188,109 @@ int main(int argc, char** argv) {
     }
 
     if (mode == "--generate" && argc > 9) {
-        std::string lora = argc > 10 ? argv[10] : "";
-        int seed = argc > 11 ? std::atoi(argv[11]) : 42;
-        double dur = argc > 12 ? std::atof(argv[12]) : 5.0;
+        // Positional lora/seed/dur — each is skipped when the next arg is a flag
+        // ('-...'), so knob-only invocations work; the server always passes all three.
+        int a = 10;
+        std::string lora;
+        int seed = 42;
+        double dur = 5.0;
+        if (a < argc && argv[a][0] != '-') lora = argv[a++];
+        if (a < argc && argv[a][0] != '-') seed = std::atoi(argv[a++]);
+        if (a < argc && argv[a][0] != '-') dur  = std::atof(argv[a++]);
         std::vector<std::string> img_args;
-        for (int a = 13; a + 2 < argc; a += 3) {
+        std::string video_path, video_strength_s = "1.0", audio_path;
+        for (; a + 2 < argc && argv[a][0] != '-'; a += 3) {
             img_args.push_back(argv[a]);
             img_args.push_back(argv[a + 1]);
             img_args.push_back(argv[a + 2]);
         }
+        // Trailing flags in ANY order: --video <path> [strength], --audio <path>,
+        // and the pro knobs (--steps --refine-steps --qblock --tile-w --chunk
+        // --carry --res). A2V = --audio (optionally + image pins); V2V = --video;
+        // never silently falls back. Unrecognized trailing args are refused, never
+        // silently ignored; invalid knob values refuse BEFORE any GPU work.
+        GenKnobs kn;
+        bool took = true;
+        while (took && a < argc) {
+            took = false;
+            const std::string f = argv[a];
+            if (f == "--video" || f == "--audio") {
+                if (f == "--video") {
+                    if (a + 1 < argc) video_path = argv[a + 1];
+                    const bool has_str = (a + 2 < argc && argv[a + 2][0] != '-');
+                    if (has_str) video_strength_s = argv[a + 2];
+                    a += has_str ? 3 : 2;
+                } else {
+                    if (a + 1 < argc) audio_path = argv[a + 1];
+                    a += 2;
+                }
+                took = true;
+                continue;
+            }
+            auto match = [&](const char* name, int& dst) {
+                if (!took && f == name && a + 1 < argc) { dst = std::atoi(argv[a + 1]); a += 2; took = true; }
+            };
+            match("--steps", kn.steps);   match("--refine-steps", kn.refine);
+            match("--qblock", kn.qblock); match("--tile-w", kn.tile_w);
+            match("--chunk", kn.chunk);   match("--carry", kn.carry);
+            match("--res", kn.res);
+        }
+        if (a < argc) { std::printf("generate: unrecognized trailing argument '%s'\n", argv[a]); return 1; }
+        std::string kerr;
+        if (!knobs_validate(kn, kerr)) { std::printf("generate: %s\n", kerr.c_str()); return 1; }
+        float video_strength = (float)std::atof(video_strength_s.c_str());
         return generate_cmd(argv[2], argv[3], argv[4], argv[5], argv[6],
-                            argv[7], argv[8], argv[9], lora, seed, dur, img_args);
+                            argv[7], argv[8], argv[9], lora, seed, dur, img_args,
+                            video_path, video_strength, audio_path, nullptr, kn,
+                            audio_path);   // orig_audio: second video = original source audio
+    }
+    if (mode == "--generate-full" && argc > 9) {
+        // Positional lora/seed/seg_dur/chain — flag-aware skipping (see --generate).
+        int a = 10;
+        std::string lora;
+        int seed = 42;
+        double seg_dur = 5.0;
+        double chain = 1.0;
+        if (a < argc && argv[a][0] != '-') lora = argv[a++];
+        if (a < argc && argv[a][0] != '-') seed = std::atoi(argv[a++]);
+        if (a < argc && argv[a][0] != '-') seg_dur = std::atof(argv[a++]);
+        if (a < argc && argv[a][0] != '-') chain = std::atof(argv[a++]);
+        std::vector<std::string> img_args;
+        std::string audio_path;
+        for (; a + 2 < argc && argv[a][0] != '-'; a += 3) {
+            img_args.push_back(argv[a]);
+            img_args.push_back(argv[a + 1]);
+            img_args.push_back(argv[a + 2]);
+        }
+        // Trailing flags in ANY order: --audio <path> + the pro knobs; same
+        // validation as --generate; unrecognized args refused, never ignored.
+        GenKnobs kn;
+        bool took = true;
+        bool per_image = false;
+        while (took && a < argc) {
+            took = false;
+            const std::string f = argv[a];
+            if (f == "--full-per-image") { per_image = true; a++; took = true; continue; }
+            if (f == "--audio") {
+                if (a + 1 < argc) audio_path = argv[a + 1];
+                a += 2;
+                took = true;
+                continue;
+            }
+            auto match = [&](const char* name, int& dst) {
+                if (!took && f == name && a + 1 < argc) { dst = std::atoi(argv[a + 1]); a += 2; took = true; }
+            };
+            match("--steps", kn.steps);   match("--refine-steps", kn.refine);
+            match("--qblock", kn.qblock); match("--tile-w", kn.tile_w);
+            match("--chunk", kn.chunk);   match("--carry", kn.carry);
+            match("--res", kn.res);
+        }
+        if (a < argc) { std::printf("full: unrecognized trailing argument '%s'\n", argv[a]); return 1; }
+        std::string kerr;
+        if (!knobs_validate(kn, kerr)) { std::printf("full: %s\n", kerr.c_str()); return 1; }
+        return generate_full_cmd(argv[2], argv[3], argv[4], argv[5], argv[6],
+                                 argv[7], argv[8], argv[9], lora, seed, seg_dur, chain,
+                                 img_args, audio_path, kn, per_image);
     }
     if (mode == "--lora-test" && argc > 3)
         return lora_test_cmd(argv[2], argv[3]);
@@ -6012,6 +7302,23 @@ int main(int argc, char** argv) {
         return lora_singles_test_cmd(argv[2], argv[3]);
     if (mode == "--kops-test" && argc > 2)
         return kops_test_cmd(argv[2]);
+    if (mode == "--sig-test")
+        return sig_test_cmd();
+    if (mode == "--orig-mux-test" && argc > 2)
+        return orig_mux_test_cmd(argv[2]);
+    if (mode == "--split-audio" && argc > 4)
+        return split_audio_cmd(argv[2], argv[3], argv[4]);
+    if (mode == "--mv-concat" && argc > 2)
+        return mv_concat_cmd(argv[2]);
+    if (mode == "--fullpipe-test" && argc > 4) {
+        const std::string sa = argv[3];
+        if (sa.rfind("even:", 0) == 0) {
+            const int n = std::atoi(sa.c_str() + 5);
+            if (n < 1) { std::printf("fullpipe: even:N needs N >= 1\n"); return 1; }
+            return fullpipe_test_cmd(argv[2], 0.0, argv[4], (size_t)n);
+        }
+        return fullpipe_test_cmd(argv[2], std::atof(sa.c_str()), argv[4]);
+    }
     if (mode == "--nvfp4-dequant" && argc > 4)
         return nvfp4_dequant_cmd(argv[2], argv[3], argv[4],
                                  argc > 5 && std::string(argv[5]) == "--bf16");

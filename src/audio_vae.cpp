@@ -11,6 +11,7 @@
 #include <cuda_bf16.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -283,6 +284,284 @@ ErrorCode audio_vae_decode(const AudioVaeW& w, AudioVaeScratch& sc,
 
     // 8) mel PL [Tout,Fout,2] -> CT [2,Tout,Fout]  (treat W=1)
     transpose_pl_ct_gpu(sc.act2, mel_ct, 2, Tout, Fout, 1);
+    return ErrorCode::OK;
+}
+
+// ---------------- encoder weight load (A2V) -----------------------------------
+// Mirrors AudioVaeW::load key-for-key with decoder->encoder / up->down. ResnetBlock
+// conv1/conv2 + nin_shortcut are CausalConv2d (key "<base>.convK.conv.weight"); the
+// Downsample is a plain strided ops.Conv2d stored as the module's .conv attr, so its
+// base is "<...>.downN.downsample" (helper appends ".conv.weight"). conv_out emits 16.
+ErrorCode AudioVaeEncW::load(const SafetensorsFile& st) {
+    auto need = [&](bool ok, const std::string& name) -> ErrorCode {
+        if (!ok) { std::fprintf(stderr, "audio_vae_enc: missing/not-bf16 tensor %s\n", name.c_str());
+                   return ErrorCode::ERR_INVALID_SHAPE; }
+        return ErrorCode::OK;
+    };
+    auto conv = [&](AVaeConvW& c, const std::string& base) -> ErrorCode {
+        if (need(aref(st, base + ".conv.weight", c.w), base + ".conv.weight") != ErrorCode::OK) return ErrorCode::ERR_INVALID_SHAPE;
+        if (need(aref(st, base + ".conv.bias", c.b), base + ".conv.bias") != ErrorCode::OK) return ErrorCode::ERR_INVALID_SHAPE;
+        return ErrorCode::OK;
+    };
+    if (conv(conv_in, "audio_vae.encoder.conv_in") != ErrorCode::OK) return ErrorCode::ERR_INVALID_SHAPE;
+    // down.0: block.0/1 (128<->128 identity), downsample (128->128 s2)
+    for (int i = 0; i < 2; ++i) {
+        char b[112];
+        std::snprintf(b, sizeof(b), "audio_vae.encoder.down.0.block.%d.conv1", i);
+        if (conv(d0_r[i][0], b) != ErrorCode::OK) return ErrorCode::ERR_INVALID_SHAPE;
+        std::snprintf(b, sizeof(b), "audio_vae.encoder.down.0.block.%d.conv2", i);
+        if (conv(d0_r[i][1], b) != ErrorCode::OK) return ErrorCode::ERR_INVALID_SHAPE;
+    }
+    if (conv(d0_down, "audio_vae.encoder.down.0.downsample") != ErrorCode::OK) return ErrorCode::ERR_INVALID_SHAPE;
+    // down.1: block.0 (128->256 nin), block.1 (256<->256), downsample (256->256 s2)
+    if (conv(d1_r0_c1, "audio_vae.encoder.down.1.block.0.conv1") != ErrorCode::OK) return ErrorCode::ERR_INVALID_SHAPE;
+    if (conv(d1_r0_c2, "audio_vae.encoder.down.1.block.0.conv2") != ErrorCode::OK) return ErrorCode::ERR_INVALID_SHAPE;
+    if (conv(d1_r0_nin, "audio_vae.encoder.down.1.block.0.nin_shortcut") != ErrorCode::OK) return ErrorCode::ERR_INVALID_SHAPE;
+    if (conv(d1_r1_c1, "audio_vae.encoder.down.1.block.1.conv1") != ErrorCode::OK) return ErrorCode::ERR_INVALID_SHAPE;
+    if (conv(d1_r1_c2, "audio_vae.encoder.down.1.block.1.conv2") != ErrorCode::OK) return ErrorCode::ERR_INVALID_SHAPE;
+    if (conv(d1_down, "audio_vae.encoder.down.1.downsample") != ErrorCode::OK) return ErrorCode::ERR_INVALID_SHAPE;
+    // down.2: block.0 (256->512 nin), block.1 (512<->512), NO downsample (final level)
+    if (conv(d2_r0_c1, "audio_vae.encoder.down.2.block.0.conv1") != ErrorCode::OK) return ErrorCode::ERR_INVALID_SHAPE;
+    if (conv(d2_r0_c2, "audio_vae.encoder.down.2.block.0.conv2") != ErrorCode::OK) return ErrorCode::ERR_INVALID_SHAPE;
+    if (conv(d2_r0_nin, "audio_vae.encoder.down.2.block.0.nin_shortcut") != ErrorCode::OK) return ErrorCode::ERR_INVALID_SHAPE;
+    if (conv(d2_r1_c1, "audio_vae.encoder.down.2.block.1.conv1") != ErrorCode::OK) return ErrorCode::ERR_INVALID_SHAPE;
+    if (conv(d2_r1_c2, "audio_vae.encoder.down.2.block.1.conv2") != ErrorCode::OK) return ErrorCode::ERR_INVALID_SHAPE;
+    // mid: block_1, block_2 (512<->512 identity; attn_1 = Identity, no weights)
+    if (conv(mid_b1_c1, "audio_vae.encoder.mid.block_1.conv1") != ErrorCode::OK) return ErrorCode::ERR_INVALID_SHAPE;
+    if (conv(mid_b1_c2, "audio_vae.encoder.mid.block_1.conv2") != ErrorCode::OK) return ErrorCode::ERR_INVALID_SHAPE;
+    if (conv(mid_b2_c1, "audio_vae.encoder.mid.block_2.conv1") != ErrorCode::OK) return ErrorCode::ERR_INVALID_SHAPE;
+    if (conv(mid_b2_c2, "audio_vae.encoder.mid.block_2.conv2") != ErrorCode::OK) return ErrorCode::ERR_INVALID_SHAPE;
+    // conv_out: 512 -> 16 (double_z: mean+logvar)
+    if (conv(conv_out, "audio_vae.encoder.conv_out") != ErrorCode::OK) return ErrorCode::ERR_INVALID_SHAPE;
+    // per-channel statistics (shared with decoder; patch space, 128 = 8ch x 16freq)
+    if (need(aref(st, "audio_vae.per_channel_statistics.std-of-means", stats_std), "std-of-means") != ErrorCode::OK) return ErrorCode::ERR_INVALID_SHAPE;
+    if (need(aref(st, "audio_vae.per_channel_statistics.mean-of-means", stats_mean), "mean-of-means") != ErrorCode::OK) return ErrorCode::ERR_INVALID_SHAPE;
+    return ErrorCode::OK;
+}
+
+// ---------------- encoder arena sizing + compute (A2V) -------------------------
+size_t audio_vae_enc_max_act_numel(size_t T_mel, size_t F_mel) { return T_mel * F_mel * 128; }
+size_t audio_vae_enc_max_col_numel(size_t T_mel, size_t F_mel) { return T_mel * F_mel * 128 * 9; }
+
+// stride-2 causal conv (Downsample): y[T_out*F_out,Cout] = conv_s2(x[T,F,Cin]) + bias.
+// Same im2col+gemm_bt shape as conv2d_causal but stride-2 im2col + M = T_out*F_out.
+static ErrorCode conv2d_causal_s2(const AVaeConvW& c, const uint16_t* x, uint16_t* y,
+                                  size_t T, size_t F, size_t Cin, size_t Cout,
+                                  size_t T_out, size_t F_out, AudioVaeScratch& sc) {
+    if (!c.w.valid() || !c.b.valid()) { std::printf("    aconv2d_s2 %zu->%zu invalid wgt/bias\n", Cin, Cout); return ErrorCode::ERR_INVALID_SHAPE; }
+    if (c.w.numel > sc.wtile_numel || c.b.numel > sc.btile_numel) {
+        std::printf("    aconv2d_s2 %zu->%zu wgt/bias ARENA\n", Cin, Cout); return ErrorCode::ERR_ARENA_EXHAUSTED; }
+    if (cudaMemcpy(sc.wtile, c.w.data, c.w.numel * 2, cudaMemcpyHostToDevice) != cudaSuccess) return ErrorCode::ERR_CUDA_OOM;
+    if (cudaMemcpy(sc.btile, c.b.data, c.b.numel * 2, cudaMemcpyHostToDevice) != cudaSuccess) return ErrorCode::ERR_CUDA_OOM;
+    const size_t K = 9 * Cin, M = T_out * F_out;
+    if (M * K > sc.col_numel) {
+        std::printf("    aconv2d_s2 %zu->%zu col ARENA (M*K %zu > %zu)\n", Cin, Cout, M * K, sc.col_numel);
+        return ErrorCode::ERR_ARENA_EXHAUSTED; }
+    im2col2d_causal_s2_gpu(x, sc.col, T, F, Cin, T_out, F_out);
+    if (gemm_bf16_bias_bf16out_bt((const __nv_bfloat16*)sc.col, (const __nv_bfloat16*)sc.wtile,
+                                  sc.btile, y, (int)M, (int)K, (int)Cout) != KernelStatus::OK)
+        return ErrorCode::ERR_CUDA_OOM;
+    return ErrorCode::OK;
+}
+
+// Downsample block: stride-2 conv (C in/out); result copied back into sc.act.
+static ErrorCode downsample_block(const AVaeConvW& down, size_t T, size_t F,
+                                  size_t T_out, size_t F_out, size_t C, AudioVaeScratch& sc) {
+    if (T_out * F_out * C > sc.act2_numel) {
+        std::printf("    adown act2 ARENA (need %zu > %zu)\n", T_out * F_out * C, sc.act2_numel);
+        return ErrorCode::ERR_ARENA_EXHAUSTED; }
+    if (conv2d_causal_s2(down, sc.act, sc.act2, T, F, C, C, T_out, F_out, sc) != ErrorCode::OK) return ErrorCode::ERR_CUDA_OOM;
+    const size_t cnt = T_out * F_out * C;
+    if (cnt > sc.act_numel) { std::printf("    adown act ARENA (cnt %zu > %zu)\n", cnt, sc.act_numel); return ErrorCode::ERR_ARENA_EXHAUSTED; }
+    if (cudaMemcpyAsync(sc.act, sc.act2, cnt * 2, cudaMemcpyDeviceToDevice) != cudaSuccess) return ErrorCode::ERR_CUDA_OOM;
+    return ErrorCode::OK;
+}
+
+// Encode mel CT [2,T_mel,F_mel] -> normalized latent CT [8,T,F] (AudioVAE.encode mirror).
+ErrorCode audio_vae_encode(const AudioVaeEncW& w, AudioVaeScratch& sc,
+                           const uint16_t* mel_ct, size_t T_mel, size_t F_mel,
+                           uint16_t* latent_ct) {
+    size_t T, F;
+    audio_vae_latent_shape(T_mel, F_mel, T, F);
+    const size_t maxact = audio_vae_enc_max_act_numel(T_mel, F_mel);
+    const size_t maxcol = audio_vae_enc_max_col_numel(T_mel, F_mel);
+    if (sc.act_numel < maxact || sc.act2_numel < maxact || sc.act3_numel < maxact) {
+        std::printf("AUDENC: act arena FAIL (T_mel=%zu F_mel=%zu need %zu, have %zu/%zu/%zu)\n",
+                    T_mel, F_mel, maxact, sc.act_numel, sc.act2_numel, sc.act3_numel);
+        return ErrorCode::ERR_ARENA_EXHAUSTED;
+    }
+    if (sc.col_numel < maxcol) {
+        std::printf("AUDENC: col arena FAIL (need %zu > %zu)\n", maxcol, sc.col_numel);
+        return ErrorCode::ERR_ARENA_EXHAUSTED;
+    }
+    // 1) mel CT [2,T_mel,F_mel] -> PL [T_mel,F_mel,2] (act2)
+    transpose_ct_pl_gpu(mel_ct, sc.act2, 2, T_mel, F_mel, 1);
+    // 2) conv_in: 2 -> 128 (act2 -> act)
+    if (conv2d_causal(w.conv_in, sc.act2, sc.act, T_mel, F_mel, 2, 128, sc) != ErrorCode::OK) return ErrorCode::ERR_CUDA_OOM;
+    // 3) down.0: 2x res (128<->128 identity) + downsample s2 -> [T1,F1,128]
+    if (res_block(w.d0_r[0][0], w.d0_r[0][1], nullptr, T_mel, F_mel, 128, 128, sc) != ErrorCode::OK) return ErrorCode::ERR_CUDA_OOM;
+    if (res_block(w.d0_r[1][0], w.d0_r[1][1], nullptr, T_mel, F_mel, 128, 128, sc) != ErrorCode::OK) return ErrorCode::ERR_CUDA_OOM;
+    const size_t T1 = (T_mel - 1) / 2 + 1, F1 = (F_mel - 2) / 2 + 1;
+    if (downsample_block(w.d0_down, T_mel, F_mel, T1, F1, 128, sc) != ErrorCode::OK) return ErrorCode::ERR_CUDA_OOM;
+    // 4) down.1: res0 (128->256 nin), res1 (256<->256) + downsample s2 -> [T2,F2,256]
+    if (res_block(w.d1_r0_c1, w.d1_r0_c2, &w.d1_r0_nin, T1, F1, 128, 256, sc) != ErrorCode::OK) return ErrorCode::ERR_CUDA_OOM;
+    if (res_block(w.d1_r1_c1, w.d1_r1_c2, nullptr, T1, F1, 256, 256, sc) != ErrorCode::OK) return ErrorCode::ERR_CUDA_OOM;
+    const size_t T2 = (T1 - 1) / 2 + 1, F2 = (F1 - 2) / 2 + 1;
+    if (downsample_block(w.d1_down, T1, F1, T2, F2, 256, sc) != ErrorCode::OK) return ErrorCode::ERR_CUDA_OOM;
+    // 5) down.2: res0 (256->512 nin), res1 (512<->512), NO downsample -> [T2,F2,512]
+    if (res_block(w.d2_r0_c1, w.d2_r0_c2, &w.d2_r0_nin, T2, F2, 256, 512, sc) != ErrorCode::OK) return ErrorCode::ERR_CUDA_OOM;
+    if (res_block(w.d2_r1_c1, w.d2_r1_c2, nullptr, T2, F2, 512, 512, sc) != ErrorCode::OK) return ErrorCode::ERR_CUDA_OOM;
+    // 6) mid: block_1, block_2 (512<->512 identity; attn_1 = Identity)
+    if (res_block(w.mid_b1_c1, w.mid_b1_c2, nullptr, T2, F2, 512, 512, sc) != ErrorCode::OK) return ErrorCode::ERR_CUDA_OOM;
+    if (res_block(w.mid_b2_c1, w.mid_b2_c2, nullptr, T2, F2, 512, 512, sc) != ErrorCode::OK) return ErrorCode::ERR_CUDA_OOM;
+    // 7) norm_out (pixel_norm 512) -> silu -> conv_out (512->16) -> act2 PL [T2,F2,16]
+    const size_t N = T2 * F2;
+    pixel_norm_pl_gpu(sc.act, sc.act, N, 512, 1e-6f);
+    silu_bf16_gpu(sc.act, sc.act, N * 512);
+    if (conv2d_causal(w.conv_out, sc.act, sc.act2, T2, F2, 512, 16, sc) != ErrorCode::OK) return ErrorCode::ERR_CUDA_OOM;
+    // 8) mode+normalize+transpose: PL [T2,F2,16] -> CT [8,T,F]. Stats H2D into btile (device).
+    if (sc.btile_numel < 256) { std::printf("AUDENC: btile too small (%zu < 256)\n", sc.btile_numel); return ErrorCode::ERR_ARENA_EXHAUSTED; }
+    uint16_t* dstd = sc.btile;
+    uint16_t* dmean = sc.btile + 128;
+    if (cudaMemcpy(dstd, w.stats_std.data, 128 * 2, cudaMemcpyHostToDevice) != cudaSuccess) return ErrorCode::ERR_CUDA_OOM;
+    if (cudaMemcpy(dmean, w.stats_mean.data, 128 * 2, cudaMemcpyHostToDevice) != cudaSuccess) return ErrorCode::ERR_CUDA_OOM;
+    enc_mode_norm_pl_ct_gpu(sc.act2, latent_ct, T2, F2, dstd, dmean);
+    return ErrorCode::OK;
+}
+
+// ---------------- mel frontend (A2V encode: waveform -> mel) ----------------------
+// Host f32 DSP. Reproduces comfy.audio.MelSpectrogram(_Spectrogram + MelScale) + the
+// log(clamp 1e-5) in AudioPreprocessor.waveform_to_mel. Params from the VAE config
+// (get_default_config: sampling_rate 16000, n_fft 1024, hop 160, mel_bins 64).
+namespace {
+constexpr int    MEL_NFFT  = 1024;
+constexpr int    MEL_HOP   = 160;
+constexpr int    MEL_NBINS = 513;              // n_fft//2 + 1 (onesided rfft)
+constexpr int    MEL_NMELS = 64;
+constexpr int    MEL_SR    = 16000;
+constexpr double MEL_PI    = 3.14159265358979323846;
+
+// torch.hann_window(n, periodic=True): w[i] = 0.5*(1 - cos(2 pi i / n)).
+void mel_hann_window(float* w, int n) {
+    for (int i = 0; i < n; ++i)
+        w[i] = (float)(0.5 * (1.0 - std::cos(2.0 * MEL_PI * (double)i / (double)n)));
+}
+
+double mel_hz_to_mel(double f) {
+    if (f >= 1000.0) return 15.0 + std::log(f / 1000.0) / (std::log(6.4) / 27.0);
+    return f / (200.0 / 3.0);
+}
+
+// Slaney mel filterbank (area-normalized), row-major fb[n_stft, n_mels]:
+//   fb[i,j] = clamp_min(0, min((all[i]-freqs[j])/diff[j], (freqs[j+2]-all[i])/diff[j+1]))
+//             * 2/(freqs[j+2]-freqs[j]).  Mirrors comfy.audio.MelScale exactly.
+void mel_filterbank(float* fb, int n_stft, int n_mels, int sr, double f_min, double f_max) {
+    std::vector<double> all(n_stft), mels(n_mels + 2), freqs(n_mels + 2), diff(n_mels + 1);
+    for (int i = 0; i < n_stft; ++i) all[i] = (double)(sr / 2) * (double)i / (double)(n_stft - 1);
+    const double m0 = mel_hz_to_mel(f_min), m1 = mel_hz_to_mel(f_max);
+    for (int i = 0; i <= n_mels + 1; ++i) mels[i] = m0 + (m1 - m0) * (double)i / (double)(n_mels + 1);
+    const double l27 = std::log(6.4) / 27.0;
+    for (int i = 0; i <= n_mels + 1; ++i)
+        freqs[i] = (mels[i] >= 15.0) ? 1000.0 * std::exp(l27 * (mels[i] - 15.0))
+                                     : (200.0 / 3.0) * mels[i];
+    for (int i = 0; i <= n_mels; ++i) diff[i] = freqs[i + 1] - freqs[i];
+    for (int j = 0; j < n_mels; ++j) {
+        const double ir = 1.0 / diff[j], ifl = 1.0 / diff[j + 1];
+        const double slaney = 2.0 / (freqs[j + 2] - freqs[j]);
+        for (int i = 0; i < n_stft; ++i) {
+            double v = std::min((all[i] - freqs[j]) * ir, (freqs[j + 2] - all[i]) * ifl);
+            if (v < 0.0) v = 0.0;
+            fb[(size_t)i * n_mels + j] = (float)(v * slaney);
+        }
+    }
+}
+
+// In-place iterative radix-2 FFT (Cooley-Tukey DIT), forward. n = power of 2.
+void mel_fft(float* re, float* im, int n) {
+    for (int i = 1, j = 0; i < n; ++i) {
+        int bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) { std::swap(re[i], re[j]); std::swap(im[i], im[j]); }
+    }
+    for (int len = 2; len <= n; len <<= 1) {
+        const float ang = (float)(-2.0 * MEL_PI / (double)len);
+        const float wr = std::cos(ang), wi = std::sin(ang);
+        const int half = len >> 1;
+        for (int i = 0; i < n; i += len) {
+            float cr = 1.0f, ci = 0.0f;
+            for (int k = 0; k < half; ++k) {
+                const float ar = re[i + k], ai = im[i + k];
+                const float br = re[i + k + half], bi = im[i + k + half];
+                const float tr = br * cr - bi * ci;
+                const float ti = br * ci + bi * cr;
+                re[i + k] = ar + tr;         im[i + k] = ai + ti;
+                re[i + k + half] = ar - tr;  im[i + k + half] = ai - ti;
+                const float nr = cr * wr - ci * wi;
+                ci = cr * wi + ci * wr;
+                cr = nr;
+            }
+        }
+    }
+}
+
+// Host f32 -> bf16, round-to-nearest-even (matches torch .to(bf16)).
+uint16_t mel_f32_to_bf16(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    const uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return (uint16_t)(u >> 16);
+}
+} // namespace
+
+size_t mel_frontend_t_mel(size_t T_wav) { return 1 + T_wav / (size_t)MEL_HOP; }
+
+ErrorCode waveform_to_mel_ct(const float* wav, size_t channels, size_t T_wav,
+                             uint16_t* mel_ct) {
+    if ((channels != 1 && channels != 2) || T_wav == 0) return ErrorCode::ERR_INVALID_SHAPE;
+    const size_t T_mel = mel_frontend_t_mel(T_wav);
+    const size_t pad = MEL_NFFT / 2;                       // 512, center reflect each side
+
+    static std::vector<float> hann(MEL_NFFT);
+    static std::vector<float> fb((size_t)MEL_NBINS * MEL_NMELS);
+    static bool inited = false;
+    if (!inited) {
+        mel_hann_window(hann.data(), MEL_NFFT);
+        mel_filterbank(fb.data(), MEL_NBINS, MEL_NMELS, MEL_SR, 0.0, (double)(MEL_SR / 2));
+        inited = true;
+    }
+
+    std::vector<float> padded(T_wav + 2 * pad);
+    std::vector<float> re(MEL_NFFT), im(MEL_NFFT), mag(MEL_NBINS);
+
+    for (int c = 0; c < 2; ++c) {
+        const float* src = (channels == 2) ? (wav + (size_t)c * T_wav) : wav;  // mono -> ch0
+        // Reflect pad (torch pad_mode="reflect"; edge sample NOT repeated).
+        for (size_t i = 0; i < pad; ++i)      padded[i] = src[pad - i];
+        for (size_t i = 0; i < T_wav; ++i)    padded[pad + i] = src[i];
+        for (size_t m = 0; m < pad; ++m)      padded[pad + T_wav + m] = src[T_wav - 2 - m];
+
+        for (size_t o = 0; o < T_mel; ++o) {
+            const float* base = padded.data() + o * MEL_HOP;
+            for (int n = 0; n < MEL_NFFT; ++n) { re[n] = base[n] * hann[n]; im[n] = 0.0f; }
+            mel_fft(re.data(), im.data(), MEL_NFFT);
+            for (int k = 0; k < MEL_NBINS; ++k) mag[k] = std::sqrt(re[k] * re[k] + im[k] * im[k]);
+            // mel[o,j] = sum_k mag[k]*fb[k,j]  (cache-friendly: k outer, j inner), then log.
+            float acc[MEL_NMELS];
+            for (int j = 0; j < MEL_NMELS; ++j) acc[j] = 0.0f;
+            for (int k = 0; k < MEL_NBINS; ++k) {
+                const float mk = mag[k];
+                const float* fbr = fb.data() + (size_t)k * MEL_NMELS;
+                for (int j = 0; j < MEL_NMELS; ++j) acc[j] += mk * fbr[j];
+            }
+            uint16_t* out = mel_ct + ((size_t)c * T_mel + o) * MEL_NMELS;
+            for (int j = 0; j < MEL_NMELS; ++j) {
+                const float v = acc[j] < 1e-5f ? 1e-5f : acc[j];
+                out[j] = mel_f32_to_bf16(std::log(v));
+            }
+        }
+    }
     return ErrorCode::OK;
 }
 

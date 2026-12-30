@@ -32,7 +32,7 @@ bool load_table(GGUFFile& g, const char* name, uint16_t* dst, void* raw_stage, s
 bool dm(void** p, size_t bytes) { return cudaMalloc(p, bytes) == cudaSuccess; }
 } // namespace
 
-ErrorCode dit_model_scratch_alloc(size_t Tv, size_t Ta, size_t Tp_v, size_t Tp_a, DitModelScratch& sc) {
+ErrorCode dit_model_scratch_alloc(size_t Tv, size_t Ta, size_t Tp_v, size_t Tp_a, DitModelScratch& sc, size_t qblock_ovr) {
     const size_t sv = Tv * VD, sa = Ta * AD, scv = Tp_v * VD, sca = Tp_a * AD;
     if (!dm((void**)&sc.ada_v, (14 * sv + 2 * scv) * 2)) return ErrorCode::ERR_CUDA_OOM;
     if (!dm((void**)&sc.ada_a, (14 * sa + 2 * sca) * 2)) return ErrorCode::ERR_CUDA_OOM;
@@ -49,7 +49,8 @@ ErrorCode dit_model_scratch_alloc(size_t Tv, size_t Ta, size_t Tp_v, size_t Tp_a
     const size_t work_n = Tv * 32768 + Tp_v * VD + (1u << 20);
     // Query-blocked attention: scores/probs only need qblk*Tv (max Tkv=Tv, video self-attn),
     // not Tv*Tv. At D=30 (Tv=34944): 143M elems (scores 573MB + probs 286MB) vs 1221M (7.3GB).
-    const size_t qblk = LTX_ATTN_QBLOCK < Tv ? LTX_ATTN_QBLOCK : Tv;
+    const size_t qblk_want = qblock_ovr > 0 ? qblock_ovr : LTX_ATTN_QBLOCK;
+    const size_t qblk = qblk_want < Tv ? qblk_want : Tv;
     const size_t scores_n = qblk * Tv;
     const size_t raw_n = 64u * 1024 * 1024, wtile_n = 16384 * VD, btile_n = 32768;
     if (!dm((void**)&act.work, work_n * 2)) return ErrorCode::ERR_CUDA_OOM;

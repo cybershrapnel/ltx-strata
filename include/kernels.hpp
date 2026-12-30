@@ -186,11 +186,19 @@ void unpatchify4_pl_gpu(const uint16_t* x, uint16_t* out, size_t T, size_t H, si
 void pixel_norm_pl_gpu(const uint16_t* x, uint16_t* out, size_t N, size_t C, float eps);
 // Audio VAE: 2D causal conv im2col (time-front zero-pad 2, freq zero-pad 1), position-last.
 void im2col2d_causal_pl_gpu(const uint16_t* x, uint16_t* col, size_t T, size_t F, size_t C);
+// Audio VAE ENCODE Downsample: stride-2 causal im2col (time-front pad 2, freq right-pad 1,
+// Conv2d k3 s2 both axes). col[(t_out*F_out+f_out), c*9+dt*3+df]=x[2*t_out+dt-2, 2*f_out+df, c].
+void im2col2d_causal_s2_gpu(const uint16_t* x, uint16_t* col, size_t T, size_t F, size_t C,
+                            size_t T_out, size_t F_out);
 // Nearest x2 upsample, position-last [T,F,C] -> [2T,2F,C].
 void nearest_upsample2d_pl_gpu(const uint16_t* x, uint16_t* out, size_t T, size_t F, size_t C);
 // Audio VAE denormalize + transpose: lat CT [8,T,F] -> PL [T,F,8], per-patch stats (c*F+f).
 void denorm_patch_pl_gpu(const uint16_t* lat, uint16_t* out, size_t T, size_t F,
                          const uint16_t* stdm, const uint16_t* meanm);
+// Audio VAE ENCODE tail (fused): encoder conv_out PL [T,F,16] (mean+logvar) -> normalized
+// latent CT [8,T,F]. mode=first 8 ch; (x-mean)/std per patch (c*F+f), per-op bf16 rounding.
+void enc_mode_norm_pl_ct_gpu(const uint16_t* x_pl, uint16_t* out_ct, size_t T, size_t F,
+                             const uint16_t* stdm, const uint16_t* meanm);
 
 // ---- BigVGAN vocoder kernels (channel-first [C,T], bf16, fp32 accumulate) ----
 void conv1d_cf_gpu(const uint16_t* x, const uint16_t* w, const uint16_t* b, uint16_t* y,
