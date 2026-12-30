@@ -1,6 +1,8 @@
 # LTX-2.5 Mode — research & port plan
 
-**Status: research complete (2026-12-30), implementation not started.**
+**Status: P0 research COMPLETE with hard data (§7, 2026-12-30 night). Implementation
+starting: GGUF loader compat (3 dequant types + bias-free FF) then Gemma-4 encoder port.
+First 2.5 GGUF (distilled UD-Q4_K_XL) downloading to J:.**
 Everything below was verified against: the HuggingFace `Lightricks/LTX-2.5`
 file list, the `Lightricks/LTX-2` README (the 2.5 reference code, Apache-2.0),
 the installed ComfyUI 0.49.3 (`comfy/ldm/lightricks/`, `comfy_extras/nodes_lt*.py`,
@@ -104,8 +106,11 @@ mlx q4/q8 (Apple). HF download for the quick-start set ≈ **66 GiB** (bf16).
   dequant loader consume it as-is?). Diff `comfy/text_encoders/gemma4.py` vs
   the gemma3 implementation. Answer §6.
 - **P1 — Gemma-4-12B-with-proj encoder port.** Biggest unknown; version-locked
-  (`gemma4-12b-ltx-v1`). Our gemma3 C++ port is the scaffolding; ComfyUI's
-  gemma4.py is the reference. Risk: HIGH.
+  (`gemma4-12b-ltx-v1`; the 2.5 equivalent is `gemma4-12b-with-proj`). Our gemma3
+  C++ port is the scaffolding; ComfyUI's
+  gemma4.py is the reference. Risk: **MEDIUM** — §7.3: 12B dims are IDENTICAL to the
+  gemma3-12b port (3840/15360/48L, GQA 16/8); delta = k_eq_v value path, sliding
+  pattern, rope-group details. First step: unsloth `gemma4-with-proj` Q4_K_M GGUF.
 - **P2 — transformer port.** 2.5 22B deltas on the existing DiT engine;
   distilled-standalone path; duration-head integration; multi-shot
   conditioning; GGUF via existing dequant (new tensor map). Risk: MEDIUM-HIGH.
@@ -140,8 +145,12 @@ mlx q4/q8 (Apple). HF download for the quick-start set ≈ **66 GiB** (bf16).
 
 ## 6. Open questions (answer in P0 before writing engine code)
 
-1. unsloth GGUF tensor layout vs our loader — names/shapes/dtypes diff.
-2. gemma4-with-proj internals + how the version check is enforced.
+1. ~~unsloth GGUF tensor layout vs our loader~~ **ANSWERED (§7.1/§7.2):** name diff
+   = 96 ff-bias deletions + 1 addition (`keyframes_abs_pos_embedding`); dev Q4_K_M
+   loads as-is today; UD-Q4_K_XL needs Q2_K/Q3_K/Q8_0 dequant (sources located).
+2. ~~gemma4-with-proj internals~~ **MOSTLY ANSWERED (§7.3):** 12B config dims ==
+   gemma3-12b; k_eq_v; sliding `[1024×5, False]`. Residual: version-lock enforcement
+   detail + head_dim confirmation during port.
 3. Multi-shot conditioning API — how shots/scenes are specified (script?
    token layout?), and whether mode-1 chaining should become multi-shot.
 4. `comfy_extras/nodes_ar_video.py` (EmptyARVideoLatent / SamplerARVideo /
@@ -151,7 +160,112 @@ mlx q4/q8 (Apple). HF download for the quick-start set ≈ **66 GiB** (bf16).
 7. When ComfyUI ships 2.5 nodes (0.49.3 has gemma4 + duration head + nvfp4 ops
    but NO 2.5 LTX nodes / convrot / NADiffusion) — secondary blueprint.
 
-## 7. Carries over unchanged
+## 7. P0 findings — hard data (2026-12-30 night)
+
+Verified against the real files tonight: GGUF headers via HTTP range-fetch + parse
+(no 13 GB download needed for the map), reference repo cloned to `J:\LTX-2`
+(7 MB, depth-1), engine source inspected.
+
+### 7.1 Transformer tensor map (GGUF v3 headers)
+
+| File | Tensors | Size | Types |
+|---|---|---|---|
+| 2.3 dev Q4_K_M (local, running today) | 4444 | 13.31 GiB | F32 2672, Q4_K 1214, Q6_K 326, Q5_K 204, BF16 28 |
+| 2.5 dev Q4_K_M (unsloth) | 4349 | 12.65 GiB | F32 2577, Q4_K 1216, BF16 332, Q6_K 224 |
+| 2.5 distilled UD-Q4_K_XL (unsloth) | 4349 | 13.04 GiB | F32 2577, BF16 332, Q4_K 311, Q5_K 297, Q3_K 284, Q2_K 232, Q6_K 226, Q8_0 90 |
+
+Both 2.5 files: `general.architecture = ltxv` (same as 2.3). Name diff 2.3dev→2.5dev:
+- **96 deletions** = every `transformer_blocks.N.ff.net.{0,2}.bias` (48 blocks × 2) —
+  2.5's feed-forward is **bias-free** (CHANGELOG 1.6.1: fused bias-free
+  linear+GELU-tanh kernel, `LinearGELUNoBiasPass`).
+- **1 addition** = `keyframes_abs_pos_embedding` (lazy parameter, reference
+  `model.py:172-197`; keyframe-conditioning slot — new, engine has nothing yet).
+- Everything else matches by name; scale-shift tables identical shapes
+  (`[2048,2] [4096,2] [2048,9] [4096,9] [2048,5] [4096,5]`); a2v CA tables in both.
+  `dit_block.cpp:344-349` already loads exactly those names via `get()`.
+- No duration/shot/multi/camera/upsampler tensors inside the transformer GGUF —
+  duration head is its own file; multi-shot lives in conditioning/pipelines.
+
+### 7.2 Loader-compat verdict (the "can we C++ it" answer for the DiT)
+
+- **2.5 dev Q4_K_M loads with the CURRENT `gguf.cpp` as-is** — its type set
+  {F32, BF16, Q4_K, Q6_K} is fully implemented (`gguf.cpp:479` only rejects unknown).
+- **UD-Q4_K_XL needs 3 dequant functions ported**: Q2_K, Q3_K, Q8_0. Sources:
+  `J:\ComfyUI-Dekstop\ComfyUI\ComfyUI\custom_nodes\ComfyUI-GGUF\dequant.py`
+  (Q8_0 line 65, Q3_K line 197, Q2_K next) — the engine already mirrors this exact
+  file for Q4_K ("validated against GGUFReader", `gguf.cpp:3`).
+- **FF bias fix**: `dit_block.cpp:338-339` unconditionally gets `net.0.proj.bias` +
+  `net.2.bias`; 2.5 lacks them → make optional + a bias-less `linear()` path. Math
+  unchanged: reference `gelu_approx.py` = `F.gelu(proj(x), approximate="tanh")`,
+  then bias-less `Linear` out.
+- `keyframes_abs_pos_embedding`: new weight slot + conditioning wiring (P2+; not
+  needed for basic T2V/A2V first render).
+
+### 7.3 Gemma-4-12B-with-proj (encoder port scope — better than feared)
+
+`comfy/text_encoders/gemma4.py` (1756 lines; NOTE: comfy has no gemma3.py — the
+gemma4 module subsumes the family):
+- `Gemma4_12B_Config`: hidden **3840**, intermediate **15360**, layers **48**,
+  heads **16**, kv heads **8** (GQA 2:1) — **dims identical to the engine's
+  gemma3-12b port** (`gemma3.cu`: `QO = NH*HD = 4096`, GQA h→h/2, dual rope groups,
+  sliding-window causal kernel). head_dim is passed at construction (confirm 256 →
+  inner 4096 during port).
+- Deltas to port: **`attention_k_eq_v = True`** — V reuses the K projection with NO
+  v_proj weight: `xv = rms_norm(xk_raw)` (weight-free norm, pre-k_norm/pre-rope;
+  `gemma4.py:219-222`); sliding pattern `[1024,1024,1024,1024,1024,False]` (window
+  schedule semantics to confirm); `num_global_key_value_heads = 1`; split-half RoPE
+  ("kitchen" kernel, bitwise-equal to unfused with bf16 freqs); `q_norm/k_norm =
+  RMSNorm(head_dim)` — same as gemma3; `hidden_size_per_layer_input = 0` for 12B
+  (disabled ✓ no side-input); `suppress_tokens [258883, 258882]`.
+- Engine scaffold: `gemma3.cpp` (197) + `gemma3.cu` (297) = **494 lines total** →
+  gemma4 port risk is **MEDIUM** (config + attention value-path + window params),
+  not HIGH as first estimated.
+- Distribution: unsloth `ltx-2.5-22b-gemma4-with-proj-{BF16,Q4_K_M,Q8_0}.gguf` —
+  encoder+projection in ONE file, ungated, types gguf.cpp already reads. Replaces
+  today's fp4-mixed safetensors + separate projection file for 2.5 mode.
+- Tokenizer: same gemma sentencepiece family → engine `tokenizer.cpp` reusable.
+
+### 7.4 Reference repo map (`J:\LTX-2`, Apache-2.0, CHANGELOG to 1.6.3)
+
+- `ltx-core/model/transformer/`: model.py, transformer.py, feed_forward.py,
+  gelu_approx.py, adaln.py, attention.py, rope.py, modality.py, text_projection.py,
+  timestep_embedding.py, model_configurator.py (2.5 defaults: 48 layers, rms_norm,
+  qk_norm rms, gelu-approximate, rope "split", max_pos [20,2048,2048], audio
+  cross-dim 2048 — engine geometry matches), transformer_args.py.
+- `ltx-core/`: duration_head/, model/audio_vae/ (attention.py, causal_conv_2d,
+  vocoder), model/video_vae/, model/upsampler/ (blur_downsample), quantization/,
+  text_encoders/, conditioning/ (keyframe_cond, keyframe_slots, reference_audio_cond,
+  reference_video_cond, noise_mask_cond, latent_cond, mask_cond), loader/
+  (model_builder, streaming_model), tiling.py, modality_tiling.py, multigpu/, color/.
+- `ltx-pipelines/`: distilled(+_mgpu), dfr_pipeline(+dfr_stages, dfr_helpers,
+  dfr_mgpu), ic_lora(+hdr_ic_lora), a2vid_two_stage, ti2vid_one/two_stages(+_hq),
+  dubit, retake, t2a_one_stage, chunks/ (long-form chunking), multigpu/, marking/,
+  alpha_gen, iclora_utils.
+- `pipeline-selection.md` decision tree == our app map: Retake ≈ region regenerate,
+  A2VidTwoStage = A2V, ICLora = V2V (VideoConditionByKeyframeIndex), TI2Vid +
+  ImageGuide = our pins, DFR = production tier (detailing IC-LoRA + generated
+  keyframes + spatial/temporal 2x/4x), DubIt = dubbing-mode candidate,
+  T2A = text-to-audio (new mode idea), HDRICLora = SDR→HDR.
+- `conditioning.md`: ImageReplace must sit on causal-latent boundaries (frame 0,
+  1+8k…); ImageGuide = ANY frame + strength → matches engine pin semantics.
+- CHANGELOG highlights: 1.6.3 CUDA-graph `with_active_weights`; 1.6.2
+  OutOfClipGuideRepeat + NEGATIVE-frame guides (keyframe before frame 0!); 1.6.1
+  ACES2065_1/AP0 HDR + bias-free FF kernel fusion; 1.6.0 STG gate fix + ICLora
+  audio input (frozen clean target — same pattern as our A2V) + t2a pipeline.
+- `MODELS-LTX-2.3.md`: official 2.3 checkpoints are single-file bundles
+  (transformer+video VAE+audio VAE+text-projection); 2.5 weights are split per
+  component and **not interchangeable** with the 2.3 files. Our community-GGUF
+  stack remains the consumer-card path for both.
+
+### 7.5 Downloads & access status
+
+- `ltx-2.5-22b-distilled-UD-Q4_K_XL.gguf` → `J:\ComfyUI-Dekstop\ComfyUI\ComfyUI\
+  models\diffusion_models\` (downloading tonight ~8 MB/s, resumable `curl -C -`).
+- Official `Lightricks/LTX-2.5` bf16 set = **gated (HTTP 401)** — needs the owner's
+  HF token; only required later for Python parity references. unsloth GGUF family
+  is ungated (both header fetches returned HTTP 206).
+
+## 8. Carries over unchanged
 
 Swarm (clips + MV slices + orig carry), full-mode orchestration (splitters,
 manifests, concat, orig-mux), the knobs framework + plain refusals, temporal
