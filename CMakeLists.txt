@@ -49,6 +49,8 @@ set(SOURCES
     src/text_projection.cpp
     src/gemma3.cpp
     src/gemma3.cu
+    src/gemma4.cpp
+    src/gemma4.cu
     src/tokenizer.cpp
     src/dit_model.cpp
     src/dit_wrapper.cpp

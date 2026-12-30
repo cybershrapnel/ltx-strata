@@ -16,6 +16,7 @@
 #include "vocoder.hpp"
 #include "text_projection.hpp"
 #include "gemma3.hpp"
+#include "gemma4.hpp"
 #include "tokenizer.hpp"
 #include "dit_model.hpp"
 #include "dit_wrapper.hpp"
@@ -1969,6 +1970,99 @@ int gemma3_fwd_test_cmd(const std::string& st_path, const std::string& prompt) {
     cudaFree(d_hidden);
     gemma3_free(w);
     std::printf("GEMMA3 FWD: PASS\n");
+    return 0;
+}
+
+// --gemma4-load-test: open + load gemma4-12b-with-proj-ltx-2.5 safetensors
+// (LTX-2.5 text front-end), verify per-layer geometry + the bundled projection.
+int gemma4_load_test_cmd(const std::string& st_path) {
+    SafetensorsFile st;
+    if (st.open(st_path) != ErrorCode::OK) { std::printf("gemma4: safetensors open FAIL\n"); return 1; }
+    Gemma4Weights w;
+    Gemma4Status rc = gemma4_load(st, w);
+    if (rc != Gemma4Status::OK) { std::printf("gemma4: load FAIL (%d)\n", (int)rc); return 1; }
+    std::printf("gemma4 loaded: %d layers, hidden=%d, vocab=%d, eps=%g\n",
+                (int)w.layers.size(), w.hidden, w.vocab, w.rms_eps);
+    int n_slide = 0, n_glob = 0;
+    for (auto& L : w.layers) (L.sliding_window > 0) ? n_slide++ : n_glob++;
+    const Gemma4LayerW& L0 = w.layers[0];
+    const Gemma4LayerW& L5 = w.layers[5];
+    std::printf("sliding=%d global=%d\n", n_slide, n_glob);
+    std::printf("layer0 (sliding): HD=%d NH=%d NKV=%d q=%p v=%p win=%d\n",
+                L0.head_dim, L0.n_heads, L0.n_kv_heads, (void*)L0.q.w, (void*)L0.v.w, L0.sliding_window);
+    std::printf("layer5 (global):  HD=%d NH=%d NKV=%d q=%p v=%p win=%d\n",
+                L5.head_dim, L5.n_heads, L5.n_kv_heads, (void*)L5.q.w, (void*)L5.v.w, L5.sliding_window);
+    // the LTX projection lives in the SAME file (with-proj) — verify it loads
+    TextProjW tpw;
+    if (text_projection_load(st, tpw) != ErrorCode::OK) { std::printf("gemma4: text_projection load FAIL\n"); return 1; }
+    std::printf("textproj: L=%d D=%d out_v=%d out_a=%d wv=%p\n", tpw.L, tpw.D, tpw.out_v, tpw.out_a, (void*)tpw.wv.data);
+    std::printf("GEMMA4 LOAD: PASS\n");
+    return 0;
+}
+
+// --gemma4-fwd-test: full LTX-2.5 text stack on placeholder tokens:
+// gemma4_forward (49 taps) -> DualLinearProjection (same file) -> v/a contexts.
+// Tokenizer integration comes later; tokens here are fixed valid ids.
+int gemma4_fwd_test_cmd(const std::string& st_path, const std::string& prompt) {
+    SafetensorsFile st;
+    if (st.open(st_path) != ErrorCode::OK) { std::printf("gemma4 fwd: safetensors open FAIL\n"); return 1; }
+    Gemma4Weights w;
+    if (gemma4_load(st, w) != Gemma4Status::OK) { std::printf("gemma4 fwd: load FAIL\n"); return 1; }
+    TextProjW tpw;
+    if (text_projection_load(st, tpw) != ErrorCode::OK) { std::printf("gemma4 fwd: textproj load FAIL\n"); return 1; }
+    std::printf("gemma4 loaded: %d layers, hidden=%d, vocab=%d\n", (int)w.layers.size(), w.hidden, w.vocab);
+
+    std::vector<int32_t> tokens = {2, 107, 3048, 659, 496, 11045, 16326, 236761, 106, 107, 105, 4368, 107};
+    int S = (int)tokens.size();
+    std::printf("prompt: '%s' -> %d tokens (placeholder)\n", prompt.c_str(), S);
+    if (lt_init_workspace(64ull * 1024 * 1024) != KernelStatus::OK) { std::printf("lt ws FAIL\n"); return 1; }
+
+    uint16_t* d_hidden = nullptr;
+    cudaMalloc(&d_hidden, (size_t)49 * S * w.hidden * 2);
+    std::printf("running gemma4_forward ...\n");
+    Gemma4Status rc = gemma4_forward(w, tokens.data(), S, d_hidden, 0, 0);
+    if (rc != Gemma4Status::OK) { std::printf("gemma4 fwd FAIL (%d)\n", (int)rc); cudaFree(d_hidden); return 1; }
+
+    std::vector<uint16_t> h_hidden((size_t)49 * S * w.hidden);
+    cudaMemcpy(h_hidden.data(), d_hidden, h_hidden.size() * 2, cudaMemcpyDeviceToHost);
+    auto stats = [&](const uint16_t* p, size_t n, const char* tag) {
+        double mean = 0, mx = 0;
+        for (size_t i = 0; i < n; i++) { double f = bf16_to_f32_host(p[i]); mean += f; if (std::fabs(f) > mx) mx = std::fabs(f); }
+        std::printf("%s: mean=%.4f maxabs=%.4f first5=", tag, mean / (double)n, mx);
+        for (int i = 0; i < 5 && i < (int)n; i++) std::printf("%u ", p[i]);
+        std::printf("\n");
+    };
+    stats(&h_hidden[0], (size_t)S * w.hidden, "tap 0 (embedding)");
+    stats(&h_hidden[(size_t)48 * S * w.hidden], (size_t)S * w.hidden, "tap 48 (final norm)");
+
+    // projection (weights H2D once, same pattern as encode_prompt_to_context)
+    uint16_t *d_wv=nullptr,*d_bv=nullptr,*d_wa=nullptr,*d_ba=nullptr;
+    uint16_t *d_video=nullptr,*d_audio=nullptr,*d_aggv=nullptr,*d_agga=nullptr; float* d_rstd=nullptr;
+    cudaMalloc(&d_wv, tpw.wv.numel*2); cudaMemcpy(d_wv, tpw.wv.data, tpw.wv.numel*2, cudaMemcpyHostToDevice);
+    cudaMalloc(&d_bv, tpw.bv.numel*2); cudaMemcpy(d_bv, tpw.bv.data, tpw.bv.numel*2, cudaMemcpyHostToDevice);
+    cudaMalloc(&d_wa, tpw.wa.numel*2); cudaMemcpy(d_wa, tpw.wa.data, tpw.wa.numel*2, cudaMemcpyHostToDevice);
+    cudaMalloc(&d_ba, tpw.ba.numel*2); cudaMemcpy(d_ba, tpw.ba.data, tpw.ba.numel*2, cudaMemcpyHostToDevice);
+    const size_t M = S, K = (size_t)tpw.L * tpw.D;
+    cudaMalloc(&d_video, M*tpw.out_v*2); cudaMalloc(&d_audio, M*tpw.out_a*2);
+    cudaMalloc(&d_aggv, M*K*2); cudaMalloc(&d_agga, M*K*2); cudaMalloc(&d_rstd, M*tpw.L*4);
+    if (text_projection_forward(tpw, d_hidden, 1, S, d_wv, d_bv, d_wa, d_ba,
+                                d_video, d_audio, d_aggv, d_agga, d_rstd) != ErrorCode::OK) {
+        std::printf("gemma4 textproj fwd FAIL\n");
+        cudaFree(d_wv); cudaFree(d_bv); cudaFree(d_wa); cudaFree(d_ba);
+        cudaFree(d_video); cudaFree(d_audio); cudaFree(d_aggv); cudaFree(d_agga); cudaFree(d_rstd);
+        cudaFree(d_hidden);
+        return 1;
+    }
+    std::vector<uint16_t> v_ctx(M*tpw.out_v), a_ctx(M*tpw.out_a);
+    cudaMemcpy(v_ctx.data(), d_video, v_ctx.size()*2, cudaMemcpyDeviceToHost);
+    cudaMemcpy(a_ctx.data(), d_audio, a_ctx.size()*2, cudaMemcpyDeviceToHost);
+    stats(v_ctx.data(), v_ctx.size(), "v_ctx [S,4096]");
+    stats(a_ctx.data(), a_ctx.size(), "a_ctx [S,2048]");
+    cudaFree(d_wv); cudaFree(d_bv); cudaFree(d_wa); cudaFree(d_ba);
+    cudaFree(d_video); cudaFree(d_audio); cudaFree(d_aggv); cudaFree(d_agga); cudaFree(d_rstd);
+    cudaFree(d_hidden);
+    gemma4_free(w);
+    std::printf("GEMMA4 FWD+E2E: PASS\n");
     return 0;
 }
 
@@ -7085,6 +7179,10 @@ int main(int argc, char** argv) {
         return gemma3_test_cmd(argv[2]);
     if (mode == "--gemma3-fwd-test" && argc > 3)
         return gemma3_fwd_test_cmd(argv[2], argv[3]);
+    if (mode == "--gemma4-load-test" && argc > 2)
+        return gemma4_load_test_cmd(argv[2]);
+    if (mode == "--gemma4-fwd-test" && argc > 3)
+        return gemma4_fwd_test_cmd(argv[2], argv[3]);
     if (mode == "--gemma3-e2e-test" && argc > 4) {
         bool chat_tpl = (argc > 5) && (std::string(argv[5]) == "1" || std::string(argv[5]) == "true");
         return gemma3_e2e_test_cmd(argv[2], argv[3], argv[4], chat_tpl);
