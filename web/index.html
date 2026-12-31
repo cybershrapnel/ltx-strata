@@ -430,6 +430,11 @@ pre#console.idle::after{content:"";display:inline-block;width:7px;height:13px;ba
         <div class="card-body">
           <div class="slots" id="slots"></div>
           <div class="note" style="margin-top:12px">Pin <b>first</b>, <b>middle</b> or <b>last</b> keyframes and set how strongly each guides the motion. Each position fits only one image.</div>
+          <div style="margin-top:12px;padding-top:10px;border-top:1px solid rgba(255,255,255,.07)">
+            <div class="field-label">🎨 Klein premake <span class="kn-def">generate the start image with FLUX.2 Klein</span></div>
+            <input type="text" id="kleinPrompt" placeholder="Optional — describe the image to generate (e.g. kingfisher on a fishing net at dawn)" style="width:100%">
+            <div class="note" style="margin-top:6px">Three ways to get a start image: <b>1)</b> original — drop your own image in the slots above. <b>2)</b> Klein premake — type a prompt here; the app generates the image and uses it as the start image. <b>3)</b> native in-app Klein generation (arrives with the Klein C++ port — same option, no ComfyUI needed). Today the premake backend is your local ComfyUI, auto-started if needed.</div>
+          </div>
           <div class="cond-collapse" id="condCollapse">
             <button class="cond-head" id="condHead" aria-expanded="false">
               <span class="cond-head-lbl">Audio / video drive</span>
@@ -948,6 +953,8 @@ async function generate(){
   let body = `prompt:${b64enc(prompt)}\nnegative:${b64enc($("negative").value.trim())}\nduration:${dur}\nseed:${seed}\nvariant:${($("variant") && $("variant").value) || "2.3"}\n`;
   if (fullMode && fullImgMode === "2") { for (const im of imgSet) body += `image:${im.path}|${im.strength!=null?im.strength:1}|${im.role}\n`; }
   else { for (const s of imgs) body += `image:${s.path}|${s.strength}|${s.pos}\n`; }
+  const kp = ($("kleinPrompt").value||"").trim();
+  if (kp) body += `klein:${b64enc(kp)}\n`;
   if (vidPath){ const vs=$("vidStrength")?$("vidStrength").value:"1"; body += `video:${vidPath}|${vs}\n`; }
   if (audPath){ body += `audio:${audPath}\n`; }
   if (fullMode) body += "full:1\nfullmode:" + fullImgMode + "\n";

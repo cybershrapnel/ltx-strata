@@ -1059,6 +1059,7 @@ std::string load_ui_html() {
 // POST /api/generate — marker body: prompt:<b64>, duration:<s>, seed:<n>,
 // image:<path>|<strength>|<position> (repeated). Builds the engine's exact
 // --generate arg list, creates a timestamped run folder, writes the prompt file.
+std::string b64_encode(const std::string& in);   // defined in the swarm section below
 std::string do_generate(const std::string& body) {
     std::string prompt, negative, dur, seed = "42", variant;
     std::string video;             // "path|strength" for V2V conditioning
@@ -1070,6 +1071,11 @@ std::string do_generate(const std::string& body) {
     // means "engine default"; the engine validates and refuses plainly).
     std::string steps, refine, qblock, tilew, chunk, carry, res, chain;
     std::vector<std::string> imgs;
+    // Klein premake image source: "klein:<b64>" generates the start image with FLUX.2
+    // Klein (tools/klein_gen.py) and uses it as the first-frame pin. Three ways to get
+    // a start image: original (user pins), Klein premake (this), native Klein (future
+    // C++ backend — same plumbing, swapped tool).
+    std::string klein_prompt, klein_seed, klein_steps, klein_size;
     for (const std::string& line : split_lines(body)) {
         size_t c = line.find(':');
         if (c == std::string::npos) continue;
@@ -1079,6 +1085,10 @@ std::string do_generate(const std::string& body) {
         else if (k == "duration") dur = v;
         else if (k == "seed")     seed = v;
         else if (k == "image")    imgs.push_back(v);
+        else if (k == "klein")       klein_prompt = b64_decode(v);
+        else if (k == "klein_seed")  klein_seed = v;
+        else if (k == "klein_steps") klein_steps = v;
+        else if (k == "klein_size")  klein_size = v;
         else if (k == "video")    video = v;
         else if (k == "audio")    audio = v;
         else if (k == "full")     full = (v == "1" || v == "true");
@@ -1093,6 +1103,51 @@ std::string do_generate(const std::string& body) {
         else if (k == "fullmode") fullmode = v;
         else if (k == "fullswarm") fullswarm = (v == "1" || v == "true");
         else if (k == "variant")   variant = v;
+    }
+    // --- Klein premake (image-source option): generate the start image BEFORE
+    // validation/arg build so the generated pin flows through the normal path. ---
+    std::string klein_image;
+    if (!klein_prompt.empty()) {
+        std::string py    = cfg_get("klein_python", "J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\.venv\\Scripts\\python.exe");
+        std::string tool  = cfg_get("klein_tool", exe_dir() + "\\..\\tools\\klein_gen.py");
+        std::string comfy = cfg_get("klein_comfy", "J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI");
+        std::string port  = cfg_get("klein_port", "8190");
+        std::string kw = "1024", kh = "1024";
+        { const size_t xb = klein_size.find('x');
+          if (xb != std::string::npos && xb > 0 && xb + 1 < klein_size.size()) { kw = klein_size.substr(0, xb); kh = klein_size.substr(xb + 1); } }
+        std::string cmd = quote_win(py) + " " + quote_win(tool) +
+                          " --prompt-b64 " + b64_encode(klein_prompt) +
+                          " --comfy-dir " + quote_win(comfy) + " --port " + port +
+                          " --width " + kw + " --height " + kh;
+        if (!klein_seed.empty())  cmd += " --seed " + klein_seed;
+        if (!klein_steps.empty()) cmd += " --steps " + klein_steps;
+        std::string gout;
+        if (FILE* pp = _popen(cmd.c_str(), "r")) {
+            char buf[4096]; size_t n;
+            while ((n = fread(buf, 1, sizeof buf, pp)) > 0) gout.append(buf, n);
+            int rc = _pclose(pp);
+            if (rc != 0 && gout.find("\"image\"") == std::string::npos)
+                return std::string("{\"started\":false,\"error\":\"Klein image generation failed: ") + jesc(gout.substr(0, 300)) + "\"}";
+        } else {
+            return std::string("{\"started\":false,\"error\":\"Klein image generation failed: could not run ") + jesc(py) + "\"}";
+        }
+        size_t ip = gout.find("\"image\": \"");
+        if (ip == std::string::npos) ip = gout.find("\"image\":\"");
+        if (ip == std::string::npos)
+            return std::string("{\"started\":false,\"error\":\"Klein generation returned no image: ") + jesc(gout.substr(0, 300)) + "\"}";
+        ip = gout.find(':', ip) + 1;
+        while (ip < gout.size() && (gout[ip] == ' ' || gout[ip] == '"')) ++ip;
+        std::string p;
+        for (size_t j = ip; j < gout.size(); ++j) {
+            char c = gout[j];
+            if (c == '\\' && j + 1 < gout.size()) { char n2 = gout[++j]; if (n2 == '"' || n2 == '\\' || n2 == '/') { p += n2; continue; } p += '\\'; p += n2; continue; }
+            if (c == '"') break;
+            p += c;
+        }
+        if (p.empty() || !file_exists_(p))
+            return std::string("{\"started\":false,\"error\":\"Klein generation reported a missing image: ") + jesc(p) + "\"}";
+        klein_image = p;
+        imgs.insert(imgs.begin(), klein_image + "|1.0|first");
     }
     if (dur.empty()) dur = "5";
     // Variant: "2.3" (default) = the byte-exact regression path. "2.5" remaps
@@ -1256,6 +1311,8 @@ std::string do_generate(const std::string& body) {
     // negative_gui.txt too). The distilled LTX-2.3 engine is CFG-free and does
     // not consume it yet — kept so every run is self-documenting + future-proof.
     write_bytes(run_dir + "\\negative_gui.txt", negative);
+    if (!klein_image.empty())
+        write_bytes(run_dir + "\\klein_gui.txt", "klein_prompt: " + klein_prompt + "\nklein_image: " + klein_image + "\n");
     std::vector<std::string> args = {
         full ? "--generate-full" : "--generate",
         gemma, textproj, run_dir + "\\prompt_gui.txt", run_dir,
