@@ -72,6 +72,10 @@ std::string jesc(const std::string& s) {
 
 // Quote one argument per the MSVC command-line rules (handles spaces).
 std::string quote_win(const std::string& s) {
+    // An EMPTY argument must survive as a quoted empty token (""), otherwise the
+    // command line has a bare gap the CRT argv parser skips and positional args
+    // (lora/seed/dur) shift left — the 2.5 variant (no LoRA) hit exactly this.
+    if (s.empty()) return "\"\"";
     bool need = false;
     for (char c : s) if (c == ' ' || c == '\t' || c == '"') { need = true; break; }
     if (!need) return s;
@@ -503,6 +507,17 @@ const ModelDef MODEL_DEFAULTS[] = {
     { "ups",      "J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\models\\latent_upscale_models\\ltx-2.3-spatial-upscaler-x2-1.1.safetensors" },
     { "vaev",     "J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\models\\vae\\LTX23_video_vae_bf16.safetensors" },
     { "vaee",     "J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\models\\vae\\LTX23_audio_vae_bf16.safetensors" },
+    // LTX-2.5 set (variant=2.5): gemma4 encoder (bundles the text projection
+    // under the 2.3 projection's tensor names), distilled UD-Q4_K_XL DiT
+    // (self-contained — no LoRA), and the 2.5 VAE/upscaler weights. The 2.5
+    // VAE/upscaler architectures are VERIFIED IDENTICAL to 2.3 (tensor-name
+    // set diffs empty: 170/170 video, 1329/1329 audio, 72/72 upscaler), so
+    // the same engine code consumes them — only the paths change.
+    { "gemma4",   "J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\models\\text_encoders\\gemma4-12b-with-proj-ltx-2.5-bf16.safetensors" },
+    { "gguf25",   "J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\models\\diffusion_models\\ltx-2.5-22b-distilled-UD-Q4_K_XL.gguf" },
+    { "ups25",    "J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\models\\latent_upscale_models\\ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors" },
+    { "vaev25",   "J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\models\\vae\\ltx-2.5-video-vae-conv-bf16.safetensors" },
+    { "vaee25",   "J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\models\\vae\\ltx-2.5-audio-vae-bf16.safetensors" },
 };
 
 bool file_exists_(const std::string& p) {
@@ -1045,7 +1060,7 @@ std::string load_ui_html() {
 // image:<path>|<strength>|<position> (repeated). Builds the engine's exact
 // --generate arg list, creates a timestamped run folder, writes the prompt file.
 std::string do_generate(const std::string& body) {
-    std::string prompt, negative, dur, seed = "42";
+    std::string prompt, negative, dur, seed = "42", variant;
     std::string video;             // "path|strength" for V2V conditioning
     std::string audio;             // "path" for A2V audio conditioning (source music)
     bool full = false;             // full music video mode: split audio -> segments -> concat
@@ -1077,13 +1092,27 @@ std::string do_generate(const std::string& body) {
         else if (k == "chain")    chain = v;
         else if (k == "fullmode") fullmode = v;
         else if (k == "fullswarm") fullswarm = (v == "1" || v == "true");
+        else if (k == "variant")   variant = v;
     }
     if (dur.empty()) dur = "5";
+    // Variant: "2.3" (default) = the byte-exact regression path. "2.5" remaps
+    // the component paths to the LTX-2.5 set; the engine gets --variant 2.5
+    // --tok <gemma3 file> because the tokenizer is the SAME sentencepiece
+    // (raw encodes proven identical; only <unused*> control pieces differ).
+    if (variant.empty()) variant = cfg_get("variant", "2.3");
+    const bool v25 = (variant == "2.5");
+    std::string gemma3_orig = model_path("gemma3");
     std::string gemma = model_path("gemma3"), textproj = model_path("textproj"),
                 gguf = model_path("gguf"), lora = model_path("lora"),
                 ups = model_path("ups"), vaev = model_path("vaev"), vaee = model_path("vaee");
+    if (v25) {
+        gemma = model_path("gemma4"); textproj = model_path("gemma4");
+        gguf = model_path("gguf25");  ups  = model_path("ups25");
+        vaev = model_path("vaev25");  vaee = model_path("vaee25");
+        lora.clear();   // 2.5 distilled GGUF is self-contained; the 2.3 LoRA belongs to the 2.3 dev model
+    }
     std::string missing;
-    if (!file_exists_(gemma))   missing += "Gemma3 text encoder; ";
+    if (!file_exists_(gemma))   missing += v25 ? "Gemma4 text encoder; " : "Gemma3 text encoder; ";
     if (!file_exists_(textproj))missing += "Text projection; ";
     if (!file_exists_(gguf))    missing += "DiT model (GGUF); ";
     if (!file_exists_(ups))     missing += "Latent upscaler; ";
@@ -1268,6 +1297,7 @@ std::string do_generate(const std::string& body) {
     addk("--qblock", qblock);     addk("--tile-w", tilew);
     addk("--chunk", chunk);       addk("--carry", carry);
     addk("--res", res);
+    if (v25) { args.push_back("--variant"); args.push_back("2.5"); args.push_back("--tok"); args.push_back(gemma3_orig); }
     // Full mode 2: the image triplets are the per-chunk set (role first|all);
     // the engine times chunks evenly from the audio and ignores seg_dur.
     if (full && fullmode == "2") args.push_back("--full-per-image");
@@ -1320,6 +1350,7 @@ std::string do_config_get() {
         j += std::string("\"") + m.key + "\":\"" + jesc(cfg_get(m.key, m.def)) + "\"";
     }
     j += ",\"share_gpu\":\"" + jesc(cfg_get("share_gpu", "0")) + "\"";
+    j += ",\"variant\":\"" + jesc(cfg_get("variant", "2.3")) + "\"";
     for (const char* k : { "swarm_host", "swarm_open", "swarm_lan", "swarm_enroll", "swarm_use", "swarm_name", "swarm_url" })
         j += ",\"" + std::string(k) + "\":\"" + jesc(cfg_get(k, "")) + "\"";
     j += "}";
@@ -1330,7 +1361,7 @@ std::string do_config_set(const std::string& body) {
         size_t c = line.find(':');
         if (c == std::string::npos) continue;
         std::string k = line.substr(0, c), v = line.substr(c + 1);
-        if (k == "share_gpu") { cfg_set(k, v); continue; }
+        if (k == "share_gpu" || k == "variant") { cfg_set(k, v); continue; }
         if (k == "swarm_host" || k == "swarm_open" || k == "swarm_lan" || k == "swarm_enroll" ||
             k == "swarm_use" || k == "swarm_name" || k == "swarm_url") { cfg_set(k, v); continue; }
         for (const auto& m : MODEL_DEFAULTS)

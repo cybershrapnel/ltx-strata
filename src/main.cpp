@@ -2096,17 +2096,38 @@ struct EncodedContext {
 bool encode_prompt_to_context(const std::string& gemma3_st, const std::string& textproj_st,
                               const std::string& prompt, bool chat_template,
                               EncodedContext& out, std::string* err, int pad_to = 0,
-                              const std::string& dump_hidden_path = "") {
+                              const std::string& dump_hidden_path = "",
+                              bool gemma4 = false, const std::string& tok_st = "") {
     SafetensorsFile gst;
     if (gst.open(gemma3_st) != ErrorCode::OK) { if (err) *err = "gemma3 open FAIL"; return false; }
     Gemma3Weights gw;
-    if (gemma3_load(gst, gw, true) != Gemma3Status::OK) { if (err) *err = "gemma3 load FAIL"; return false; }
+    Gemma4Weights g4w;
+    int hidden = 0;
+    if (gemma4) {
+        if (gemma4_load(gst, g4w) != Gemma4Status::OK) { if (err) *err = "gemma4 load FAIL"; return false; }
+        hidden = g4w.hidden;
+    } else {
+        if (gemma3_load(gst, gw, true) != Gemma3Status::OK) { if (err) *err = "gemma3 load FAIL"; return false; }
+        hidden = gw.hidden;
+    }
     SafetensorsFile tst;
-    if (tst.open(textproj_st) != ErrorCode::OK) { if (err) *err = "textproj open FAIL"; gemma3_free(gw); return false; }
+    if (tst.open(textproj_st) != ErrorCode::OK) { if (err) *err = "textproj open FAIL"; if (gemma4) gemma4_free(g4w); else gemma3_free(gw); return false; }
     TextProjW tpw;
-    if (text_projection_load(tst, tpw) != ErrorCode::OK) { if (err) *err = "textproj load FAIL"; gemma3_free(gw); return false; }
+    if (text_projection_load(tst, tpw) != ErrorCode::OK) { if (err) *err = "textproj load FAIL"; if (gemma4) gemma4_free(g4w); else gemma3_free(gw); return false; }
+    // Tokenizer: sentencepiece. 2.3: spiece_model lives in the encoder file.
+    // 2.5: the gemma4 file bundles tokenizer_json (HF tokenizers format) but NOT
+    // spiece — and the raw encodes are PROVEN identical (scratch/tokenizer_compare.py
+    // + tok_mismatch.py: ids equal on plain/emoji/unicode/number/punct/whitespace
+    // prompts; only <unused*> control pieces differ, which text encoding never
+    // emits). So 2.5 loads the tokenizer from tok_st (the gemma3 file).
     Gemma3Tokenizer tok;
-    if (!tok.load(gst, err)) { gemma3_free(gw); return false; }
+    SafetensorsFile tks;
+    const SafetensorsFile* tksrc = &gst;
+    if (!tok_st.empty()) {
+        if (tks.open(tok_st) != ErrorCode::OK) { if (err) *err = "tokenizer file open FAIL"; if (gemma4) gemma4_free(g4w); else gemma3_free(gw); return false; }
+        tksrc = &tks;
+    }
+    if (!tok.load(*tksrc, err)) { if (gemma4) gemma4_free(g4w); else gemma3_free(gw); return false; }
     std::vector<int32_t> tokens = tok.encode(prompt, chat_template);
     out.S_real = (int)tokens.size();
     // ComfyUI gemma3: min_length=1024, pad_left=True, pad_token=0 -> left-pad with id 0.
@@ -2114,22 +2135,24 @@ bool encode_prompt_to_context(const std::string& gemma3_st, const std::string& t
         tokens.insert(tokens.begin(), (size_t)(pad_to - tokens.size()), 0);
     int S = (int)tokens.size();
     out.S = S;
-    if (lt_init_workspace(64ull * 1024 * 1024) != KernelStatus::OK) { if (err) *err = "lt ws FAIL"; gemma3_free(gw); return false; }
+    if (lt_init_workspace(64ull * 1024 * 1024) != KernelStatus::OK) { if (err) *err = "lt ws FAIL"; if (gemma4) gemma4_free(g4w); else gemma3_free(gw); return false; }
 
     uint16_t* d_hidden = nullptr;
-    cudaMalloc(&d_hidden, (size_t)49 * S * gw.hidden * 2);
+    cudaMalloc(&d_hidden, (size_t)49 * S * hidden * 2);
     int pad_start = S - out.S_real;  // first real token; left-pad rows are [0, pad_start)
     if (pad_start < 0) pad_start = 0;
-    bool ok = (gemma3_forward(gw, tokens.data(), S, d_hidden, 0, pad_start) == Gemma3Status::OK);
-    if (!ok && err) *err = "gemma3 fwd FAIL";
+    bool ok = gemma4
+        ? (gemma4_forward(g4w, tokens.data(), S, d_hidden, 0, pad_start) == Gemma4Status::OK)
+        : (gemma3_forward(gw, tokens.data(), S, d_hidden, 0, pad_start) == Gemma3Status::OK);
+    if (!ok && err) *err = gemma4 ? "gemma4 fwd FAIL" : "gemma3 fwd FAIL";
     if (ok && !dump_hidden_path.empty()) {
-        std::vector<uint16_t> hid((size_t)49 * S * gw.hidden);
+        std::vector<uint16_t> hid((size_t)49 * S * hidden);
         cudaMemcpy(hid.data(), d_hidden, hid.size() * 2, cudaMemcpyDeviceToHost);
         FILE* df = std::fopen(dump_hidden_path.c_str(), "wb");
         if (df) {
             std::fwrite(hid.data(), 2, hid.size(), df);
             std::fclose(df);
-            std::printf("dump: hidden [49,%d,%d] -> %s\n", S, gw.hidden, dump_hidden_path.c_str());
+            std::printf("dump: hidden [49,%d,%d] -> %s\n", S, hidden, dump_hidden_path.c_str());
         } else {
             std::printf("dump: cannot write %s\n", dump_hidden_path.c_str());
         }
@@ -2159,7 +2182,7 @@ bool encode_prompt_to_context(const std::string& gemma3_st, const std::string& t
         cudaFree(d_video); cudaFree(d_audio); cudaFree(d_aggv); cudaFree(d_agga); cudaFree(d_rstd);
     }
     cudaFree(d_hidden);
-    gemma3_free(gw);
+    if (gemma4) gemma4_free(g4w); else gemma3_free(gw);
     return ok;
 }
 
@@ -5110,7 +5133,8 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
                  const std::vector<std::string>& img_args = {},
                  const std::string& video_path = "", float video_strength = 1.0f,
                  const std::string& audio_path = "", EncodedContext* pre_enc = nullptr,
-                 const GenKnobs& kn_in = {}, const std::string& orig_audio = "") {
+                 const GenKnobs& kn_in = {}, const std::string& orig_audio = "",
+                 bool gemma4 = false, const std::string& tok_st = "") {
     using namespace ltx_strata;
     // Verified floor: 1 s clips exhaust the DiT scratch arena in the block forward
     // (ERR_ARENA_EXHAUSTED at Tv=384); D=2 (Tv=672) verified working. Refuse HERE —
@@ -5214,7 +5238,7 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
     std::string err;
     if (pre_enc) {
         enc = *pre_enc;
-    } else if (!encode_prompt_to_context(gemma3_st, textproj_st, prompt, false, enc, &err, 1024)) {
+    } else if (!encode_prompt_to_context(gemma3_st, textproj_st, prompt, false, enc, &err, 1024, "", gemma4, tok_st)) {
         std::printf("generate: PHASE 0 encode FAIL: %s\n", err.c_str());
         return 1;
     }
@@ -6574,7 +6598,8 @@ static int generate_full_cmd(const std::string& gemma3_st, const std::string& te
                              const std::string& lora, int seed, double seg_dur,
                              double chain_strength, const std::vector<std::string>& img_args,
                              const std::string& audio_path, const GenKnobs& kn,
-                             bool per_image = false) {
+                             bool per_image = false,
+                             bool gemma4 = false, const std::string& tok_st = "") {
     if (audio_path.empty()) {
         std::printf("full: --audio is required (full music video mode is audio-driven)\n");
         return 1;
@@ -6631,7 +6656,7 @@ static int generate_full_cmd(const std::string& gemma3_st, const std::string& te
     }
     EncodedContext pre;
     std::string err;
-    if (!encode_prompt_to_context(gemma3_st, textproj_st, prompt, false, pre, &err, 1024)) {
+    if (!encode_prompt_to_context(gemma3_st, textproj_st, prompt, false, pre, &err, 1024, "", gemma4, tok_st)) {
         std::printf("full: PHASE 0 encode FAIL: %s\n", err.c_str());
         return 1;
     }
@@ -6711,7 +6736,7 @@ static int generate_full_cmd(const std::string& gemma3_st, const std::string& te
         const int rc = generate_cmd(gemma3_st, textproj_st, prompt_file, segs[i].dir,
                                     gguf_path, ups_st, vae_st, aud_st, lora,
                                     seed + (int)i, segs[i].seconds, pins,
-                                    "", 1.0f, segs[i].wav, &pre, kn);
+                                    "", 1.0f, segs[i].wav, &pre, kn, "", gemma4, tok_st);
         if (rc != 0) {
             std::printf("FULL: segment %zu/%zu FAILED (rc=%d) - pipeline aborted\n",
                         i + 1, segs.size(), rc);
@@ -7329,7 +7354,7 @@ int main(int argc, char** argv) {
         if (a < argc && argv[a][0] != '-') seed = std::atoi(argv[a++]);
         if (a < argc && argv[a][0] != '-') dur  = std::atof(argv[a++]);
         std::vector<std::string> img_args;
-        std::string video_path, video_strength_s = "1.0", audio_path;
+        std::string video_path, video_strength_s = "1.0", audio_path, variant, tok_path;
         for (; a + 2 < argc && argv[a][0] != '-'; a += 3) {
             img_args.push_back(argv[a]);
             img_args.push_back(argv[a + 1]);
@@ -7358,6 +7383,12 @@ int main(int argc, char** argv) {
                 took = true;
                 continue;
             }
+            if (f == "--variant" || f == "--tok") {
+                const std::string val = (a + 1 < argc) ? argv[a + 1] : "";
+                if (f == "--variant") variant = val; else tok_path = val;
+                a += 2; took = true;
+                continue;
+            }
             auto match = [&](const char* name, int& dst) {
                 if (!took && f == name && a + 1 < argc) { dst = std::atoi(argv[a + 1]); a += 2; took = true; }
             };
@@ -7367,13 +7398,17 @@ int main(int argc, char** argv) {
             match("--res", kn.res);
         }
         if (a < argc) { std::printf("generate: unrecognized trailing argument '%s'\n", argv[a]); return 1; }
+        if (!variant.empty() && variant != "2.3" && variant != "2.5") {
+            std::printf("generate: --variant must be 2.3 or 2.5 (got '%s')\n", variant.c_str()); return 1;
+        }
         std::string kerr;
         if (!knobs_validate(kn, kerr)) { std::printf("generate: %s\n", kerr.c_str()); return 1; }
         float video_strength = (float)std::atof(video_strength_s.c_str());
         return generate_cmd(argv[2], argv[3], argv[4], argv[5], argv[6],
                             argv[7], argv[8], argv[9], lora, seed, dur, img_args,
                             video_path, video_strength, audio_path, nullptr, kn,
-                            audio_path);   // orig_audio: second video = original source audio
+                            audio_path,   // orig_audio: second video = original source audio
+                            variant == "2.5", tok_path);
     }
     if (mode == "--generate-full" && argc > 9) {
         // Positional lora/seed/seg_dur/chain — flag-aware skipping (see --generate).
@@ -7387,7 +7422,7 @@ int main(int argc, char** argv) {
         if (a < argc && argv[a][0] != '-') seg_dur = std::atof(argv[a++]);
         if (a < argc && argv[a][0] != '-') chain = std::atof(argv[a++]);
         std::vector<std::string> img_args;
-        std::string audio_path;
+        std::string audio_path, variant, tok_path;
         for (; a + 2 < argc && argv[a][0] != '-'; a += 3) {
             img_args.push_back(argv[a]);
             img_args.push_back(argv[a + 1]);
@@ -7408,6 +7443,12 @@ int main(int argc, char** argv) {
                 took = true;
                 continue;
             }
+            if (f == "--variant" || f == "--tok") {
+                const std::string val = (a + 1 < argc) ? argv[a + 1] : "";
+                if (f == "--variant") variant = val; else tok_path = val;
+                a += 2; took = true;
+                continue;
+            }
             auto match = [&](const char* name, int& dst) {
                 if (!took && f == name && a + 1 < argc) { dst = std::atoi(argv[a + 1]); a += 2; took = true; }
             };
@@ -7417,11 +7458,15 @@ int main(int argc, char** argv) {
             match("--res", kn.res);
         }
         if (a < argc) { std::printf("full: unrecognized trailing argument '%s'\n", argv[a]); return 1; }
+        if (!variant.empty() && variant != "2.3" && variant != "2.5") {
+            std::printf("full: --variant must be 2.3 or 2.5 (got '%s')\n", variant.c_str()); return 1;
+        }
         std::string kerr;
         if (!knobs_validate(kn, kerr)) { std::printf("full: %s\n", kerr.c_str()); return 1; }
         return generate_full_cmd(argv[2], argv[3], argv[4], argv[5], argv[6],
                                  argv[7], argv[8], argv[9], lora, seed, seg_dur, chain,
-                                 img_args, audio_path, kn, per_image);
+                                 img_args, audio_path, kn, per_image,
+                                 variant == "2.5", tok_path);
     }
     if (mode == "--lora-test" && argc > 3)
         return lora_test_cmd(argv[2], argv[3]);

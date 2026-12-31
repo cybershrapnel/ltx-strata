@@ -492,6 +492,14 @@ pre#console.idle::after{content:"";display:inline-block;width:7px;height:13px;ba
         </div>
         <div class="card-body">
           <div class="field">
+            <div class="field-label">Model variant</div>
+            <select id="variant" onchange="fetch('/api/config',{method:'POST',body:'variant:'+this.value})" style="width:100%;box-sizing:border-box;background:var(--card3);color:var(--text);border:1px solid var(--border2);border-radius:var(--r-sm);padding:9px 12px;font:13px var(--mono);outline:none">
+              <option value="2.3">LTX-2.3 — parity-verified path</option>
+              <option value="2.5">LTX-2.5 — gemma4 encoder + distilled UD-Q4_K_XL</option>
+            </select>
+          </div>
+          <div class="note" style="margin-top:-8px">2.5 uses the gemma4-12B encoder (HF-parity verified), the 2.5 distilled DiT, and the 2.5 VAE/upscaler weights (tensor sets verified identical to 2.3). Same schedule (engine SIG_BASE_TABLE == reference DISTILLED_SIGMAS) and the same sentencepiece tokenizer (raw encodes proven identical).</div>
+          <div class="field">
             <div class="field-label">Duration (seconds)</div>
             <input type="number" id="duration" step="1" value="5">
           </div>
@@ -621,7 +629,7 @@ pre#console.idle::after{content:"";display:inline-block;width:7px;height:13px;ba
       <button class="icon-btn x" id="settingsClose">✕</button>
     </div>
     <div class="modal-body" id="settingsBody">
-      <div class="note" style="margin-bottom:16px">Paths to the LTX-2.3 model files. Saved to <b>gui_config.ini</b> next to the engine. Paste full paths (browsers can't hand over local file paths automatically).</div>
+      <div class="note" style="margin-bottom:16px">Paths to the LTX-2.3 model files, plus the LTX-2.5 set below (used when Model variant = 2.5). Saved to <b>gui_config.ini</b> next to the engine. Paste full paths (browsers can't hand over local file paths automatically).</div>
       <label style="display:flex;gap:10px;align-items:flex-start;margin:4px 0 14px;cursor:pointer">
         <input type="checkbox" id="shareGpu" style="width:auto;margin-top:2px">
         <span><b>Share GPU with MEQUAVAMP</b><br>
@@ -654,6 +662,8 @@ const $ = id => document.getElementById(id);
 const CFG_KEYS = [
   ["gemma3","Gemma3 text encoder"], ["textproj","Text projection"], ["gguf","DiT model (GGUF)"],
   ["lora","LoRA (optional)"], ["ups","Latent upscaler"], ["vaev","Video VAE"], ["vaee","Audio VAE"],
+  ["gemma4","Gemma4 text encoder (2.5 — bundles the projection)"], ["gguf25","DiT model 2.5 (GGUF)"],
+  ["ups25","Latent upscaler 2.5"], ["vaev25","Video VAE 2.5"], ["vaee25","Audio VAE 2.5"],
 ];
 const POS = ["first","middle","last"];
 
@@ -935,7 +945,7 @@ async function generate(){
   if (fullMode && fullImgMode === "2" && imgSet.some(im => !im.path)){ toast("Some images are still uploading — wait a moment.","err"); return; }
   const fullSwarm = ($("fullSwarm") && $("fullSwarm").checked);
   if (fullMode && fullSwarm && !($("swUse") && $("swUse").checked)){ toast("Swarm music video needs \"Send my Generate jobs to the swarm\" enabled (Swarm panel).","err"); return; }
-  let body = `prompt:${b64enc(prompt)}\nnegative:${b64enc($("negative").value.trim())}\nduration:${dur}\nseed:${seed}\n`;
+  let body = `prompt:${b64enc(prompt)}\nnegative:${b64enc($("negative").value.trim())}\nduration:${dur}\nseed:${seed}\nvariant:${($("variant") && $("variant").value) || "2.3"}\n`;
   if (fullMode && fullImgMode === "2") { for (const im of imgSet) body += `image:${im.path}|${im.strength!=null?im.strength:1}|${im.role}\n`; }
   else { for (const s of imgs) body += `image:${s.path}|${s.strength}|${s.pos}\n`; }
   if (vidPath){ const vs=$("vidStrength")?$("vidStrength").value:"1"; body += `video:${vidPath}|${vs}\n`; }
@@ -1331,6 +1341,7 @@ function init(){
   initDrag();
   initKnobs();
   initSwarm();
+  api("/api/config").then(c=>{ if ($("variant") && c.variant) $("variant").value = c.variant; }).catch(()=>{});
   initFullModes();
   pollOrch(); setInterval(pollOrch, 10000);
   $("footPort").textContent = "port " + (location.port || "8791");

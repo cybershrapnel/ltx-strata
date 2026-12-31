@@ -1,10 +1,10 @@
 # LTX-2.5 Mode — research & port plan
 
-**Status: P0 + P1 COMPLETE & VERIFIED — GGUF loader compat (§7.2: ktest 6/6 on
-real 2.5 UD-Q4_K_XL, 2.3 byte-exact) + gemma4-12B-LTX encoder port (§7.6: HF
-parity v_ctx relL2 5.8e-3 / a_ctx 4.2e-3, tap0 bit-exact). Next: P1b tokenizer
-wiring (tokenizer_json in-file), then 2.5 variant wiring (P3/P5) for the first
-2.5 render.**
+**Status: P0 + P1 + P5 COMPLETE — LTX-2.5 RENDERS END-TO-END. GGUF loader compat
+(§7.2, ktest 6/6, 2.3 byte-exact), gemma4 encoder port + HF parity (§7.6, v_ctx
+relL2 5.8e-3), variant wiring + FIRST 2.5 RENDER VERIFIED (§7.7, run 18-04-51_721,
+clean on-prompt frame, 2.4 min). Remaining polish: UI A/B notes, swarm per-job
+variant, 2.5 duration-head/auto-duration research (P6+).**
 Everything below was verified against: the HuggingFace `Lightricks/LTX-2.5`
 file list, the `Lightricks/LTX-2` README (the 2.5 reference code, Apache-2.0),
 the installed ComfyUI 0.49.3 (`comfy/ldm/lightricks/`, `comfy_extras/nodes_lt*.py`,
@@ -340,6 +340,74 @@ gemma4 module subsumes the family):
   `2026-12-30_10-23-09_424`, sha256 d66ee043… == baseline.
 - Remaining for a first 2.5 render: P1b tokenizer wiring (tokenizer_json from
   the file), then P3 (2.5 conv-VAE delta) + P5 (variant wiring/selector).
+
+### 7.7 P5 WIRED — variant=2.5 end-to-end; FIRST LTX-2.5 RENDER VERIFIED (2026-12-30 evening)
+
+- Recon shrank P3/P1b to ZERO code + paths-only:
+  - **DiT geometry**: engine `dit_block.cpp` `VH=32, VDH=128, AH=32, ADH=64`
+    == reference `model_configurator.py` defaults (32 heads/128 dim; audio
+    32/64) == comfy `av_model.py:402-403`. The 2.5 GGUF drops into the
+    existing DiT unchanged (to_q [4096,4096] shapes agree).
+  - **Schedule**: engine `SIG_BASE_TABLE[9]` (main.cpp) == reference
+    `DISTILLED_SIGMA_VALUES` BYTE-FOR-BYTE {1.0, 0.99375, 0.9875, 0.98125,
+    0.975, 0.909375, 0.725, 0.421875, 0.0}; its tail (idx 5-8) ==
+    `STAGE_2_DISTILLED_SIGMA_VALUES`. Zero scheduler changes.
+  - **Geometry**: reference `PipelineParams` defaults (stage_1 512x768,
+    121 frames, 24 fps; stage_2 = 2x stage_1) == the engine's hardcoded
+    768x512x121@24 + res=2 refine structure (stage_1 = width//2 per
+    distilled.py:331-332). Zero geometry changes.
+  - **VAE/upscaler (P3)**: 2.5 tensor-name sets VERIFIED IDENTICAL to 2.3
+    (video 170/170, audio 1329/1329, upscaler 72/72 — empty name diffs via
+    header range-fetches); only the weights differ. Downloaded to J::
+    `ltx-2.5-video-vae-conv-bf16` 1,452,269,922 B, `ltx-2.5-audio-vae-bf16`
+    364,866,540 B, `ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0`
+    995,778,752 B (all == content-length). vae.cpp/upsampler consume them
+    with path swaps only.
+  - **Tokenizer (P1b)**: gemma4 `tokenizer_json` vs gemma3 spiece — raw
+    encodes IDENTICAL on plain/emoji/unicode/number/punct/whitespace prompts
+    (`scratch/tokenizer_compare.py` + `tok_mismatch.py`); the only vocab
+    diffs are `<unused*>` control pieces (gemma4 inserted 7 special tokens
+    early, shifting reserved slots) which text encoding never emits.
+    2.5 reuses the engine sentencepiece from the gemma3 file via `--tok`.
+  - **Encode contract**: reference `LTXGemmaTokenizer.tokenize_with_weights`
+    = strip + BOS-prepend + NO chat template + left-pad ("Gemma 3 already
+    emits BOS via post_processor; Gemma 4 does not, so we prepend") — ==
+    the engine's existing raw path (chat_template=false, pad_to=1024,
+    BOS=2; gemma4 `bos_token_id=2` confirmed in the config dump).
+- **Wiring (minimal diff, 2.3 default byte-exact)**: server `variant` body
+  key + cfg fallback; v2.5 remaps gemma/textproj → the gemma4 file (bundles
+  the projection under 2.3's tensor names), gguf → gguf25, ups/vaev/vaee →
+  2.5 set, lora → "" (distilled GGUF self-contained; the 2.3 LoRA belongs
+  to the 2.3 dev model); trailing `--variant 2.5 --tok <gemma3 file>`.
+  Engine: `encode_prompt_to_context` gained `gemma4`/`tok_st` params
+  (load/forward/free branch; projection + padding + cond_in paths shared);
+  `generate_cmd`/`generate_full_cmd`/both dispatches thread the flags
+  (unknown-arg refusal preserved; `--variant` validated 2.3|2.5). UI:
+  Model variant dropdown (persists via /api/config), 5 new settings fields
+  (CFG_KEYS auto-render), variant line in the generate body.
+- **BUG FOUND+FIXED en route**: `quote_win("")` returned a bare empty
+  string — CreateProcess command lines with bare gaps shift positional args
+  in the CRT argv parser, so the empty LoRA slot made lora="42"/seed="5"
+  → `lora open FAIL` on the first 2.5 attempt. Fix: empty args now quote as
+  `""` (server.cpp:74). 2.3 never hit it (lora always non-empty).
+- **FIRST 2.5 RENDER — VERIFIED**: run `2026-12-30_18-04-51_721`, T2V 5 s
+  seed 42 "a calm ocean wave at sunset, cinematic, gentle motion", 768x512
+  @24, res=1, production 8+3 steps. `video.mp4` 5,047,433 B (sha256
+  042ca941d0b45cd813ae046550b5acd5289e190b22987e7794c224d55c075a13) +
+  `audio.wav` 961,964 B. **DONE in 2.4 min** on the 12 GB 3060 — gemma4
+  encode 0.4 min vs gemma3's 2.3 min. Phase log: PHASE 0 (gemma4) → 0.5
+  connector vctx[1024,4096]/actx[1024,2048] → 1 base 8 steps → 2 upscaler
+  x2 → 3 refine 3 steps → 4 tiled decode + audio → 5 mux, exit 0.
+  Frame check (t=2.5 s, vision): calm ocean + sunset + coherent sun disc,
+  straight horizon, natural ripple texture — **no artifacts** (no garbled
+  text, distortion, corrupt regions, tiling; banding negligible). On-prompt.
+- 2.3 byte-exact regression after the quote_win change: **PASS** — run
+  `2026-12-30_18-08-10_126`, video.mp4 1,091,023 B, sha256
+  d66ee04320fc195e8befee7e799635c25bc1417d272edc223eb00b0347a94312 ==
+  baseline (5th consecutive byte-exact run: 03-27-10, 06-00-15, 09-16-52,
+  10-23-09, 18-08-10).
+- Swarm note: `swarm_submit_clip` does not carry the variant yet — swarm
+  jobs render with the WORKER's cfg variant (future: per-job variant).
 
 ## 8. Carries over unchanged
 
