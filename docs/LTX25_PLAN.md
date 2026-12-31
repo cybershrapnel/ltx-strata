@@ -1,12 +1,15 @@
 # LTX-2.5 Mode — research & port plan
 
 **Status: P0 + P1 + P5 COMPLETE — LTX-2.5 RENDERS END-TO-END AND FULLY SMOKED.
-GGUF loader compat (§7.2, ktest 6/6, 2.3 byte-exact ×5), gemma4 encoder + HF
+GGUF loader compat (§7.2, ktest 6/6, 2.3 byte-exact ×6), gemma4 encoder + HF
 parity (§7.6, v_ctx relL2 5.8e-3), variant wiring (§7.7): first render, res=2
 (seam-free), A2V (+orig-audio carry), I2V (+pin fidelity), FULL mode 1 (+clean
 chain boundary) ALL VERIFIED on the 12 GB 3060, plus swarm per-job variant
-(byte-identical to local). Remaining: owner A/B on the 16 GB card, FULL mode 2
-on 2.5, duration-head/auto-duration research (P6+).**
+(byte-identical to local). Grain root-caused to UD-Q4_K_XL quantization (§7.8):
+refine table fixed (`6ab42cf`), VAE/ups ruled out (bit-identical to 2.3),
+**24+8 steps = quality default** (train 5693→2039, vision-usable); Q8_0 shelved
+(large-GGUF streaming), Q6_K test pending. Remaining: owner A/B on the 16 GB
+card, FULL mode 2 on 2.5, duration-head/auto-duration research (P6+).**
 Everything below was verified against: the HuggingFace `Lightricks/LTX-2.5`
 file list, the `Lightricks/LTX-2` README (the 2.5 reference code, Apache-2.0),
 the installed ComfyUI 0.49.3 (`comfy/ldm/lightricks/`, `comfy_extras/nodes_lt*.py`,
@@ -448,6 +451,52 @@ gemma4 module subsumes the family):
   to the local 2.5 T2V run — determinism preserved across the swarm path.
   (Host must have swarm_open=1 to accept jobs — a missing flag refuses plainly
   with "swarm is closed"; config reverted to neutral after the test.)
+
+### 7.8 Grain investigation (2026-12-31) — root cause: quantization, not the pipeline
+
+Owner report: "a few ok outputs but most are grainy or bad." Isolation ladder with an
+objective grain metric (mean per-frame Laplacian variance on decoded gray frames,
+`grain_metric.py`; 2.3 ocean baseline = 69.5):
+
+1. **Refine sigma table — fixed, but NOT the grain cause.** 2.5 was refining on the 2.3
+   production table `{0.8025, 0.6332, 0.3425, 0}` instead of the reference stage-2
+   distilled schedule `{0.909375, 0.725, 0.421875, 0}` (fixed in `6ab42cf`, gemma4-flag
+   gated; 2.3 byte-exact regression d66ee043 PASS, 6th consecutive). Ocean grain
+   unchanged (415.3 → 414.5) — the schedule mismatch was real but not the grain.
+2. **VAE/upscaler — RULED OUT by weight identity.** The 2.5 "new" video-VAE and
+   upscaler files are **bit-identical weights** to 2.3 (per-tensor safetensors data
+   hashes: 170/170 and 72/72 tensors identical; size deltas are header/`__metadata__`
+   only — the 2.5 files embed the full LTX-2.x community license text). A VAE-mix run
+   (2.5 DiT + 2.3 VAE/ups) came out byte-identical (f152ef69…) to the pure-2.5 run.
+   Lightricks reused the 2.3 decoders for 2.5.
+3. **DiT quantization — CONFIRMED cause.** UD-Q4_K_XL places **481 critical-path
+   tensors at 2–3 bit**: of its 232 Q2_K tensors, 225 are attention
+   `to_q/to_k/to_v/to_out` projections (plus the 21 MiB video-FF output projections);
+   of 284 Q3_K, 256 are attention projections. 2-bit attention weights = structured
+   prediction noise. Grain severity scales with scene brightness/fine detail (snow,
+   reflections, dense foliage) and is near-invisible in dark/smooth scenes.
+4. **Step count is an effective knob.** Same-seed ladder, snow-train prompt:
+   16+6 → lap_var 5693 (dense speckle, incoherent, unusable); **24+8 → 2039** (vision:
+   "film-style grain … watchable content … all prompt elements clearly and correctly
+   realized") at 306 s/clip. Ocean: 8+3 → 414.5, 16+6 → 169.5. Moon (dense foliage):
+   8+3 → 6526, 16+6 → 4319.
+5. **Q8_0 (22.8 GB) — SHELVED on the 12 GB box.** First run did not finish inside
+   25 min (engine died silently after PHASE 0, no WER/event-log trace); second run
+   died at `connector_forward` (exit 1). ~10× worse than linear scaling from the 14 GB
+   file — points at the large-GGUF streaming path; investigate separately. Q6_K
+   (17.8 GB) download + speed/grain test pending.
+
+**Content-batch verdicts** (UD-Q4_K_XL, original prompts, random seeds; batch 1 @16+6,
+train re-render + batch 2 @24+8): ballet dancer (36.4) **usable — strong match**;
+neon alley (1090) **conditional B-roll** after grading/denoise; snow train
+(5693 → 2039 @24+8) **usable**; astronaut (58.3) and hummingbird (147) = prompt-lottery
+failures at 5 s (subject didn't materialize — not grain; reseeds land differently).
+
+**Operating guidance:** 2.5 @ **24+8 steps** is the quality default on 12 GB (~5 min
+per 5 s clip): dark/moody/stage content renders near-clean (36–58, better than the 2.3
+baseline's 69.5); bright fine-detail content gets acceptable film-grain texture. Until
+a higher-precision quant validates, 2.3 remains the cleaner choice for bright
+fine-detail hero shots (ocean 69.5, ~4.6 min/clip).
 
 ## 8. Carries over unchanged
 
