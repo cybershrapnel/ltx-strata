@@ -1,8 +1,8 @@
 # ltx-strata
 
-**Alpha** — a from-scratch C++/CUDA inference engine for **LTX-Video 2.3** (22B distilled, GGUF-quantized) with a local studio web UI, full music-video modes, and a LAN GPU swarm. Everything runs **offline on your own NVIDIA GPU** — no cloud, no API keys, no telemetry.
+**Alpha** — a from-scratch C++/CUDA inference engine for **LTX-Video 2.3 and 2.5** (22B distilled, GGUF-quantized) with a local studio web UI, full music-video modes, and a LAN GPU swarm. Everything runs **offline on your own NVIDIA GPU** — no cloud, no API keys, no telemetry.
 
-Verified end-to-end on an RTX 3060 12 GB: a 5-second clip renders in ~4.6 minutes, a 10-second chained music-video segment set in ~4.5, and 1536×1024 (`res=2`) in ~13–17. See [Status](#project-status) for the full verified matrix.
+Verified end-to-end on an RTX 3060 12 GB: a 5-second clip renders in ~2.4–4.6 minutes (2.5 distilled vs 2.3), a 10-second chained music video in ~4–4.5, and 1536×1024 (`res=2`) in ~9–17. See [Status](#project-status) for the full verified matrix.
 
 ![LTX-Video Studio](docs/images/app-main.png)
 
@@ -35,6 +35,10 @@ Point it at text, images, audio, or video — it generates video:
 | **Second video** | any of the above with audio | an extra `video_orig_audio.mp4` carrying the **original** audio track |
 
 Duration is an **uncapped input** — the engine refuses plainly (with a reason) on geometry it can't run; it never silently clamps. A 2 s floor is verified (1 s clips exhaust the DiT scratch arena); everything above that is yours to try.
+
+### LTX-2.5 mode (variant dropdown)
+
+The studio has a **Model variant** switch (2.3 / 2.5, persisted) that remaps every component path — no restart, no second install. LTX-2.5 (Aug 2026) swaps the text encoder to **Gemma 4 12B** (the community with-proj file bundles the text projection under the same tensor names the 2.3 projection uses), ships a **distilled 22B DiT** as a self-contained GGUF (no separate LoRA needed), and new VAE/upscaler files whose tensor names are *identical* to 2.3's — so the same engine kernels run both variants; only paths change. Recon-verified: identical sigma schedule, latent geometry, and tokenizer encodes (the 2.5 encoder's bundled tokenizer produces the same raw encodes as the 2.3 sentencepiece path); 2.3 stays byte-reproducible while 2.5 runs. Full evidence: [docs/LTX25_PLAN.md](docs/LTX25_PLAN.md).
 
 ### Pro knobs (no lockouts — test your system, if it fails it fails)
 
@@ -75,6 +79,16 @@ Seven files, none included (they're large and license-gated). Get them from the 
 | `vaev` | `LTX23_video_vae_bf16.safetensors` | video VAE |
 | `vaee` | `LTX23_audio_vae_bf16.safetensors` | audio VAE |
 
+**LTX-2.5 files** (the variant dropdown points at these keys; from the unsloth/LTX-2.5-GGUF community repo + Gemma 4):
+
+| Key | File | Role |
+|---|---|---|
+| `gguf25` | `ltx-2.5-22b-distilled-UD-Q4_K_XL.gguf` | the 22B DiT, distilled (self-contained — no LoRA) |
+| `gemma4` | `gemma4-12b-with-proj-ltx-2.5-bf16.safetensors` | text encoder AND text projection (bundled) |
+| `ups25` | `ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors` | spatial upscaler (refine / res=2) |
+| `vaev25` | `ltx-2.5-video-vae-conv-bf16.safetensors` | video VAE |
+| `vaee25` | `ltx-2.5-audio-vae-bf16.safetensors` | audio VAE |
+
 **Setting paths:** the web UI's settings section has a row per model (persisted), or edit `gui_config.ini` next to the exe:
 
 ```ini
@@ -112,7 +126,7 @@ Sanity checks that need no models: `ltx-strata.exe --sig-test` (sigma-resample +
 
 ## Usage
 
-**Web UI** (the main path): prompt/negative-free generation (the distilled model is CFG-free), duration + seed inputs, image rows with First/Middle/Last + strength, audio row, video source row, full-music-video checkboxes (mode 1 chained / mode 2 per-image / swarm), the Pro-knobs section, a Swarm panel (host / open / enroll-as-worker / use-workers, all runtime toggles), run history with per-run second-video downloads, and live output streaming.
+**Web UI** (the main path): prompt/negative-free generation (the distilled model is CFG-free), duration + seed inputs, image rows with First/Middle/Last + strength, audio row, video source row, full-music-video checkboxes (mode 1 chained / mode 2 per-image / swarm), the **Model-variant dropdown (2.3 / 2.5)**, the Pro-knobs section, a Swarm panel (host / open / enroll-as-worker / use-workers, all runtime toggles), run history with per-run second-video downloads, and live output streaming. Swarm jobs carry the submitting machine's variant — workers render with their own model paths but honor the job's variant.
 
 **HTTP API** (what the UI uses — scriptable):
 
@@ -136,12 +150,13 @@ Sanity checks that need no models: `ltx-strata.exe --sig-test` (sigma-resample +
 - ✅ Swarm: single-clip jobs, music-video slice jobs, real-worker e2e, runtime enrollment toggle, honest failure/cancel semantics
 - ✅ Knobs end-to-end (local echo + swarm wire spec), duration floors with plain refusals, abort path, `res=2` (after fixing a real tile-blend bug it exposed)
 - ✅ Bit-reproducibility at `res=1` (same inputs → byte-identical `video.mp4` across builds)
+- ✅ **LTX-2.5** (variant dropdown, Dec 2026 campaign): T2V, `res=2` (seam-free), A2V (+orig-audio carry), I2V (pin fidelity), FULL mode 1 (clean chain boundary) all verified on the 12 GB 3060; swarm jobs carrying the per-job variant render **byte-identical** to the local run; 2.3 stays byte-exact through every 2.5 change
 
 **Known limits (documented, not bugs):** `res=2` runs are not bit-reproducible across renders on a VRAM-pressured card (cuDNN algorithm variance; scene content identical); `res=2` beyond ~5 s on 12 GB will hit the real wall (use `qblock=1`); segment-mode music-video splits whose *last* chunk lands under 2 s fail per-segment with a plain refusal; off-prompt subjects on very short clips are the distilled model's behavior, not engine drift.
 
 ## What's next
 
-- **LTX-2.5 mode** — research complete: [docs/LTX25_PLAN.md](docs/LTX25_PLAN.md) (what 2.5 changes vs the 2.3 stack we ported, workflow-equivalence mapping, phased port plan, VRAM reality on 12–16 GB cards, open questions)
+- **LTX-2.5 follow-ups** — shipped + verified (full port record: [docs/LTX25_PLAN.md](docs/LTX25_PLAN.md)); next: duration-head / auto-duration research, FULL mode 2 on 2.5, owner A/B on 16 GB cards
 - Two-machine swarm verification on a 16 GB card (single-box swarm is proven; LAN across machines is built but unexercised end-to-end)
 - Long-duration (45 s+) A2V and `res=2` tuning with `qblock` on smaller cards
 - RAM-primed model caching for fast mode switching
@@ -152,4 +167,4 @@ Sanity checks that need no models: `ltx-strata.exe --sig-test` (sigma-resample +
 
 Source license: **not chosen yet** (the repo ships without a LICENSE file for now — see the project owner). Model weights are **not** included and remain license-gated: LTX-2.3 weights under the LTX-2 Community License, LTX-2.5 weights under the LTX-2.x Community License (the LTX-2 reference code is Apache-2.0), Gemma weights under their respective terms.
 
-Built on: **LTX-Video 2.3** (Lightricks), **Gemma 3** (Google), community GGUF quantizations, ffmpeg/x264.
+Built on: **LTX-Video 2.3 / 2.5** (Lightricks), **Gemma 3 & Gemma 4** (Google), community GGUF quantizations (unsloth), ffmpeg/x264.
