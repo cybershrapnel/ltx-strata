@@ -518,6 +518,18 @@ on paper) — vision is the final judge, the metric only screens. Batch verdicts
 1/5 fully usable (dancer) + train rescued at 24+8; B2 0/5 (2 conditional backgrounds);
 B3 1/5 (fog figure) + 3 marginal background plates. Combined: 3/15 fully usable.
 
+**Batches 4–5 (late 2026-12-31):** B4 (Q4 @24+8, winning formula): beach runner ✓,
+snow figure ✓✓ ("natural low-light/film grain" at 595), rain-coat ~conditional (rain
+didn't read), drummer ✗ (subject too dark to resolve), dancer re-roll ~weak (seed
+lottery — same formula, underlit). B5 (**Q6_K** @24+8, formula + detail probes):
+side-lit dancer ✓ ("exposure fix works … content-ready"), spider-web macro ✓ (813
+reads as "intentional fine texture, not distracting noise"), rainy-neon figure ✓✓
+("prompt match: yes, fully … readily usable"), moonlit-snow forest ✓✓ (138.6, "no
+corruption"), fox re-roll ~conditional (315; moving cutaway yes, hero close-up no —
+mouth/leg artifacts on that seed). **Q6 pipeline: 4/5 fully usable at ~5 min/clip.**
+Session ledger: 10/25 clips fully usable; detail-heavy subjects unlocked on Q6_K
+(the fox anatomy test: 137, coherent, same prompt+seed that mushed at Q4).
+
 ## 8. Carries over unchanged
 
 Swarm (clips + MV slices + orig carry), full-mode orchestration (splitters,
