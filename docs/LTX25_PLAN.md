@@ -422,6 +422,19 @@ gemma4 module subsumes the family):
     seg_000/seg_001 (seed 42/43, "chained from previous last frame" per
     full_plan.txt); boundary frame t=5.1 s: continuous scene, **NO hard
     break/seam/brightness jump**; ~4 min total.
+  - **45 s scale test (end-goal mechanics)** — run `2026-12-30_21-54-44_662`:
+    45.06 s source → **9 chained segments** (splitter tail-merge fix
+    `acf1ed7`; the first attempt `21-44-09_784` hit the pre-fix stub-segment
+    abort and was stopped at segment 3), video.mp4 18,810,636 B (sha256
+    90356639…), Duration 45.40 s, **video_orig_audio.mp4 18,009,547 B**
+    (per-segment-aligned orig carry), ~17.5 min on the 12 GB 3060. Frames
+    t=2 / t=10.2 (boundary) / t=40 (8 hops): no corruption, no hard boundary
+    breaks, world stays coherent to the end — **honest observation: gradual
+    desaturation/contrast drift toward the chain tail** (sun/wave detail fades
+    by t=40; "mild drift toward blandness rather than catastrophic failure").
+    Inherent to deep chaining (VAE round-trip softness compounds per hop);
+    `chain` strength and mode 2 (per-image pins, no long chains) are the
+    owner-tunable mitigations.
 - 2.3 byte-exact regression after the quote_win change: **PASS** — run
   `2026-12-30_18-08-10_126`, video.mp4 1,091,023 B, sha256
   d66ee04320fc195e8befee7e799635c25bc1417d272edc223eb00b0347a94312 ==
