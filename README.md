@@ -83,7 +83,7 @@ Seven files, none included (they're large and license-gated). Get them from the 
 
 | Key | File | Role |
 |---|---|---|
-| `gguf25` | `ltx-2.5-22b-distilled-UD-Q4_K_XL.gguf` | the 22B DiT, distilled (self-contained — no LoRA) |
+| `gguf25` | `ltx-2.5-22b-distilled-Q6_K.gguf` | the 22B DiT, distilled (self-contained — no LoRA). **Q6_K recommended** — fine detail stays clean (detailed-scene grain 3418→137); `UD-Q4_K_XL` also runs but grains up on bright/fine-detail content (see `docs/LTX25_PLAN.md` §7.8) |
 | `gemma4` | `gemma4-12b-with-proj-ltx-2.5-bf16.safetensors` | text encoder AND text projection (bundled) |
 | `ups25` | `ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors` | spatial upscaler (refine / res=2) |
 | `vaev25` | `ltx-2.5-video-vae-conv-bf16.safetensors` | video VAE |

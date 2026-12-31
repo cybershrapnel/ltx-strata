@@ -483,8 +483,14 @@ objective grain metric (mean per-frame Laplacian variance on decoded gray frames
 5. **Q8_0 (22.8 GB) — SHELVED on the 12 GB box.** First run did not finish inside
    25 min (engine died silently after PHASE 0, no WER/event-log trace); second run
    died at `connector_forward` (exit 1). ~10× worse than linear scaling from the 14 GB
-   file — points at the large-GGUF streaming path; investigate separately. Q6_K
-   (17.8 GB) download + speed/grain test pending.
+   file — points at the large-GGUF streaming path; investigate separately.
+6. **Q6_K (17.8 GB) — VALIDATED quality default.** Same speed as UD-Q4 (~5 min/clip,
+   no cliff — Q8's pathology is Q8-specific or >17.8 GB). Grain: train @24+8
+   2039→634 (−69%); **fox @24+8 3418→137 (−96%)** — and vision confirms the Q6 fox
+   is anatomically coherent (muzzle/eyes/ears/legs/tail vs Q4's dissolve) on the
+   SAME prompt+seed → **fine-detail structural mush is quantization-caused, not a
+   model/prompt limit.** Owner config `gguf25` → Q6_K; UD-Q4_K_XL stays as the
+   smaller (14 GB) fallback with the grain caveats above.
 
 **Content-batch verdicts** (UD-Q4_K_XL, original prompts, random seeds; batch 1 @16+6,
 train re-render + batch 2 @24+8): ballet dancer (36.4) **usable — strong match**;
@@ -502,7 +508,8 @@ fine-detail hero shots (ocean 69.5, ~4.6 min/clip).
 follows prompts loosely — **prompt adherence is the bigger quality factor than grain.**
 Winning formula (vision-confirmed usable): **human figure in simple/stage/fog lighting,
 medium-wide, motion as subject** (ballet dancer, train crossing, figure walking into
-fog). Failure modes: fine-detail subjects (fox fur → structural mush even at 24+8),
+fog). Failure modes: fine-detail subjects (fox fur → structural mush at UD-Q4 even at
+24+8 — **corrected by Q6_K**: same prompt+seed renders a coherent fox, grain 137),
 complex human actions/props (latte pour → a man drinking; violinist → no violin),
 subtle light effects (bioluminescence → too subtle), occasional total black frames
 (rain-on-window → black; lottery — reseed). Low-light scenes amplify *perceived* noise
