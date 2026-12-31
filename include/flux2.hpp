@@ -1,0 +1,50 @@
+// flux2.hpp — FLUX.2 Klein image generation (scheduler + tokenizer), see docs/FLUX2_KLEIN_PLAN.md.
+#pragma once
+#include <string>
+#include <vector>
+#include <cstdint>
+#include <memory>
+
+namespace ltx_strata {
+
+// ---- Scheduler: ComfyUI Flux2Scheduler (comfy_extras/nodes_flux.py:185-234) ----
+// sigmas = generalized_time_snr_shift(linspace(1,0,steps+1), mu, 1.0), mu = empirical fit
+// over seq_len = round(W*H/256). Golden: scratch/klein_goldens/sigmas.bin (float64).
+double flux2_empirical_mu(int image_seq_len, int num_steps);
+std::vector<double> flux2_schedule(int num_steps, int width, int height);
+
+// ---- Klein tokenizer: Qwen2 byte-level BPE + chat template + pad-to-min ----
+// Mirrors comfy/text_encoders/flux.py KleinTokenizer + transformers tokenization_qwen2:
+//   template (thinking=False): "<|im_start|>user\n{p}<|im_end|>\n<|im_start|>assistant\n\n\n"
+//   added tokens (26, ids 151643-151668) literal-matched longest-first;
+//   NFC normalizer skipped (inputs are NFC in practice — documented limitation);
+//   GPT-2-style regex pre-tokenizer with contraction alternative (ASCII-exact,
+//   major unicode blocks best-effort); ByteLevel bytes_to_unicode; BPE merges.
+//   Right-pad to >= 512 with pad id 151643; mask 1=real, 0=pad.
+class KleinTokenizer {
+public:
+    KleinTokenizer();
+    ~KleinTokenizer();
+    // tokenizer_dir must contain vocab.json + merges.txt (comfy qwen25_tokenizer).
+    bool load(const std::string& tokenizer_dir, std::string* err);
+    bool loaded() const;
+    // Encode prompt with the Klein chat template; optionally fill mask (1=real, 0=pad).
+    std::vector<int32_t> encode(const std::string& prompt, std::vector<int32_t>* mask = nullptr);
+    static int32_t pad_id() { return 151643; }
+    static int min_length() { return 512; }
+    // debug: merge-rank probes for gate diagnosis
+    size_t merge_count() const;
+    int merge_probe(const std::string& pair) const;   // rank or -1
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// ---- test commands (dispatched from main.cpp) ----
+// --flux2-sched <steps> <width> <height> [out.bin]   writes float64 sigmas
+// --flux2-tokenize <prompt> [tokdir] [out.bin]       writes int64 ids (golden dtype)
+int flux2_sched_cmd(int argc, char** argv);
+int flux2_tokenize_cmd(int argc, char** argv);
+
+} // namespace ltx_strata

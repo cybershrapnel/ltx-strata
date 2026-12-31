@@ -26,6 +26,7 @@
 #include <random>
 #include <filesystem>
 #include "safetensors.hpp"
+#include "flux2.hpp"
 #include "lora.hpp"
 #include "server.hpp"
 #include "win_gui.hpp"
@@ -61,6 +62,8 @@ int usage() {
         "  --bf16gemm-test <dir>         bf16-out GEMM gate vs torch CPU ref (shapes.txt + a_/b_/ref_ files)\n"
         "  --ditblock-test <dir> [gguf]  synthetic one-block forward (finite check) + optional resolver check\n"
         "  --sched-test <dir> <gguf>     scheduler gate: 8 embedders + ada expand + PE builds (real weights)\n"
+        "  --flux2-sched <steps> <w> <h> [out.bin]   FLUX.2 Klein sigma schedule (gate vs oracle)\n"
+        "  --flux2-tokenize <prompt> [tokdir] [out.bin]  Klein BPE tokenizer (gate vs oracle)\n"
         "  --act5d-test <dir> <gguf>     5d: block-0 forward on real comfy dumps (dir = build/dump5d)\n"
         "  --lora-merge-test <lora>           8d-2 merge-kernel gate (vs host f32 reference)\n"
         "  --lora-singles-test <lora> <gguf>  8d-3 single-shot LoRA coverage gate\n"
@@ -7216,6 +7219,10 @@ int main(int argc, char** argv) {
         return ditblock_test_cmd(argv[2], argc > 3 ? argv[3] : "");
     if (mode == "--sched-test" && argc > 3)
         return sched_test_cmd(argv[2], argv[3]);
+    if (mode == "--flux2-sched" && argc > 4)
+        return flux2_sched_cmd(argc, argv);
+    if (mode == "--flux2-tokenize" && argc > 3)
+        return flux2_tokenize_cmd(argc, argv);
     if (mode == "--act5d-test" && argc > 3)
         return act5d_test_cmd(argv[2], argv[3]);
     if (mode == "--rope-test" && argc > 2)

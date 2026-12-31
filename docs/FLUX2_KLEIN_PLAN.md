@@ -20,13 +20,22 @@ Klein was chosen by the owner: strong quality, runs on ~6 GB cards and worse.
 ## 2. Pipeline contract (decoded from source)
 
 ### 2.1 Tokenizer (comfy/text_encoders/flux.py:144-175)
-- Chat template, default `thinking=False` KEEPS the empty think block:
-  `<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n\n\n`
-  (thinking=True removes the trailing `\n\n` — model opens its own think block.)
+- Chat template, default `thinking=False` KEEPS the think block (flux.py:162, od-verified):
+  `<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n` + THINK_OPEN (id 151667) + `\n\n` + THINK_CLOSE (id 151668) + `\n\n`
+  (thinking=True removesuffix("\n\n") — model opens its own think block. Golden tail tokens:
+  198, 151667, 271, 151668, 271 = \n, think-open, \n\n, think-close, \n\n.)
+- `` / `` are added-vocab tokens (ids 151667/151668, special:false) — literal-matched.
 - `system_prompt` (unused by workflow): prepends `<|im_start|>system\n{s}<|im_end|>\n`.
-- Qwen2Tokenizer (BPE, vocab.json+merges.txt), pad token **151643**, no start/end tokens,
-  `min_length=512` → right-pad to **T=512** for typical prompts, `pad_to_max_length=False`,
-  `max_length=99999999`. Attention mask returned (pads masked in TE + DiT).
+- Qwen2Tokenizer = HF tokenizers BPE (tokenization_qwen2.py): NFC normalizer (skip in port —
+  inputs are NFC in practice) → GPT-2-style regex pre-tokenizer WITH contraction alt
+  `(?i:'s|'t|'re|'ve|'m|'ll|'d)` (ordered-alternation backtracking; `\s+(?!\S)` matches run-1)
+  → ByteLevel bytes_to_unicode encoder → BPE merges (merges.txt rank order, merge-all-best-pair
+  per iteration). unk/eos/pad = `<|endoftext|>` = **151643**; added tokens 151643-151668
+  (im_start/im_end/object_ref/box/quad/vision/image/video/tool_call/fim/repo_name/file_sep/
+  tool_response/think) literal-matched longest-first.
+- SDTokenizer: pad token **151643**, `min_length=512` → right-pad to **T=512** for typical
+  prompts, `pad_to_max_length=False`, `max_length=99999999` (no truncation). Attention mask
+  1=real/0=pad (golden: 43 real, pads from 43). DiT ignores the mask (oracle-verified).
 
 ### 2.2 Text encoder Qwen3-4B (llama.py:408-429, flux.py:181-183)
 - vocab 151936, hidden 2560, inter 9728, **36 layers**, GQA **32 Q / 8 KV heads, head_dim 128**,
@@ -134,13 +143,26 @@ Klein was chosen by the owner: strong quality, runs on ~6 GB cards and worse.
 | S5 | engine wiring CLI/API/UI/pins | end-to-end in-app image; seed reproducibility |
 | S6 | docs + README + commit/push | — |
 
-## 6. Open items
+## 6. Resolved by oracle (2026-12-31, all goldens in scratch/klein_goldens/)
 
-- Exact attn_mask construction path (conditioning → model kwargs) — oracle script dumps it;
-  DiT applies it to joint attention keys (text pads).
-- Timestep scaling confirmation (sigma*1000) vs oracle.
-- Noise RNG: v1 = engine-internal seed→noise (self-consistent); ComfyUI RandomNoise bit-parity
-  deferred (oracle noise injected for parity debugging).
-- fp8 golden (user's exact dtype) vs bf16 port: bf16 oracle = parity reference; user-workflow
-  fp8 image = quality reference (already produced).
+- **Timestep input = RAW sigma** (model sees t ∈ [0,1]: [1.0, 0.9673840403556824,
+  0.9081438779830933, 0.7671999335289001]); the ×1000 happens inside timestep_embedding
+  (time_factor) — confirmed by forward_orig hook.
+- **DiT does NOT use the attention mask**: with-mask vs no-mask final latent byte-identical
+  (sha 9a20e9ed…). Cond carries attention_mask [1,512] (43 real tokens, pads from 43) and the
+  TE masks pads internally, but the DiT joint attention runs unmasked. Port: no DiT mask.
+- **Per-step v_pred goldens** [1,4096,128] fp32 saved (step0..3) + timesteps — S3 bisection
+  targets. v_pred is PRE-unpatchify token layout.
+- Gate shas: tokens ad96be72 (512 ids), embeddings ff7d0f51 [1,512,7680] fp32, noise
+  0ec1f6ab [1,128,64,64], final_latent 9a20e9ed, image_tensor 49e83c73 [1,1024,1024,3] fp32
+  [0,1]; sigmas float64 exact. Sampling 4 steps ≈ 5 s on the 3060 (fp8).
+- tokenize(string) is the node path (list form differs — use string).
+
+## 7. Open items
+
+- Noise RNG: v1 = engine-internal seed→noise (self-consistent); ComfyUI `prepare_noise`
+  bit-parity deferred (oracle noise injected for parity debugging).
+- fp8 golden (user's exact dtype) vs bf16 port: bf16/fp32 oracle = parity reference here
+  (goldens computed from fp8 weights! — if C++ bf16 weights diverge beyond tolerance,
+  regenerate goldens with weight_dtype default/bf16).
 - 8B variant (qwen3_8b TE, 12288 taps) — out of scope v1.
