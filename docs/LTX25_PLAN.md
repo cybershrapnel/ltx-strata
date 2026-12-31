@@ -1,10 +1,12 @@
 # LTX-2.5 Mode — research & port plan
 
-**Status: P0 + P1 + P5 COMPLETE — LTX-2.5 RENDERS END-TO-END. GGUF loader compat
-(§7.2, ktest 6/6, 2.3 byte-exact), gemma4 encoder port + HF parity (§7.6, v_ctx
-relL2 5.8e-3), variant wiring + FIRST 2.5 RENDER VERIFIED (§7.7, run 18-04-51_721,
-clean on-prompt frame, 2.4 min). Remaining polish: UI A/B notes, swarm per-job
-variant, 2.5 duration-head/auto-duration research (P6+).**
+**Status: P0 + P1 + P5 COMPLETE — LTX-2.5 RENDERS END-TO-END AND FULLY SMOKED.
+GGUF loader compat (§7.2, ktest 6/6, 2.3 byte-exact ×5), gemma4 encoder + HF
+parity (§7.6, v_ctx relL2 5.8e-3), variant wiring (§7.7): first render, res=2
+(seam-free), A2V (+orig-audio carry), I2V (+pin fidelity), FULL mode 1 (+clean
+chain boundary) ALL VERIFIED on the 12 GB 3060, plus swarm per-job variant
+(byte-identical to local). Remaining: owner A/B on the 16 GB card, FULL mode 2
+on 2.5, duration-head/auto-duration research (P6+).**
 Everything below was verified against: the HuggingFace `Lightricks/LTX-2.5`
 file list, the `Lightricks/LTX-2` README (the 2.5 reference code, Apache-2.0),
 the installed ComfyUI 0.49.3 (`comfy/ldm/lightricks/`, `comfy_extras/nodes_lt*.py`,
@@ -401,13 +403,38 @@ gemma4 module subsumes the family):
   Frame check (t=2.5 s, vision): calm ocean + sunset + coherent sun disc,
   straight horizon, natural ripple texture — **no artifacts** (no garbled
   text, distortion, corrupt regions, tiling; banding negligible). On-prompt.
+- **res=2 (1536×1024) on 2.5 — VERIFIED**: run `2026-12-30_20-38-24_839`,
+  video.mp4 16,322,640 B (sha256
+  befde5dfa495ecf03ffe92fa896d2bd658c41cb8e9e863a7151032bb60c55a68) +
+  audio.wav 961,964 B — **DONE in ~9 min** on the 12 GB 3060 (2.3 res=2
+  reference: 13.1 min). Frame check: on-prompt (a gentle swell with white
+  crest visible), **NO vertical tile seams** (ripple + sky gradients run
+  continuously across the full width), no structural artifacts.
+- **Mode smoke chain on 2.5 — all VERIFIED (12 GB 3060)**:
+  - **A2V** (source-music-driven, run `20-48-35_264`): video.mp4 4,512,780 B
+    + **video_orig_audio.mp4 4,423,510 B** — the second-video/original-audio
+    carry works on 2.5; frame clean (vision); ~2 min.
+  - **I2V** (image pin strength 1.0, run `20-56-23_916`): video.mp4
+    1,713,904 B; the t=0.4 s frame is visibly faithful to the pin (same
+    character, outfit colors, backdrop); ~2 min.
+  - **FULL mode 1** (10 s audio → 2 chained 5 s segments, run
+    `20-59-05_378`): video.mp4 7,434,413 B, Duration 10.10 s, segments
+    seg_000/seg_001 (seed 42/43, "chained from previous last frame" per
+    full_plan.txt); boundary frame t=5.1 s: continuous scene, **NO hard
+    break/seam/brightness jump**; ~4 min total.
 - 2.3 byte-exact regression after the quote_win change: **PASS** — run
   `2026-12-30_18-08-10_126`, video.mp4 1,091,023 B, sha256
   d66ee04320fc195e8befee7e799635c25bc1417d272edc223eb00b0347a94312 ==
   baseline (5th consecutive byte-exact run: 03-27-10, 06-00-15, 09-16-52,
   10-23-09, 18-08-10).
-- Swarm note: `swarm_submit_clip` does not carry the variant yet — swarm
-  jobs render with the WORKER's cfg variant (future: per-job variant).
+- **Swarm per-job variant — IMPLEMENTED + VERIFIED** (`019126b`): the client
+  sends its resolved variant in the job spec; the worker falls back to its own
+  cfg when empty (older clients), remaps its OWN model paths for 2.5, and
+  appends `--variant 2.5 --tok <gemma3>`. Loopback test: job `j2882609-1`
+  rendered on the 2.5 stack → video.mp4 **byte-identical (sha256 042ca941…)**
+  to the local 2.5 T2V run — determinism preserved across the swarm path.
+  (Host must have swarm_open=1 to accept jobs — a missing flag refuses plainly
+  with "swarm is closed"; config reverted to neutral after the test.)
 
 ## 8. Carries over unchanged
 
