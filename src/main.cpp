@@ -6312,8 +6312,12 @@ struct FullSeg { std::string wav, dir, mp4; double seconds = 0; size_t samples =
 // Decode source audio -> 16 kHz mono s16le wav -> slice into whole-second
 // segments of seg_dur (llround'ed, so every full segment is sample-exact: the
 // engine's Ta=25D+1 audio geometry matches the slice with no tail and no trim).
-// Only the LAST segment can be fractional (end-of-song remainder); the engine
-// rounds it to nearest, so at most ~0.5 s of music can drop at the very end.
+// Only the LAST segment can be fractional (end-of-song remainder); a remainder
+// under the 2 s engine floor is MERGED into the previous slice — a stub segment
+// would abort the whole pipeline after rendering every other one (the FULL loop
+// fails closed on any segment rc). The engine rounds the merged segment to the
+// nearest frame and fit_audio trims the fraction, so at most ~0.5 s of music can
+// drop at the very end.
 static bool full_split_audio(const std::string& ff, const std::string& audio_path,
                              const std::string& out_dir, double seg_dur,
                              std::vector<FullSeg>& segs, double& total_sec) {
@@ -6337,8 +6341,10 @@ static bool full_split_audio(const std::string& ff, const std::string& audio_pat
     const size_t per = (size_t)per_ll, total = pcm.size();
     total_sec = (double)total / 16000.0;
     std::filesystem::create_directories(out_dir + "\\segments");
-    for (size_t s0 = 0; s0 < total; s0 += per) {
-        const size_t s1 = std::min(s0 + per, total);
+    for (size_t s0 = 0; s0 < total; ) {
+        size_t s1 = std::min(s0 + per, total);
+        // Sub-2 s tail: merge into this slice (see header comment).
+        if (total - s1 > 0 && total - s1 < 32000) s1 = total;
         FullSeg g;
         g.samples = s1 - s0;
         g.seconds = (double)g.samples / 16000.0;
@@ -6353,6 +6359,7 @@ static bool full_split_audio(const std::string& ff, const std::string& audio_pat
         }
         g.mp4 = g.dir + "\\video.mp4";
         segs.push_back(g);
+        s0 = s1;
     }
     std::printf("full: %.2f s audio -> %zu segment(s) of ~%.1f s\n",
                 total_sec, segs.size(), seg_dur);
