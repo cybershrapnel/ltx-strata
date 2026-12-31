@@ -498,6 +498,19 @@ baseline's 69.5); bright fine-detail content gets acceptable film-grain texture.
 a higher-precision quant validates, 2.3 remains the cleaner choice for bright
 fine-detail hero shots (ocean 69.5, ~4.6 min/clip).
 
+**Content-generation lessons (batches 2–3, 10 clips):** the distilled model at 5 s
+follows prompts loosely — **prompt adherence is the bigger quality factor than grain.**
+Winning formula (vision-confirmed usable): **human figure in simple/stage/fog lighting,
+medium-wide, motion as subject** (ballet dancer, train crossing, figure walking into
+fog). Failure modes: fine-detail subjects (fox fur → structural mush even at 24+8),
+complex human actions/props (latte pour → a man drinking; violinist → no violin),
+subtle light effects (bioluminescence → too subtle), occasional total black frames
+(rain-on-window → black; lottery — reseed). Low-light scenes amplify *perceived* noise
+beyond what Laplacian variance shows (candles at 58.5 read grainier than ocean at 414
+on paper) — vision is the final judge, the metric only screens. Batch verdicts: B1
+1/5 fully usable (dancer) + train rescued at 24+8; B2 0/5 (2 conditional backgrounds);
+B3 1/5 (fog figure) + 3 marginal background plates. Combined: 3/15 fully usable.
+
 ## 8. Carries over unchanged
 
 Swarm (clips + MV slices + orig carry), full-mode orchestration (splitters,
