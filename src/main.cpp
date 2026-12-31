@@ -4966,6 +4966,12 @@ struct GenKnobs {
 static const float SIG_BASE_TABLE[9] = {1.0f, 0.99375f, 0.9875f, 0.98125f, 0.975f,
                                         0.909375f, 0.725f, 0.421875f, 0.0f};
 static const float SIG_REF_TABLE[4]  = {0.8025f, 0.6332f, 0.3425f, 0.0f};
+// LTX-2.5 stage-2 (refine) schedule — the reference STAGE_2_DISTILLED_SIGMA_VALUES
+// (constants.py:20) == tail of SIG_BASE_TABLE (idx 5..8). 2.5's natively
+// distilled model expects refine entry at 0.909375; running it on 2.3's
+// 0.8025 table feeds out-of-distribution timesteps to the refine stage ->
+// under-denoised residual grain (severe on detail-rich prompts).
+static const float SIG_REF25_TABLE[4] = {0.909375f, 0.725f, 0.421875f, 0.0f};
 
 // Piecewise-linear resample of a production sigma table to steps+1 points.
 // steps == tn-1 reproduces the table EXACTLY (the default path stays byte-identical);
@@ -5297,7 +5303,10 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
     // knob counts resample the same curve (build_sigmas, proven by --sig-test).
     std::vector<float> sig_base, sig_ref;
     build_sigmas(SIG_BASE_TABLE, 9, k.steps, sig_base);
-    build_sigmas(SIG_REF_TABLE, 4, k.refine, sig_ref);
+    // Variant-aware refine schedule: 2.5 uses the reference stage-2 distilled
+    // sigmas (SIG_REF25_TABLE); 2.3 production keeps its own table. s0/om below
+    // follow sig_ref[0], so the refine renoise entry level matches the variant.
+    build_sigmas(gemma4 ? SIG_REF25_TABLE : SIG_REF_TABLE, 4, k.refine, sig_ref);
     const float s0 = sig_ref[0], om = 1.0f - sig_ref[0];
 
     // ---- position embeddings from geometry (pe_build verified on the refine
