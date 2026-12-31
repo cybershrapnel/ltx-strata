@@ -132,7 +132,7 @@ std::string swarm_submit_clip(const std::string& prompt, const std::string& nega
                               const std::string& steps, const std::string& refine,
                               const std::string& qblock, const std::string& tilew,
                               const std::string& chunk, const std::string& carry,
-                              const std::string& res, std::string& err);
+                              const std::string& res, const std::string& variant, std::string& err);
 void swarm_poll_thread(std::string job_id, std::string run_dir);
 void swarm_mv_poll_thread(std::string run_dir, std::vector<std::pair<int, std::string>> jobs, std::string audio_path);
 bool swarm_hosting();
@@ -1213,7 +1213,7 @@ std::string do_generate(const std::string& body) {
             const std::string j2 = swarm_submit_clip(prompt, negative, std::to_string(mvs[si].first),
                                                      std::to_string(seed_base + (long)si), simg, "",
                                                      mvs[si].second, steps, refine, qblock, tilew,
-                                                     chunk, carry, res, serr);
+                                                     chunk, carry, res, variant, serr);
             if (j2.empty()) {
                 for (const auto& p : jobs) {
                     if (cinproc) swarm_cancel("job_id=" + p.second);
@@ -1238,7 +1238,7 @@ std::string do_generate(const std::string& body) {
               return "{\"started\":false,\"error\":\"Could not start the job (is a job already running?)\"}"; }
         std::string serr;
         const std::string job_id = swarm_submit_clip(prompt, negative, dur, seed, imgs, video, audio,
-                                                     steps, refine, qblock, tilew, chunk, carry, res, serr);
+                                                     steps, refine, qblock, tilew, chunk, carry, res, variant, serr);
         if (job_id.empty())
             return "{\"started\":false,\"error\":\"" + jesc(serr) + "\"}";
         const std::string srun = make_run_dir();
@@ -1882,7 +1882,7 @@ std::string swarm_submit_clip(const std::string& prompt, const std::string& nega
                               const std::string& steps, const std::string& refine,
                               const std::string& qblock, const std::string& tilew,
                               const std::string& chunk, const std::string& carry,
-                              const std::string& res, std::string& err) {
+                              const std::string& res, const std::string& variant, std::string& err) {
     std::string host; int port = DEFAULT_PORT;
     if (swarm_hosting()) { host = "127.0.0.1"; port = g_serve_port; }
     else if (!swarm_url_parts(host, port)) {
@@ -1897,6 +1897,7 @@ std::string swarm_submit_clip(const std::string& prompt, const std::string& nega
     auto addk = [&](const char* k, const std::string& v) { if (!v.empty()) spec += std::string(k) + ":" + v + "\n"; };
     addk("steps", steps); addk("refine", refine); addk("qblock", qblock); addk("tilew", tilew);
     addk("chunk", chunk); addk("carry", carry); addk("res", res);
+    addk("variant", variant);   // per-job model variant (2.3|2.5); older workers ignore it
     // Bytes, never paths — the worker machine can't read this machine's disk.
     for (const std::string& im : imgs) {
         const size_t b1 = im.find('|');
@@ -2158,6 +2159,7 @@ struct SwarmSpec {
     std::string audio, audio_name, video, video_str = "1.0";
     std::vector<std::pair<std::string, std::string>> imgs;   // (b64-decoded bytes, "strength|pos")
     std::string steps, refine, qblock, tilew, chunk, carry, res;
+    std::string variant;   // per-job model variant (2.3|2.5); empty -> worker's cfg
 };
 SwarmSpec parse_swarm_spec(const std::string& spec) {
     SwarmSpec s;
@@ -2187,6 +2189,7 @@ SwarmSpec parse_swarm_spec(const std::string& spec) {
         else if (k == "chunk") s.chunk = v;
         else if (k == "carry") s.carry = v;
         else if (k == "res") s.res = v;
+        else if (k == "variant") s.variant = v;
     }
     return s;
 }
@@ -2284,7 +2287,7 @@ void swarm_worker_loop(int port) {
             continue;
         }
         // Materialize the job dir, then run the NORMAL engine CLI (no special mode).
-        const SwarmSpec ss = parse_swarm_spec(spec);
+        SwarmSpec ss = parse_swarm_spec(spec);
         const std::string jobdir = swarm_jobs_dir() + "\\" + jid;
         swarm_mkdirs(jobdir);
         write_bytes(jobdir + "\\meta.txt", spec);   // self-documenting run dir
@@ -2311,11 +2314,22 @@ void swarm_worker_loop(int port) {
         };
         // Model paths are the WORKER's own config — a worker missing its models
         // fails the job with a plain message instead of spawning a doomed engine.
-        const std::string gemma = model_path("gemma3"), textproj = model_path("textproj"),
+        // Per-job variant: the client's resolved variant wins; empty falls back to
+        // the worker's cfg (older clients never sent it). Mirrors do_generate.
+        if (ss.variant.empty()) ss.variant = cfg_get("variant", "2.3");
+        const bool v25 = (ss.variant == "2.5");
+        std::string gemma3_orig = model_path("gemma3");
+        std::string gemma = model_path("gemma3"), textproj = model_path("textproj"),
                         gguf = model_path("gguf"), lora = model_path("lora"),
                         ups = model_path("ups"), vaev = model_path("vaev"), vaee = model_path("vaee");
+        if (v25) {
+            gemma = model_path("gemma4"); textproj = model_path("gemma4");
+            gguf = model_path("gguf25");  ups  = model_path("ups25");
+            vaev = model_path("vaev25");  vaee = model_path("vaee25");
+            lora.clear();   // 2.5 distilled GGUF is self-contained
+        }
         std::string missing;
-        if (!file_exists_(gemma))    missing += "gemma3; ";
+        if (!file_exists_(gemma))    missing += v25 ? "gemma4; " : "gemma3; ";
         if (!file_exists_(textproj)) missing += "textproj; ";
         if (!file_exists_(gguf))     missing += "DiT GGUF; ";
         if (!file_exists_(ups))      missing += "ups scaler; ";
@@ -2341,6 +2355,7 @@ void swarm_worker_loop(int port) {
             auto addk = [&](const char* f, const std::string& v) { if (!v.empty()) { args.push_back(f); args.push_back(v); } };
             addk("--steps", ss.steps); addk("--refine-steps", ss.refine); addk("--qblock", ss.qblock);
             addk("--tile-w", ss.tilew); addk("--chunk", ss.chunk); addk("--carry", ss.carry); addk("--res", ss.res);
+            if (v25) { args.push_back("--variant"); args.push_back("2.5"); args.push_back("--tok"); args.push_back(gemma3_orig); }
             std::string cmd = quote_win(exe_path());
             for (auto& a : args) { cmd += " "; cmd += quote_win(a); }
             const ExecResult er = capture_run(cmd, 0, &g_swarm_engine_proc);   // renders outlast any sane timeout; /api/stop kills it
