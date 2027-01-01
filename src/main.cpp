@@ -7424,10 +7424,14 @@ int main(int argc, char** argv) {
         }
         // Trailing flags in ANY order: --video <path> [strength], --audio <path>,
         // and the pro knobs (--steps --refine-steps --qblock --tile-w --chunk
-        // --carry --res). A2V = --audio (optionally + image pins); V2V = --video;
+        // --carry --res), plus --trim-last-frame (swarm-MV slice jobs only —
+        // drops the +1 chain frame so slices are exactly D seconds; normal
+        // --generate NEVER passes it, so single-clip output is unchanged).
+        // A2V = --audio (optionally + image pins); V2V = --video;
         // never silently falls back. Unrecognized trailing args are refused, never
         // silently ignored; invalid knob values refuse BEFORE any GPU work.
         GenKnobs kn;
+        bool trim_flag = false;
         bool took = true;
         while (took && a < argc) {
             took = false;
@@ -7445,6 +7449,7 @@ int main(int argc, char** argv) {
                 took = true;
                 continue;
             }
+            if (f == "--trim-last-frame") { trim_flag = true; a++; took = true; continue; }
             if (f == "--variant" || f == "--tok") {
                 const std::string val = (a + 1 < argc) ? argv[a + 1] : "";
                 if (f == "--variant") variant = val; else tok_path = val;
@@ -7470,7 +7475,7 @@ int main(int argc, char** argv) {
                             argv[7], argv[8], argv[9], lora, seed, dur, img_args,
                             video_path, video_strength, audio_path, nullptr, kn,
                             audio_path,   // orig_audio: second video = original source audio
-                            variant == "2.5", tok_path);
+                            variant == "2.5", tok_path, trim_flag);
     }
     if (mode == "--generate-full" && argc > 9) {
         // Positional lora/seed/seg_dur/chain — flag-aware skipping (see --generate).

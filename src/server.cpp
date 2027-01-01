@@ -133,7 +133,8 @@ std::string swarm_submit_clip(const std::string& prompt, const std::string& nega
                               const std::string& steps, const std::string& refine,
                               const std::string& qblock, const std::string& tilew,
                               const std::string& chunk, const std::string& carry,
-                              const std::string& res, const std::string& variant, std::string& err);
+                              const std::string& res, const std::string& variant, std::string& err,
+                              bool mv_trim = false);
 void swarm_poll_thread(std::string job_id, std::string run_dir);
 void swarm_mv_poll_thread(std::string run_dir, std::vector<std::pair<int, std::string>> jobs, std::string audio_path);
 bool swarm_hosting();
@@ -1315,7 +1316,7 @@ std::string do_generate(const std::string& body) {
             const std::string j2 = swarm_submit_clip(prompt, negative, std::to_string(mvs[si].first),
                                                      std::to_string(seed_base + (long)si), simg, "",
                                                      mvs[si].second, steps, refine, qblock, tilew,
-                                                     chunk, carry, res, variant, serr);
+                                                     chunk, carry, res, variant, serr, true);
             if (j2.empty()) {
                 for (const auto& p : jobs) {
                     if (cinproc) swarm_cancel("job_id=" + p.second);
@@ -2068,7 +2069,8 @@ std::string swarm_submit_clip(const std::string& prompt, const std::string& nega
                               const std::string& steps, const std::string& refine,
                               const std::string& qblock, const std::string& tilew,
                               const std::string& chunk, const std::string& carry,
-                              const std::string& res, const std::string& variant, std::string& err) {
+                              const std::string& res, const std::string& variant, std::string& err,
+                              bool mv_trim) {
     std::string host; int port = DEFAULT_PORT;
     if (swarm_hosting()) { host = "127.0.0.1"; port = g_serve_port; }
     else if (!swarm_url_parts(host, port)) {
@@ -2084,6 +2086,7 @@ std::string swarm_submit_clip(const std::string& prompt, const std::string& nega
     addk("steps", steps); addk("refine", refine); addk("qblock", qblock); addk("tilew", tilew);
     addk("chunk", chunk); addk("carry", carry); addk("res", res);
     addk("variant", variant);   // per-job model variant (2.3|2.5); older workers ignore it
+    if (mv_trim) spec += "trim:1\n";   // swarm-MV slices: frame-perfect trim; older workers ignore it
     // Bytes, never paths — the worker machine can't read this machine's disk.
     for (const std::string& im : imgs) {
         const size_t b1 = im.find('|');
@@ -2346,6 +2349,7 @@ struct SwarmSpec {
     std::vector<std::pair<std::string, std::string>> imgs;   // (b64-decoded bytes, "strength|pos")
     std::string steps, refine, qblock, tilew, chunk, carry, res;
     std::string variant;   // per-job model variant (2.3|2.5); empty -> worker's cfg
+    bool trim = false;     // swarm-MV slice: drop the +1 chain frame (frame-perfect slices)
 };
 SwarmSpec parse_swarm_spec(const std::string& spec) {
     SwarmSpec s;
@@ -2376,6 +2380,7 @@ SwarmSpec parse_swarm_spec(const std::string& spec) {
         else if (k == "carry") s.carry = v;
         else if (k == "res") s.res = v;
         else if (k == "variant") s.variant = v;
+        else if (k == "trim") s.trim = (v == "1" || v == "true");
     }
     return s;
 }
@@ -2541,6 +2546,7 @@ void swarm_worker_loop(int port) {
             auto addk = [&](const char* f, const std::string& v) { if (!v.empty()) { args.push_back(f); args.push_back(v); } };
             addk("--steps", ss.steps); addk("--refine-steps", ss.refine); addk("--qblock", ss.qblock);
             addk("--tile-w", ss.tilew); addk("--chunk", ss.chunk); addk("--carry", ss.carry); addk("--res", ss.res);
+            if (ss.trim) args.push_back("--trim-last-frame");   // swarm-MV slices only
             if (v25) { args.push_back("--variant"); args.push_back("2.5"); args.push_back("--tok"); args.push_back(gemma3_orig); }
             std::string cmd = quote_win(exe_path());
             for (auto& a : args) { cmd += " "; cmd += quote_win(a); }
