@@ -24,6 +24,7 @@
 //   tokens.bin: raw int64 [T] (golden dtype); out.bin: raw fp32 [1, T, 7680].
 
 #include "flux2.hpp"
+#include "flux2_te_gpu.hpp"
 
 #include "safetensors.hpp"
 
@@ -307,6 +308,33 @@ int flux2_te_cmd(int argc, char** argv) {
     std::vector<int64_t> tokens(T);
     tf.read((char*)tokens.data(), (std::streamsize)fsz);
     tf.close();
+
+    // GPU path (default when CUDA is present): bf16 activations + f32-accumulate
+    // cuBLASLt gemm, zero-copy streamed weights — seconds instead of ~45 s, same
+    // output contract. FLUX2_TE_FORCE_CPU=1 forces the CPU port. Any GPU failure
+    // prints and falls through to the CPU path (never silent).
+    const char* force_cpu = std::getenv("FLUX2_TE_FORCE_CPU");
+    if ((!force_cpu || force_cpu[0] == '0') && flux2_te_gpu_available()) {
+        SafetensorsFile gst;   // must outlive gw (zero-copy weight refs)
+        Flux2TeGpuWeights gw;
+        std::string gerr;
+        if (gst.open(st_path) == ErrorCode::OK && flux2_te_gpu_load(gst, gw, &gerr)) {
+            std::vector<float> gout;
+            auto tg0 = std::chrono::steady_clock::now();
+            if (flux2_te_gpu_forward(gw, tokens.data(), (int)T, gout)) {
+                std::ofstream of(out_path, std::ios::binary);
+                of.write((const char*)gout.data(), (std::streamsize)(gout.size() * sizeof(float)));
+                of.close();
+                std::printf("flux2-te: GPU forward T=%zu in %.1fs -> %s\n", T,
+                            std::chrono::duration<double>(std::chrono::steady_clock::now() - tg0).count(),
+                            out_path);
+                return 0;
+            }
+            std::printf("flux2-te: GPU forward failed — falling back to CPU\n");
+        } else {
+            std::printf("flux2-te: GPU load failed (%s) — falling back to CPU\n", gerr.c_str());
+        }
+    }
 
     TEWeights w;
     std::string err;
