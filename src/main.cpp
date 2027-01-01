@@ -65,6 +65,7 @@ int usage() {
         "  --flux2-sched <steps> <w> <h> [out.bin]   FLUX.2 Klein sigma schedule (gate vs oracle)\n"
         "  --flux2-tokenize <prompt> [tokdir] [out.bin]  Klein BPE tokenizer (gate vs oracle)\n"
         "  --flux2-te <file.st> <tokens.bin> <out.bin>   Klein Qwen3-4B TE forward (gate vs oracle)\n"
+        "  --flux2-dit <file.st> <latent.bin> <emb.bin> <timestep> <out.bin> [W]  Klein DiT forward (gate vs oracle)\n"
         "  --act5d-test <dir> <gguf>     5d: block-0 forward on real comfy dumps (dir = build/dump5d)\n"
         "  --lora-merge-test <lora>           8d-2 merge-kernel gate (vs host f32 reference)\n"
         "  --lora-singles-test <lora> <gguf>  8d-3 single-shot LoRA coverage gate\n"
@@ -7226,6 +7227,8 @@ int main(int argc, char** argv) {
         return flux2_tokenize_cmd(argc, argv);
     if (mode == "--flux2-te" && argc > 4)
         return flux2_te_cmd(argc, argv);
+    if (mode == "--flux2-dit" && argc > 6)
+        return flux2_dit_cmd(argc, argv);
     if (mode == "--act5d-test" && argc > 3)
         return act5d_test_cmd(argv[2], argv[3]);
     if (mode == "--rope-test" && argc > 2)

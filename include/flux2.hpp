@@ -48,5 +48,7 @@ int flux2_sched_cmd(int argc, char** argv);
 int flux2_tokenize_cmd(int argc, char** argv);
 // --flux2-te <file.st> <tokens.bin> <out.bin>   Qwen3-4B TE forward -> [1,T,7680] fp32
 int flux2_te_cmd(int argc, char** argv);
+// --flux2-dit <file.st> <latent.bin> <embeddings.bin> <timestep> <out.bin> [W]
+int flux2_dit_cmd(int argc, char** argv);
 
 } // namespace ltx_strata
