@@ -40,6 +40,7 @@
 //   out.bin: raw fp32 [N, 128] (vpred, token-major)
 
 #include "flux2.hpp"
+#include "flux2_dit_gpu.hpp"
 
 #include "safetensors.hpp"
 
@@ -408,6 +409,17 @@ int flux2_dit_cmd(int argc, char** argv) {
     }
     auto t_start = std::chrono::steady_clock::now();
     if (const char* d = std::getenv("FLUX2_DIT_DBG")) g_dbg_dir = d;
+
+    // GPU path (default when CUDA is present): bf16 activations + f32-accumulate
+    // cuBLASLt gemm, CPU-exact conditioning, streamed zero-copy weights — seconds
+    // instead of ~6-10 min per step, same contract. FLUX2_DIT_FORCE_CPU=1 forces
+    // the CPU port. Any GPU failure prints and falls through to the CPU path.
+    const char* force_cpu = std::getenv("FLUX2_DIT_FORCE_CPU");
+    if ((!force_cpu || force_cpu[0] == '0') && flux2_dit_gpu_available()) {
+        int rc = flux2_dit_gpu_try_cli(argc, argv);
+        if (rc != 1) return rc;   // 0 = done; 2 = hard refusal (same as CPU path)
+        std::printf("flux2-dit: GPU path failed — falling back to CPU\n");
+    }
 
     DiTWeights w;
     std::string err;
