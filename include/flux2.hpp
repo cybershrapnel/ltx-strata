@@ -50,5 +50,7 @@ int flux2_tokenize_cmd(int argc, char** argv);
 int flux2_te_cmd(int argc, char** argv);
 // --flux2-dit <file.st> <latent.bin> <embeddings.bin> <timestep> <out.bin> [W]
 int flux2_dit_cmd(int argc, char** argv);
+// --flux2-vae <file.safetensors> <latent.bin> <out.bin>  Klein VAE decode -> raw [3,16H,16W]
+int flux2_vae_cmd(int argc, char** argv);
 
 } // namespace ltx_strata

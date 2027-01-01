@@ -55,6 +55,7 @@ set(SOURCES
     src/flux2.cpp
     src/flux2_te.cpp
     src/flux2_dit.cpp
+    src/flux2_vae.cpp
     src/dit_model.cpp
     src/dit_wrapper.cpp
     src/dit_rng.cpp
