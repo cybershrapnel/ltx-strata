@@ -829,6 +829,30 @@ function resetVid(){ vidName=null; vidPath=null; const d=$("vidDesc"),b=$("vidBt
 function resetAud(){ audName=null; audPath=null; const d=$("audDesc"),b=$("audBtn");
   if(d)d.textContent=AUD_DFLT; if(b)b.textContent="Choose…"; }
 
+// ---------- external audio import (mequavamp → /api/audio-import staging) ----------
+// mequavamp POSTs a finished track to the server; the server stages it (NO generation).
+// This loads it into the audio drive so the user configures prompt/images/knobs and
+// presses Generate themselves. A slow poller keeps checking while idle (4 s).
+let __lastStagedTs=0, __stagePollTimer=null;
+function setAudioFromImport(path, src){
+  audName = String(src||path).split(/[\\/]/).pop() || "imported audio";
+  audPath = path;
+  const d=$("audDesc"), b=$("audBtn");
+  if(d)d.textContent=audName; if(b)b.textContent="Remove";
+}
+function checkStagedAudio(j){
+  const s = j && j.staged_audio;
+  if (!s || !s.ts || s.ts === __lastStagedTs) return;
+  __lastStagedTs = s.ts;
+  setAudioFromImport(s.path, s.src);
+  toast("🎵 Audio imported" + (s.src ? " from " + String(s.src).split(/[\\/]/).pop() : "") + " — set your prompt/images/knobs and press Generate. Nothing is rendering yet.","ok");
+}
+function startStagePolling(){
+  if (__stagePollTimer) return;
+  __stagePollTimer = setInterval(async ()=>{ try{ checkStagedAudio(await api("/api/status")); }catch(e){} }, 4000);
+  api("/api/status").then(checkStagedAudio).catch(()=>{});   // instant pickup on load
+}
+
 // ---------- full music video: per-image mode ----------
 let imgSet = [];   // {path, name, role:"first"|"all", dataUrl?} — one entry per chunk
 function imgSetSave(){ try{ localStorage.setItem("ltx_imgset", JSON.stringify(imgSet.map(x=>({path:x.path,name:x.name,role:x.role,strength:x.strength!=null?x.strength:1})))); }catch(e){} }
@@ -1015,6 +1039,7 @@ async function poll(){
     if (atBottom) con.scrollTop = con.scrollHeight;
   }
   if (j.run){ const nm = String(j.run).replace(/[\\/]+$/,"").split(/[\\/]/).pop(); if (nm && !runName) runName = nm; }
+  checkStagedAudio(j);   // mequavamp audio import lands in the drive even mid-job
   // progress
   if (j.running){
     const {pct, phase} = parseProgress(j.output||"");
@@ -1351,6 +1376,7 @@ function init(){
   api("/api/config").then(c=>{ if ($("variant") && c.variant) $("variant").value = c.variant; }).catch(()=>{});
   initFullModes();
   pollOrch(); setInterval(pollOrch, 10000);
+  startStagePolling();
   $("footPort").textContent = "port " + (location.port || "8791");
 
   $("prompt").addEventListener("input", ()=>{ $("charCount").textContent = $("prompt").value.length+" chars"; localStorage.setItem("ltx_prompt", $("prompt").value); autoGrow(); });

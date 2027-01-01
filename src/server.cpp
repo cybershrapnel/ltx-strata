@@ -312,7 +312,25 @@ bool stop_job() {
 
 std::string get_run_dir();   // defined below (web generator API)
 
+// --- mequavamp / external audio import staging ---
+// External tools (mequavamp) POST finished tracks to /api/audio-import. The server
+// stages one (copies it into uploads\, records it here); /api/status exposes it and
+// the UI loads it into the audio drive — NOTHING generates by itself. The CLI and
+// /api/generate are untouched; this is an additive setup path.
+std::mutex g_staged_mtx;
+std::string g_staged_path;              // staged copy in uploads\ ("" = none)
+std::string g_staged_src;               // original source path/name (for display)
+unsigned long long g_staged_ts = 0;     // GetTickCount64 at import time
+
 std::string status_json() {
+    std::string staged;   // built before taking g_job.mtx — no nested locks
+    {
+        std::lock_guard<std::mutex> lk(g_staged_mtx);
+        if (!g_staged_path.empty())
+            staged = ",\"staged_audio\":{\"path\":\"" + jesc(g_staged_path) + "\",\"src\":\"" + jesc(g_staged_src) + "\",\"ts\":" + std::to_string(g_staged_ts) + "}";
+        else
+            staged = ",\"staged_audio\":null";
+    }
     std::lock_guard<std::mutex> lk(g_job.mtx);
     std::string j = "{\"running\":"; j += g_job.running ? "true" : "false";
     j += ",\"gating\":"; j += g_job.gating ? "true" : "false";
@@ -321,7 +339,7 @@ std::string status_json() {
     j += ",\"id\":" + std::to_string(g_job.id);
     j += ",\"cmdline\":\"" + jesc(g_job.cmdline) + "\"";
     j += ",\"run\":\"" + jesc(get_run_dir()) + "\"";
-    j += ",\"output\":\"" + jesc(g_job.output) + "\"}";
+    j += ",\"output\":\"" + jesc(g_job.output) + "\"" + staged + "}";
     return j;
 }
 
@@ -1398,6 +1416,87 @@ std::string do_upload(const std::string& body) {
     return "{\"ok\":true,\"path\":\"" + jesc(full) + "\",\"url\":\"/uploads/" + fname + "\"}";
 }
 
+// POST /api/audio-import — stage a finished audio track into the UI's audio drive
+// WITHOUT generating. Built for mequavamp (and any local tool): hand over the track,
+// the user then configures prompt/images/knobs in the UI and presses Generate.
+// Body (line format like the other endpoints):  path:<absolute audio file>
+// or send bytes directly:                       name:<file>  data:<b64>
+// A minimal JSON {"path":"..."} body is also accepted for convenience.
+std::string do_audio_import(const std::string& body) {
+    std::string src, name, data;
+    for (const std::string& line : split_lines(body)) {
+        size_t c = line.find(':');
+        if (c == std::string::npos) continue;
+        std::string k = line.substr(0, c), v = line.substr(c + 1);
+        if (k == "path") src = v;
+        else if (k == "name") name = v;
+        else if (k == "data") data = b64_decode(v);
+    }
+    if (src.empty()) {   // minimal JSON fallback: {"path": "..."}
+        size_t p = body.find("\"path\"");
+        if (p != std::string::npos) {
+            p = body.find(':', p);
+            size_t q1 = (p == std::string::npos) ? std::string::npos : body.find('"', p);
+            size_t q2 = (q1 == std::string::npos) ? std::string::npos : body.find('"', q1 + 1);
+            if (q1 != std::string::npos && q2 != std::string::npos && q2 > q1)
+                src = body.substr(q1 + 1, q2 - q1 - 1);
+        }
+    }
+    if (!src.empty()) {  // un-escape JSON-style doubled backslashes (no-op for a raw line-format path)
+        std::string u;
+        for (size_t i = 0; i < src.size(); ++i) {
+            if (src[i] == '\\' && i + 1 < src.size() && (src[i + 1] == '\\' || src[i + 1] == '"')) { u += src[i + 1]; ++i; continue; }
+            u += src[i];
+        }
+        src = u;
+    }
+    std::string dir = exe_dir() + "\\uploads";
+    CreateDirectoryA(dir.c_str(), nullptr);
+    static std::atomic<unsigned> imp_ctr{0};
+    std::string full;
+    if (!data.empty()) {
+        std::string ext = ".wav";
+        size_t dot = name.find_last_of('.');
+        if (dot != std::string::npos && dot + 1 < name.size()) ext = "." + name.substr(dot + 1);
+        char fname[192];
+        sprintf_s(fname, sizeof(fname), "import_%llu_%u%s",
+                  (unsigned long long)GetTickCount64(), imp_ctr.fetch_add(1), ext.c_str());
+        full = dir + "\\" + fname;
+        write_bytes(full, data);
+    } else if (!src.empty()) {
+        if (!file_exists_(src))
+            return "{\"ok\":false,\"error\":\"file not found: " + jesc(src) + "\"}";
+        std::string ext;
+        size_t dot = src.find_last_of('.');
+        if (dot != std::string::npos) {
+            ext = src.substr(dot);
+            for (auto& ch : ext) ch = (char)tolower((unsigned char)ch);
+        }
+        static const char* AUD[] = { ".wav", ".mp3", ".ogg", ".flac", ".m4a", ".aac", ".opus", ".wma" };
+        bool aud = false;
+        for (const char* a : AUD) if (ext == a) { aud = true; break; }
+        if (!aud)
+            return "{\"ok\":false,\"error\":\"not an audio file (wav/mp3/ogg/flac/m4a/aac/opus/wma): " + jesc(src) + "\"}";
+        char fname[192];
+        sprintf_s(fname, sizeof(fname), "import_%llu_%u%s",
+                  (unsigned long long)GetTickCount64(), imp_ctr.fetch_add(1), ext.c_str());
+        full = dir + "\\" + fname;
+        if (!CopyFileA(src.c_str(), full.c_str(), FALSE))
+            return "{\"ok\":false,\"error\":\"copy failed: " + jesc(src) + "\"}";
+    } else {
+        return "{\"ok\":false,\"error\":\"nothing to import (send path:<abs>, or name:<file>+data:<b64>, or JSON {\\\"path\\\":\\\"...\\\"})\"}";
+    }
+    unsigned long long ts = (unsigned long long)GetTickCount64();
+    std::string fname_only = full.substr(full.find_last_of('\\') + 1);
+    {
+        std::lock_guard<std::mutex> lk(g_staged_mtx);
+        g_staged_path = full;
+        g_staged_src = src.empty() ? name : src;
+        g_staged_ts = ts;
+    }
+    return "{\"ok\":true,\"path\":\"" + jesc(full) + "\",\"src\":\"" + jesc(src) + "\",\"ts\":" + std::to_string(ts) + ",\"url\":\"/uploads/" + fname_only + "\"}";
+}
+
 std::string do_config_get() {
     std::string j = "{";
     bool first = true;
@@ -2468,6 +2567,8 @@ void handle(SOCKET c) {
         respond(c, 200, "application/json", do_generate(body));
     } else if (path == "/api/upload" && method == "POST") {
         respond(c, 200, "application/json", do_upload(body));
+    } else if (path == "/api/audio-import" && method == "POST") {
+        respond(c, 200, "application/json", do_audio_import(body));
     } else if (path == "/api/config" && method == "POST") {
         respond(c, 200, "application/json", do_config_set(body));
     } else if (path == "/api/config") {
