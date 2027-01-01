@@ -21,6 +21,7 @@
 //   latent.bin fp32 [128,H,W] (64 -> 1024). out.bin fp32 [3,16H,16W] NCHW (raw decoder out).
 
 #include "flux2.hpp"
+#include "flux2_vae_gpu.hpp"
 
 #include "safetensors.hpp"
 
@@ -364,6 +365,14 @@ struct VAEWeights {
 
 int flux2_vae_cmd(int argc, char** argv) {
     if (argc < 5) { std::printf("usage: --flux2-vae <file.safetensors> <latent.bin> <out.bin>\n"); return 2; }
+    // GPU path first (S6-3): same contract, ~30-100x faster at 1024^2.
+    // FLUX2_VAE_FORCE_CPU=1 opts out; failures print and fall through to CPU.
+    const char* force_cpu = std::getenv("FLUX2_VAE_FORCE_CPU");
+    if ((!force_cpu || force_cpu[0] == '0') && flux2_vae_gpu_available()) {
+        int rc = flux2_vae_gpu_try_cli(argc, argv);
+        if (rc != 1) return rc;
+        std::printf("flux2-vae: GPU path unavailable — using CPU port\n");
+    }
     VAEWeights w;
     std::string err;
     auto t0 = std::chrono::steady_clock::now();

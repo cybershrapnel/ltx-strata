@@ -58,6 +58,7 @@ set(SOURCES
     src/flux2_te.cpp
     src/flux2_dit.cpp
     src/flux2_vae.cpp
+    src/flux2_vae_gpu.cu
     src/flux2_klein.cpp
     src/dit_model.cpp
     src/dit_wrapper.cpp
