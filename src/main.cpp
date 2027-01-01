@@ -67,6 +67,7 @@ int usage() {
         "  --flux2-te <file.st> <tokens.bin> <out.bin>   Klein Qwen3-4B TE forward (gate vs oracle)\n"
         "  --flux2-dit <file.st> <latent.bin> <emb.bin> <timestep> <out.bin> [W]  Klein DiT forward (gate vs oracle)\n"
         "  --flux2-vae <file.st> <latent.bin> <out.bin>   Klein VAE decode (gate vs oracle)\n"
+        "  --flux2-klein <te> <dit> <vae> <tokdir> <prompt_file> <seed> <steps> <W> <H> <out.bmp> [noise]  Native Klein image gen\n"
         "  --act5d-test <dir> <gguf>     5d: block-0 forward on real comfy dumps (dir = build/dump5d)\n"
         "  --lora-merge-test <lora>           8d-2 merge-kernel gate (vs host f32 reference)\n"
         "  --lora-singles-test <lora> <gguf>  8d-3 single-shot LoRA coverage gate\n"
@@ -7232,6 +7233,8 @@ int main(int argc, char** argv) {
         return flux2_dit_cmd(argc, argv);
     if (mode == "--flux2-vae" && argc > 4)
         return flux2_vae_cmd(argc, argv);
+    if (mode == "--flux2-klein" && argc > 11)
+        return flux2_klein_cmd(argc, argv);
     if (mode == "--act5d-test" && argc > 3)
         return act5d_test_cmd(argv[2], argv[3]);
     if (mode == "--rope-test" && argc > 2)

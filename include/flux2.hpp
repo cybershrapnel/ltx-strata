@@ -52,5 +52,7 @@ int flux2_te_cmd(int argc, char** argv);
 int flux2_dit_cmd(int argc, char** argv);
 // --flux2-vae <file.safetensors> <latent.bin> <out.bin>  Klein VAE decode -> raw [3,16H,16W]
 int flux2_vae_cmd(int argc, char** argv);
+// --flux2-klein <te.st> <dit.st> <vae.st> <tokdir> <prompt_file> <seed> <steps> <W> <H> <out.bmp> [noise.bin]
+int flux2_klein_cmd(int argc, char** argv);
 
 } // namespace ltx_strata
