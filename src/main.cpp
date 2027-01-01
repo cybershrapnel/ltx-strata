@@ -102,9 +102,11 @@ int usage() {
         "        image first+middle+last, any other role pins just that position and\n"
         "        wins frame 0 over the chain pin.\n"
         "        Audio-driven runs also emit video_orig_audio.mp4: the same picture\n"
-        "        with the ORIGINAL source audio, muxed per segment (no cumulative\n"
-        "        drift) so both versions stay in perfect sync.\n"
+        "        with the ENTIRE source audio in ONE continuous overlay — segments are\n"
+        "        frame-perfect (exactly D seconds each), so the whole song lays over\n"
+        "        the picture with zero gaps and zero boundary drift.\n"
         "  --fullpipe-test <audio> <seg_dur_s|even:N> <out_dir>  CPU-only split/chain/concat smoke.\n"
+        "  --fulltrim-test <out_dir>                    CPU-only frame-perfect trim math test.\n"
         "  --orig-mux-test <out_dir>  CPU smoke: original-audio mux pad+trim paths.\n"
         "  Swarm music video (client-side helpers, CPU-only):\n"
         "  --split-audio <audio> <out_dir> <seg:S|even:N>  splits the audio into\n"
@@ -5138,6 +5140,20 @@ static void orig_mux_single(const std::string& ff, const std::string& video_in,
         std::printf("orig-audio: WARNING - mux failed - %s not produced\n", video_out.c_str());
 }
 
+// Full-mode frame-perfect fix: segments decode to 24D+1 frames (= D + 1/24 s).
+// The +1 frame is the chain handoff — once segments are concatenated it is
+// redundant (the next segment's frame 0 continues from it), and it stretches
+// each segment 1/24 s longer than its audio slice, so a single global audio
+// overlay would drift i/24 s per boundary. Dropping it (shared by generate_cmd
+// and --fulltrim-test) makes every segment exactly D seconds: the concat
+// timeline then equals the source-audio timeline exactly, and the final video
+// carries the ENTIRE source audio in one continuous overlay — no gaps, no
+// clipping, no boundary drift.
+static void full_trim_last_rgb24_frame(std::vector<uint8_t>& rgb, size_t W, size_t H) {
+    const size_t fb = W * H * 3;
+    if (rgb.size() >= 2 * fb) rgb.resize(rgb.size() - fb);
+}
+
 int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
                  const std::string& prompt_file, const std::string& out_dir,
                  const std::string& gguf_path, const std::string& ups_st,
@@ -5147,7 +5163,8 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
                  const std::string& video_path = "", float video_strength = 1.0f,
                  const std::string& audio_path = "", EncodedContext* pre_enc = nullptr,
                  const GenKnobs& kn_in = {}, const std::string& orig_audio = "",
-                 bool gemma4 = false, const std::string& tok_st = "") {
+                 bool gemma4 = false, const std::string& tok_st = "",
+                 bool trim_last_frame = false) {
     using namespace ltx_strata;
     // Verified floor: 1 s clips exhaust the DiT scratch arena in the block forward
     // (ERR_ARENA_EXHAUSTED at Tv=384); D=2 (Tv=672) verified working. Refuse HERE —
@@ -6077,10 +6094,15 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
                         rgb[px * 3 + c] = (uint8_t)(v * 255.0f + 0.5f);
                     }
                 }
+        if (trim_last_frame) {
+            full_trim_last_rgb24_frame(rgb, Wout, Hout);
+            std::printf("  trim_last_frame: dropped the +1 chain frame -> %zu frames (exactly %.3f s)\n",
+                        rgb.size() / (Hout * Wout * 3), rgb.size() / (Hout * Wout * 3) / 24.0);
+        }
         std::fwrite(rgb.data(), 1, rgb.size(), f);
         std::fclose(f);
         std::printf("  frames.rgb24 -> %s (%zu bytes, %zux%zu, %zu frames)\n",
-                    fpath.c_str(), rgb.size(), Wout, Hout, Tout);
+                    fpath.c_str(), rgb.size(), Wout, Hout, rgb.size() / (Hout * Wout * 3));
     }
     // ---- audio: VAE -> vocoder -> BWE -> wav48 ----
     std::vector<uint16_t> h_alat(NA);
@@ -6571,49 +6593,11 @@ static int mv_concat_cmd(const std::string& run_dir) {
     return 0;
 }
 
-// Second video for FULL mode: same picture, ORIGINAL source audio. Each
-// segment's video runs 1/24 s longer than its audio slice (+1-frame geometry),
-// so one global overlay would drift i/24 s per segment boundary — instead each
-// segment is muxed against its OWN source slice (offset = accumulated slice
-// seconds, apad pads the extra frame, -shortest trims) and the results are
-// concat-ed, keeping every chunk locked to its picture. Warn-only.
-static bool orig_mux_segments(const std::string& ff, const std::string& audio_path,
-                              const std::vector<FullSeg>& segs, const std::string& out_dir) {
-    std::vector<std::string> parts;
-    double acc = 0.0;
-    for (size_t i = 0; i < segs.size(); i++) {
-        const std::string o = segs[i].dir + "\\video_orig_audio.mp4";
-        char ss[64], tt[64];
-        snprintf(ss, sizeof(ss), "%.6f", acc);
-        snprintf(tt, sizeof(tt), "%.6f", segs[i].seconds);
-        const std::string cmd = "\"" + ff + "\" -y -loglevel error"
-            " -i \"" + segs[i].mp4 + "\""
-            " -ss " + std::string(ss) + " -t " + std::string(tt) + " -i \"" + audio_path + "\""
-            " -map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a 192k"
-            " -af apad -shortest \"" + o + "\"";
-        if (ltx_run_process(cmd) != 0 || !std::filesystem::exists(o)) {
-            std::printf("orig-audio: WARNING - segment %zu mux failed - second video skipped\n", i);
-            return false;
-        }
-        parts.push_back(o);
-        acc += segs[i].seconds;
-    }
-    if (parts.empty()) return false;
-    const std::string out = out_dir + "\\video_orig_audio.mp4";
-    std::error_code ec;
-    if (parts.size() == 1) {
-        std::filesystem::copy_file(parts[0], out,
-                                   std::filesystem::copy_options::overwrite_existing, ec);
-        if (ec) { std::printf("orig-audio: WARNING - copy failed: %s\n", ec.message().c_str()); return false; }
-    } else if (!full_concat(ff, parts, out)) {
-        std::printf("orig-audio: WARNING - concat failed - second video skipped\n");
-        return false;
-    }
-    std::printf("orig-audio: %s -> %s (%lld bytes)\n", audio_path.c_str(), out.c_str(),
-                (long long)std::filesystem::file_size(out, ec));
-    return true;
-}
-
+// Second video for FULL mode: same picture, the ENTIRE source audio in ONE
+// continuous overlay (orig_mux_single). Segments are frame-perfect
+// (trim_last_frame drops the +1 chain frame -> exactly D seconds each), so the
+// concat timeline equals the audio timeline exactly — no per-segment slicing,
+// no boundary gaps, no drift.
 static int generate_full_cmd(const std::string& gemma3_st, const std::string& textproj_st,
                              const std::string& prompt_file, const std::string& out_dir,
                              const std::string& gguf_path, const std::string& ups_st,
@@ -6759,7 +6743,7 @@ static int generate_full_cmd(const std::string& gemma3_st, const std::string& te
         const int rc = generate_cmd(gemma3_st, textproj_st, prompt_file, segs[i].dir,
                                     gguf_path, ups_st, vae_st, aud_st, lora,
                                     seed + (int)i, segs[i].seconds, pins,
-                                    "", 1.0f, segs[i].wav, &pre, kn, "", gemma4, tok_st);
+                                    "", 1.0f, segs[i].wav, &pre, kn, "", gemma4, tok_st, true);
         if (rc != 0) {
             std::printf("FULL: segment %zu/%zu FAILED (rc=%d) - pipeline aborted\n",
                         i + 1, segs.size(), rc);
@@ -6792,9 +6776,12 @@ static int generate_full_cmd(const std::string& gemma3_st, const std::string& te
         std::printf("full: concat FAIL\n");
         return 1;
     }
-    // Second video: same picture, ORIGINAL source audio (per-segment aligned —
-    // a single global overlay would drift i/24 s per segment boundary).
-    orig_mux_segments(ff, audio_path, segs, out_dir);
+    // Second video: same picture, the ENTIRE source audio in ONE continuous
+    // overlay. Segments are frame-perfect (trim_last_frame: exactly D seconds
+    // each), so the concat timeline equals the audio timeline exactly — no
+    // per-segment slicing, no boundary gaps, no drift. (-shortest only trims
+    // sub-100 ms encoder-delay tails on lossy sources; wav sources are exact.)
+    orig_mux_single(ff, out_mp4, audio_path, out_dir + "\\video_orig_audio.mp4");
     std::printf("FULL: PIPELINE DONE -> %s (%zu segment(s), %.1f s total audio)\n",
                 out_mp4.c_str(), final_mp4s.size(), total_sec);
     return 0;
@@ -6849,10 +6836,50 @@ static int fullpipe_test_cmd(const std::string& audio_path, double seg_dur,
     std::printf("fullpipe: %zu segment(s), %.2f s audio, final %lld bytes -> %s\n",
                 mp4s.size(), total_sec,
                 (long long)std::filesystem::file_size(out_mp4, ec), out_mp4.c_str());
-    // The per-segment original-audio mux (second video) runs here too — the
-    // dummy segments have real audio tracks, so the CPU path is fully exercised.
-    orig_mux_segments(ff, audio_path, segs, out_dir);
+    // The global original-audio overlay runs here too — dummy segments are
+    // frame-perfect (duration=D), exactly like the trimmed real segments, so
+    // the CPU path exercises the same one-pass overlay the real pipeline uses.
+    orig_mux_single(ff, out_mp4, audio_path, out_dir + "\\video_orig_audio.mp4");
     std::printf("FULLPIPE_TEST: PASS\n");
+    return 0;
+}
+
+// CPU test for the frame-perfect trim math: build a 121-frame (D=5) rgb24
+// buffer, trim through the SAME helper generate_cmd uses, assert exactly 120
+// frames (5.000 s @ 24 fps), then mux it with a 5 s sine like PHASE 5 does.
+static int fulltrim_test_cmd(const std::string& out_dir) {
+    const std::string ff = full_find_ffmpeg();
+    if (ff.empty()) { std::printf("fulltrim: no ffmpeg binary found\n"); return 1; }
+    std::filesystem::create_directories(out_dir);
+    const size_t W = 768, H = 512;
+    std::vector<uint8_t> rgb(121 * W * H * 3, 0x40);
+    full_trim_last_rgb24_frame(rgb, W, H);
+    if (rgb.size() != 120 * W * H * 3) {
+        std::printf("fulltrim: FAIL - trimmed to %zu bytes (want %zu)\n",
+                    rgb.size(), 120 * W * H * 3);
+        return 1;
+    }
+    const std::string fframes = out_dir + "/trimtest_frames.rgb24";
+    FILE* f = std::fopen(fframes.c_str(), "wb");
+    if (!f) { std::printf("fulltrim: cannot write frames\n"); return 1; }
+    std::fwrite(rgb.data(), 1, rgb.size(), f);
+    std::fclose(f);
+    const std::string fwav = out_dir + "/trimtest.wav";
+    std::string cmd = "\"" + ff + "\" -hide_banner -loglevel error -y"
+        " -f lavfi -i \"sine=frequency=440:duration=5\" -c:a pcm_s16le \"" + fwav + "\"";
+    if (ltx_run_process(cmd) != 0) { std::printf("fulltrim: sine wav FAIL\n"); return 1; }
+    const std::string fmp4 = out_dir + "/trimtest.mp4";
+    cmd = "\"" + ff + "\" -y -loglevel error"
+          " -f rawvideo -pix_fmt rgb24 -s 768x512 -r 24 -i \"" + fframes + "\""
+          " -i \"" + fwav + "\""
+          " -c:v libx264 -pix_fmt yuv420p -crf 14 -preset ultrafast"
+          " -c:a aac -b:a 192k -shortest \"" + fmp4 + "\"";
+    if (ltx_run_process(cmd) != 0) { std::printf("fulltrim: mux FAIL\n"); return 1; }
+    std::error_code ec;
+    std::printf("fulltrim: 121 frames -> %zu frames (exactly 5.000 s @ 24 fps), mux OK -> %s (%lld bytes)\n",
+                rgb.size() / (W * H * 3), fmp4.c_str(),
+                (long long)std::filesystem::file_size(fmp4, ec));
+    std::printf("FULLTRIM_TEST: PASS\n");
     return 0;
 }
 
@@ -7530,6 +7557,8 @@ int main(int argc, char** argv) {
         }
         return fullpipe_test_cmd(argv[2], std::atof(sa.c_str()), argv[4]);
     }
+    if (mode == "--fulltrim-test" && argc > 2)
+        return fulltrim_test_cmd(argv[2]);
     if (mode == "--nvfp4-dequant" && argc > 4)
         return nvfp4_dequant_cmd(argv[2], argv[3], argv[4],
                                  argc > 5 && std::string(argv[5]) == "--bf16");
