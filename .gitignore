@@ -3,4 +3,5 @@ build_vs_garbage/
 *.obj
 *.pdb
 *.log
+build_*.txt
 __pycache__/

@@ -10,6 +10,7 @@
 #include <shellapi.h>
 #include <thread>
 #include <chrono>
+#include <random>
 #include <filesystem>
 #include <ctime>
 #include <cstdlib>
@@ -1090,9 +1091,9 @@ std::string do_generate(const std::string& body) {
     std::string steps, refine, qblock, tilew, chunk, carry, res, chain;
     std::vector<std::string> imgs;
     // Klein premake image source: "klein:<b64>" generates the start image with FLUX.2
-    // Klein (tools/klein_gen.py) and uses it as the first-frame pin. Three ways to get
-    // a start image: original (user pins), Klein premake (this), native Klein (future
-    // C++ backend — same plumbing, swapped tool).
+    // Klein and uses it as the first-frame pin. Three ways to get
+    // a start image: original (user pins), Klein premake via the ComfyUI backend,
+    // or the native C++ backend (klein_backend=native — in-app GPU chain).
     std::string klein_prompt, klein_seed, klein_steps, klein_size;
     for (const std::string& line : split_lines(body)) {
         size_t c = line.find(':');
@@ -1126,19 +1127,47 @@ std::string do_generate(const std::string& body) {
     // validation/arg build so the generated pin flows through the normal path. ---
     std::string klein_image;
     if (!klein_prompt.empty()) {
-        std::string py    = cfg_get("klein_python", "J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\.venv\\Scripts\\python.exe");
-        std::string tool  = cfg_get("klein_tool", exe_dir() + "\\..\\tools\\klein_gen.py");
-        std::string comfy = cfg_get("klein_comfy", "J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI");
-        std::string port  = cfg_get("klein_port", "8190");
         std::string kw = "1024", kh = "1024";
         { const size_t xb = klein_size.find('x');
           if (xb != std::string::npos && xb > 0 && xb + 1 < klein_size.size()) { kw = klein_size.substr(0, xb); kh = klein_size.substr(xb + 1); } }
-        std::string cmd = quote_win(py) + " " + quote_win(tool) +
-                          " --prompt-b64 " + b64_encode(klein_prompt) +
-                          " --comfy-dir " + quote_win(comfy) + " --port " + port +
-                          " --width " + kw + " --height " + kh;
-        if (!klein_seed.empty())  cmd += " --seed " + klein_seed;
-        if (!klein_steps.empty()) cmd += " --steps " + klein_steps;
+        std::string cmd;
+        if (cfg_get("klein_backend", "comfy") == "native") {
+            // Native C++ backend: a --flux2-klein coprocess of THIS exe runs the
+            // full GPU chain (TE + DiT + VAE, ~24 s @1024^2 on a 12 GB card) and
+            // prints the same {"image": ...} JSON line the ComfyUI tool does.
+            // No Python/ComfyUI involved. The handler blocks for the chain's
+            // duration — same shape as the ComfyUI backend, far shorter.
+            std::string te  = cfg_get("klein_te", "J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\models\\text_encoders\\qwen_3_4b.safetensors");
+            std::string dit = cfg_get("klein_dit", "J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\models\\diffusion_models\\flux-2-klein-4b.safetensors");
+            std::string vae = cfg_get("klein_vae", "J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\models\\vae\\flux2-vae.safetensors");
+            std::string tok = cfg_get("klein_tokdir", "J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\comfy\\text_encoders\\qwen25_tokenizer");
+            std::string ts = std::to_string(GetTickCount64());
+            CreateDirectoryA((exe_dir() + "\\output").c_str(), nullptr);
+            CreateDirectoryA((exe_dir() + "\\output\\klein_images").c_str(), nullptr);
+            std::string pf = exe_dir() + "\\output\\klein_prompt_" + ts + ".txt";
+            write_bytes(pf, klein_prompt);
+            std::string kseed = klein_seed;
+            if (kseed.empty()) {
+                std::mt19937 rng((uint32_t)(std::chrono::steady_clock::now().time_since_epoch().count() ^ (uint64_t)GetCurrentProcessId()));
+                kseed = std::to_string(rng());
+            }
+            std::string ksteps = klein_steps.empty() ? "4" : klein_steps;
+            std::string outbmp = exe_dir() + "\\output\\klein_images\\klein_native_" + ts + ".bmp";
+            cmd = quote_win(exe_path()) + " --flux2-klein " + quote_win(te) + " " + quote_win(dit) +
+                  " " + quote_win(vae) + " " + quote_win(tok) + " " + quote_win(pf) +
+                  " " + kseed + " " + ksteps + " " + kw + " " + kh + " " + quote_win(outbmp);
+        } else {
+            std::string py    = cfg_get("klein_python", "J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\.venv\\Scripts\\python.exe");
+            std::string tool  = cfg_get("klein_tool", exe_dir() + "\\..\\tools\\klein_gen.py");
+            std::string comfy = cfg_get("klein_comfy", "J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI");
+            std::string port  = cfg_get("klein_port", "8190");
+            cmd = quote_win(py) + " " + quote_win(tool) +
+                  " --prompt-b64 " + b64_encode(klein_prompt) +
+                  " --comfy-dir " + quote_win(comfy) + " --port " + port +
+                  " --width " + kw + " --height " + kh;
+            if (!klein_seed.empty())  cmd += " --seed " + klein_seed;
+            if (!klein_steps.empty()) cmd += " --steps " + klein_steps;
+        }
         std::string gout;
         if (FILE* pp = _popen(cmd.c_str(), "r")) {
             char buf[4096]; size_t n;
@@ -1147,7 +1176,7 @@ std::string do_generate(const std::string& body) {
             if (rc != 0 && gout.find("\"image\"") == std::string::npos)
                 return std::string("{\"started\":false,\"error\":\"Klein image generation failed: ") + jesc(gout.substr(0, 300)) + "\"}";
         } else {
-            return std::string("{\"started\":false,\"error\":\"Klein image generation failed: could not run ") + jesc(py) + "\"}";
+            return std::string("{\"started\":false,\"error\":\"Klein image generation failed: could not run ") + jesc(cmd.substr(0, 120)) + "\"}";
         }
         size_t ip = gout.find("\"image\": \"");
         if (ip == std::string::npos) ip = gout.find("\"image\":\"");
@@ -1507,6 +1536,7 @@ std::string do_config_get() {
     }
     j += ",\"share_gpu\":\"" + jesc(cfg_get("share_gpu", "0")) + "\"";
     j += ",\"variant\":\"" + jesc(cfg_get("variant", "2.3")) + "\"";
+    j += ",\"klein_backend\":\"" + jesc(cfg_get("klein_backend", "comfy")) + "\"";
     for (const char* k : { "swarm_host", "swarm_open", "swarm_lan", "swarm_enroll", "swarm_use", "swarm_name", "swarm_url" })
         j += ",\"" + std::string(k) + "\":\"" + jesc(cfg_get(k, "")) + "\"";
     j += "}";

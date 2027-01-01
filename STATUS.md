@@ -1,9 +1,27 @@
 # ltx-strata — Status & Handoff
 
-_Last updated: 2026-12-29. `--generate` VERIFIED vs production; V2V + A2V implemented
-(engine+server+web UI; GPU-numeric gate pending on the owner's 16 GB card); duration UNCAPPED at
-every layer (owner's hard rule); FULL MUSIC VIDEO mode built (one audio → N chained segments →
-one mp4; CPU mechanics smoke PASS, GPU gate pending). Bug hunt stood down by owner._
+_Last updated: 2027-01-01. The FLUX.2 Klein image chain is now FULLY GPU-accelerated
+(~24 s per 1024² image, was ~35 min on CPU) with a native server backend switch;
+mequavamp audio-import staging wired + verified; video paths all GPU-verified on the
+12 GB card._
+
+## 2027-01-01 — Klein C++ port complete + GPU chain + server wiring
+- **S0–S4 CPU ports gate-pass** (scheduler/tokenizer/TE/DiT/VAE vs the fp32/fp16 oracle —
+  commits e61bc24 / 1c7cfaa / aab648a / 8bcfa3e).
+- **S5 chain entry** `--flux2-klein` (commit 5a9d310): in-process tokenize→TE→euler DiT→VAE→BMP
+  with the klein_gen.py JSON contract; full 1024² e2e PASS on GPU (~24 s), vision 9/10
+  prompt adherence (lighthouse_1024_gpu.bmp, seed 837291046).
+- **S6 GPU acceleration — all three stages gate-pass**: TE 3.5 s (de88411), DiT 4.7 s/step
+  ~100× (d4d155b, teacher-forced ≥0.999), VAE 1.8 s vs 324.7 s CPU = 180× (7d94571, corr
+  0.99999 vs the fp16 goldens). `FLUX2_{TE,DIT,VAE}_FORCE_CPU=1` opts out; fallbacks print.
+- **Klein server backend switch**: `klein_backend` = comfy (default) | native — native spawns a
+  `--flux2-klein` coprocess of the server exe (config keys klein_te/klein_dit/klein_vae/
+  klein_tokdir, defaults → J: ComfyUI); UI selector in the Reference card. CPU-verified
+  (config round-trip + native refusal path with a fake model path); the happy path is
+  GPU-gated (owner's card).
+- **mequavamp audio import**: `/api/audio-import` live-verified (path + b64 modes, extension
+  refusal, `staged_audio` status); mequavamp.exe is built with the staging ACTION block.
+- **Server**: :8791 runs the S6 build (swapped 2027-01-01). Old locked-exe copies removed.
 
 ## 2026-12-29 — Pro knobs (full customization surface, zero lockouts)
 - **GenKnobs** threaded through engine + server + UI: `--steps` (base sampler steps,

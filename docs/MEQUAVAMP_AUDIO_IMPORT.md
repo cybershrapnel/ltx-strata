@@ -1,5 +1,12 @@
 # MEQUAVAMP → ltx-strata audio import (staging endpoint)
 
+**Status (2027-01-01): WIRED + VERIFIED.** mequavamp's `aceTakeSendToLtx` carries the
+staging block (path-mode call, checks `ok`, notes "audio loaded into the UI audio drive")
+and mequavamp.exe is built with it. ltx-strata `/api/audio-import` live-verified:
+path mode ✓, name+data b64 mode ✓ (latest-wins), non-audio extension refused with a
+clean error ✓, `/api/status` carries `staged_audio` ✓, the UI poller loads it into the
+audio drive. Nothing left to do on either side.
+
 **For:** the mequavamp side (MEQUAVIS agent / owner).
 **What changed on the ltx-strata side:** a new endpoint that hands a finished track
 to the ltx-strata UI **without generating anything**. The user then configures

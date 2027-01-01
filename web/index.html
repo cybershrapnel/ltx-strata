@@ -433,7 +433,11 @@ pre#console.idle::after{content:"";display:inline-block;width:7px;height:13px;ba
           <div style="margin-top:12px;padding-top:10px;border-top:1px solid rgba(255,255,255,.07)">
             <div class="field-label">🎨 Klein premake <span class="kn-def">generate the start image with FLUX.2 Klein</span></div>
             <input type="text" id="kleinPrompt" placeholder="Optional — describe the image to generate (e.g. kingfisher on a fishing net at dawn)" style="width:100%">
-            <div class="note" style="margin-top:6px">Three ways to get a start image: <b>1)</b> original — drop your own image in the slots above. <b>2)</b> Klein premake — type a prompt here; the app generates the image and uses it as the start image. <b>3)</b> native in-app Klein generation (arrives with the Klein C++ port — same option, no ComfyUI needed). Today the premake backend is your local ComfyUI, auto-started if needed.</div>
+            <select id="kleinBackend" onchange="fetch('/api/config',{method:'POST',body:'klein_backend:'+this.value})" style="width:100%;box-sizing:border-box;margin-top:6px;background:var(--card3);color:var(--text);border:1px solid var(--border2);border-radius:var(--r-sm);padding:7px 10px;font:12px var(--mono);outline:none">
+              <option value="comfy">Klein backend: ComfyUI (Python, auto-starts)</option>
+              <option value="native">Klein backend: Native C++ (in-app GPU chain)</option>
+            </select>
+            <div class="note" style="margin-top:6px">Three ways to get a start image: <b>1)</b> original — drop your own image in the slots above. <b>2)</b> Klein premake — type a prompt here; the app generates the image and uses it as the start image. <b>3)</b> pick the backend above: <b>ComfyUI</b> (your local install, auto-started if needed) or <b>Native C++</b> (fully in-app GPU chain, ~24 s per 1024² image, no ComfyUI needed).</div>
           </div>
           <div class="cond-collapse" id="condCollapse">
             <button class="cond-head" id="condHead" aria-expanded="false">
@@ -1373,7 +1377,7 @@ function init(){
   initDrag();
   initKnobs();
   initSwarm();
-  api("/api/config").then(c=>{ if ($("variant") && c.variant) $("variant").value = c.variant; }).catch(()=>{});
+  api("/api/config").then(c=>{ if ($("variant") && c.variant) $("variant").value = c.variant; if ($("kleinBackend") && c.klein_backend) $("kleinBackend").value = c.klein_backend; }).catch(()=>{});
   initFullModes();
   pollOrch(); setInterval(pollOrch, 10000);
   startStagePolling();

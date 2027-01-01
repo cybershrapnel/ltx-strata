@@ -166,3 +166,18 @@ Klein was chosen by the owner: strong quality, runs on ~6 GB cards and worse.
   (goldens computed from fp8 weights! — if C++ bf16 weights diverge beyond tolerance,
   regenerate goldens with weight_dtype default/bf16).
 - 8B variant (qwen3_8b TE, 12288 taps) — out of scope v1.
+
+## 8. Build status (2027-01-01) — COMPLETE through S6
+- **S0–S4 CPU ports gate-pass** vs the fp32/fp16 oracle (commits e61bc24 / 1c7cfaa /
+  aab648a / 8bcfa3e); gates preserved in `scripts/`.
+- **S5 chain entry** `--flux2-klein` (5a9d310): tokenize→TE→seeded noise→euler DiT→VAE→BMP
+  in-process with the klein_gen.py JSON contract; full 1024² e2e PASS on GPU (~24 s total:
+  TE 3.7 + DiT 4×4.5 + VAE 1.6), vision 9/10 prompt adherence.
+- **S6 GPU acceleration — all stages gate-pass**: TE 3.5 s vs 35 s (de88411), DiT 4.7 s/step
+  vs 390–650 s (d4d155b, teacher-forced ≥0.999 per step), VAE 1.8 s vs 324.7 s = 180×
+  (7d94571, corr 0.99999 vs the fp16 goldens). `FLUX2_{TE,DIT,VAE}_FORCE_CPU=1` opts out;
+  GPU failures print and fall back to the CPU port (never silent).
+- **Server**: `klein_backend` config switch (comfy default | native = in-app chain coprocess,
+  config keys klein_te/klein_dit/klein_vae/klein_tokdir); UI selector in the Reference card.
+  CPU-verified (config round-trip + refusal path); happy path GPU-gated.
+- Remaining: GPU happy-path check of the native server backend; 8B TE variant (out of scope).
