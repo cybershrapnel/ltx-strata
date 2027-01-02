@@ -508,6 +508,11 @@ pre#console.idle::after{content:"";display:inline-block;width:7px;height:13px;ba
               <option value="chain">Continuity: chain last frame → next first</option>
               <option value="reuse">Continuity: reuse one start image for all</option>
             </select>
+            <select id="sbVideoType" title="music video uses the staged song; LONG video needs no audio — you set the total length and it chains chunks" style="background:var(--card3);color:var(--text);border:1px solid var(--border2);border-radius:var(--r-sm);padding:7px 10px;font:12px var(--mono);outline:none">
+              <option value="music">Video: music video (staged song)</option>
+              <option value="long">Video: LONG video (no audio)</option>
+            </select>
+            <input type="text" id="sbTotalLen" value="120" title="total length in seconds for a LONG video" style="display:none;width:70px;background:var(--card3);color:var(--text);border:1px solid var(--border2);border-radius:var(--r-sm);padding:7px 8px;font:12px var(--mono);outline:none">
             <button class="btn" id="sbSplit">✂ Split into chunks</button>
             <span class="note" id="sbChunkInfo" style="margin:0"></span>
             <button class="btn" id="sbPickAudio">♪ Stage audio…</button>
@@ -909,12 +914,25 @@ function sbPollStart() {
   }, 3000);
 }
 
+// Build the split/auto mode from the video-type selector. Music video = seg:<chunk>
+// (the Output duration field IS the chunk length). LONG video = time:<total> with
+// chunk:<duration> — no song, chained chunks, video-only final.
+function sbModeParams() {
+  const sec = parseFloat($("duration").value);
+  if ($("sbVideoType").value === "long") {
+    const total = parseFloat($("sbTotalLen").value);
+    return { mode: "time:" + total, extra: "\nchunk:" + sec, sec: sec, total: total, long: true };
+  }
+  return { mode: "seg:" + sec, extra: "", sec: sec, total: 0, long: false };
+}
+
 async function sbSplit() {
   // No questions asked: the Output duration field IS the chunk length.
-  const sec = parseFloat($("duration").value);
-  if (!(sec > 0)) { $("sbStatus").textContent = "set the duration in Output first"; return; }
+  const p = sbModeParams();
+  if (!(p.sec > 0)) { $("sbStatus").textContent = "set the duration in Output first"; return; }
+  if (p.long && !(p.total > 0)) { $("sbStatus").textContent = "set the total length (seconds) for the long video"; return; }
   $("sbStatus").textContent = "splitting…";
-  const r = await api("/api/storyboard/split", { method: "POST", body: "mode:seg:" + sec + "\ncontinuity:" + $("sbContinuity").value + "\nprompt:" + ($("sbPrompt").value || "").replace(/\r?\n/g, " ") });
+  const r = await api("/api/storyboard/split", { method: "POST", body: "mode:" + p.mode + p.extra + "\ncontinuity:" + $("sbContinuity").value + "\nprompt:" + ($("sbPrompt").value || "").replace(/\r?\n/g, " ") });
   if (!r.ok) { $("sbStatus").textContent = "split failed: " + (r.error || ""); return; }
   sbRun = r.run; localStorage.setItem("sb_run", sbRun);
   $("sbStatus").textContent = r.chunks.length + " chunks · " + r.total + " s total";
@@ -996,13 +1014,15 @@ async function sbGenAll() {
   }, 8000);
 }
 
-// Autopilot: one click = split the staged song at the Output duration, generate
-// this mode's images, render every chunk, concat with the full song.
+// Autopilot: one click = split (music video at the Output duration, or a LONG
+// video at the set total length), generate this mode's images, render every
+// chunk, concat (with the full song for music videos, video-only for long ones).
 async function sbAutopilot() {
-  const sec = parseFloat($("duration").value);
-  if (!(sec > 0)) { $("sbStatus").textContent = "set the duration in Output first"; return; }
+  const p = sbModeParams();
+  if (!(p.sec > 0)) { $("sbStatus").textContent = "set the duration in Output first"; return; }
+  if (p.long && !(p.total > 0)) { $("sbStatus").textContent = "set the total length (seconds) for the long video"; return; }
   $("sbStatus").textContent = "autopilot: splitting…";
-  const r = await api("/api/storyboard/auto", { method: "POST", body: "mode:seg:" + sec + "\ncontinuity:" + $("sbContinuity").value + "\nprompt:" + ($("sbPrompt").value || "").replace(/\r?\n/g, " ") });
+  const r = await api("/api/storyboard/auto", { method: "POST", body: "mode:" + p.mode + p.extra + "\ncontinuity:" + $("sbContinuity").value + "\nprompt:" + ($("sbPrompt").value || "").replace(/\r?\n/g, " ") });
   if (!r.ok) { $("sbStatus").textContent = "autopilot failed: " + (r.error || ""); return; }
   if (sbAutoTimer) clearInterval(sbAutoTimer);
   sbAutoTimer = setInterval(async () => {
@@ -1047,13 +1067,32 @@ async function sbConcat() {
 
 function sbChunkInfoUpdate() {
   const sec = parseFloat($("duration").value);
-  $("sbChunkInfo").textContent = (sec > 0) ? (sec + " s chunks — your Output duration") : "set the duration in Output";
-  $("sbSplit").textContent = (sec > 0) ? ("✂ Split into " + sec + " s chunks") : "✂ Split into chunks";
+  const long = $("sbVideoType").value === "long";
+  const total = parseFloat($("sbTotalLen").value);
+  if (long) {
+    const n = (sec > 0 && total > 0) ? Math.ceil(total / sec) : 0;
+    $("sbChunkInfo").textContent = (n > 0) ? (n + " chunks of " + sec + " s — " + total + " s LONG video, no audio") : "set the duration + total length";
+    $("sbSplit").textContent = (n > 0) ? ("✂ Split into " + n + " chunks") : "✂ Split";
+  } else {
+    $("sbChunkInfo").textContent = (sec > 0) ? (sec + " s chunks — your Output duration") : "set the duration in Output";
+    $("sbSplit").textContent = (sec > 0) ? ("✂ Split into " + sec + " s chunks") : "✂ Split into chunks";
+  }
+}
+
+// Long video = no song: show the total-length field and default to chain
+// continuity (a long video is one chained generation).
+function sbVideoTypeUpdate() {
+  const long = $("sbVideoType").value === "long";
+  $("sbTotalLen").style.display = long ? "" : "none";
+  if (long) $("sbContinuity").value = "chain";
+  sbChunkInfoUpdate();
 }
 
 function sbInit() {
   sbChunkInfoUpdate();
   $("duration").addEventListener("input", sbChunkInfoUpdate);
+  $("sbVideoType").addEventListener("change", sbVideoTypeUpdate);
+  $("sbTotalLen").addEventListener("input", sbChunkInfoUpdate);
   $("sbSplit").onclick = sbSplit;
   $("sbRenderAll").onclick = sbRenderAll;
   $("sbStopSb").onclick = sbStopRender;

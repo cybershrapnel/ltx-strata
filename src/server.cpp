@@ -2677,7 +2677,7 @@ static void sb_clear_slot(const std::string& cd, const std::string& slot) {
 
 // ---- POST /api/storyboard/split ----
 std::string do_storyboard_split(const std::string& body) {
-    std::string audio, mode = "seg:45", prompt, continuity = "first";
+    std::string audio, mode = "seg:45", prompt, continuity = "first", chunk_sec;
     for (const std::string& line : split_lines(body)) {
         size_t c = line.find(':');
         if (c == std::string::npos) continue;
@@ -2686,19 +2686,33 @@ std::string do_storyboard_split(const std::string& body) {
         else if (k == "mode") mode = v;
         else if (k == "prompt") prompt = v;
         else if (k == "continuity") continuity = v;
+        else if (k == "chunk") chunk_sec = v;
     }
-    if (mode.rfind("seg:", 0) != 0 && mode.rfind("even:", 0) != 0)
-        return "{\"ok\":false,\"error\":\"mode must be seg:<seconds> or even:<N>\"}";
+    // time:<total seconds> = LONG VIDEO mode: no song, chunked by TIME (not audio),
+    // chained generation, video-only final. chunk:<sec> (the UI duration field) sets
+    // the chunk length, default 5 s.
+    const bool is_time = (mode.rfind("time:", 0) == 0);
+    if (!is_time && mode.rfind("seg:", 0) != 0 && mode.rfind("even:", 0) != 0)
+        return "{\"ok\":false,\"error\":\"mode must be seg:<seconds>, even:<N>, or time:<total seconds>\"}";
     if (mode.rfind("seg:", 0) == 0 && !(std::atof(mode.c_str() + 4) > 0))
         return "{\"ok\":false,\"error\":\"chunk seconds must be greater than 0\"}";
-    if (audio.empty()) {   // default: whatever mequavamp (or the UI) staged
-        std::lock_guard<std::mutex> lk(g_staged_mtx);
-        audio = g_staged_path;
+    double time_total = 0.0;
+    if (is_time) {
+        time_total = std::atof(mode.c_str() + 5);
+        if (!(time_total > 0)) return "{\"ok\":false,\"error\":\"time mode: total seconds must be greater than 0\"}";
     }
-    if (audio.empty())
-        return "{\"ok\":false,\"error\":\"no audio - stage a song from mequavamp or pick an audio file\"}";
-    if (!file_exists_(audio))
-        return "{\"ok\":false,\"error\":\"audio not found: " + jesc(audio) + "\"}";
+    if (is_time) {
+        audio.clear();   // long video: no song, video-only final
+    } else {
+        if (audio.empty()) {   // default: whatever mequavamp (or the UI) staged
+            std::lock_guard<std::mutex> lk(g_staged_mtx);
+            audio = g_staged_path;
+        }
+        if (audio.empty())
+            return "{\"ok\":false,\"error\":\"no audio - stage a song from mequavamp or pick an audio file\"}";
+        if (!file_exists_(audio))
+            return "{\"ok\":false,\"error\":\"audio not found: " + jesc(audio) + "\"}";
+    }
     // The run folder says what this video IS: variant + continuity mode + chunk length
     // (owner: "folder names should say what we chose, 2.3 or 2.5, fully storyboard
     // mode or single pic continuity etc").
@@ -2707,6 +2721,7 @@ std::string do_storyboard_split(const std::string& body) {
     std::string mtag;
     if (mode.rfind("seg:", 0) == 0) mtag = "seg" + mode.substr(4) + "s";
     else if (mode.rfind("even:", 0) == 0) mtag = "even" + mode.substr(5) + "way";
+    else if (is_time) mtag = "time" + mode.substr(5) + "s";
     else mtag = "custom";
     { std::string clean; for (char ch : mtag) if ((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || ch == '_') clean += ch; mtag = clean; }
     const std::string run_dir = make_run_dir(vtag + "_" + ctag + "_" + mtag);
@@ -2729,17 +2744,40 @@ std::string do_storyboard_split(const std::string& body) {
             : (continuity == "reuse")
                 ? "REUSE mode - ONE global start image feeds every chunk's first frame"
                 : "PER-CHUNK (storyboard) mode - every chunk has its own first/middle/last images";
+        const std::string run_kind = is_time ? "LONG VIDEO RUN (no song - time-chunked chained generation, video-only)" : "MUSIC VIDEO RUN";
+        const std::string song_line = is_time ? "song: (none - video only)\n" : ("song: " + audio + "\n");
+        const std::string final_line = is_time
+            ? "final video: video.mp4 (picture only - no audio)\n"
+            : "final videos: video.mp4 (picture) + video_orig_audio.mp4 (picture + full song, one continuous overlay)\n";
         write_bytes(sb + "\\RUN_INFO.txt",
-            "MUSIC VIDEO RUN\ncreated: " + std::string(tbuf) + "\n" +
+            run_kind + "\ncreated: " + std::string(tbuf) + "\n" +
             "mode: " + mode_txt + "\nchunk length: " + mode + "\ntotal: " + sb_read_trim(sb + "\\total.txt") + " s\n" +
-            "song: " + audio + "\nstoryboard prompt: " + prompt + "\n" +
-            "final videos: video.mp4 (picture) + video_orig_audio.mp4 (picture + full song, one continuous overlay)\n");
+            song_line + "storyboard prompt: " + prompt + "\n" + final_line);
     }
-    const std::string cmd = quote_win(exe_path()) + " --split-audio " + quote_win(audio) +
-                            " " + quote_win(ch) + " " + quote_win(mode);
-    const ExecResult er = capture_run(cmd, 180000, nullptr);
-    if (er.rc != 0)
-        return "{\"ok\":false,\"error\":\"split failed: " + jesc(sb_tail(er.out)) + "\"}";
+    if (is_time) {
+        // Time-based long video: no song, no ffmpeg. Chunk length from the chunk: param
+        // (the UI duration field), default 5 s. Write the SAME manifest --split-audio
+        // produces ("<sec>\t<wav>", wav empty) — the common parser below builds chunks.
+        double cs = chunk_sec.empty() ? 5.0 : std::atof(chunk_sec.c_str());
+        if (!(cs > 0)) cs = 5.0;
+        const int nchunks = (int)(time_total / cs + 0.999999);   // ceil
+        std::ofstream man(ch + "\\swarm_mv_slices.txt", std::ios::binary);
+        double remaining = time_total;
+        for (int ci = 0; ci < nchunks && remaining > 0.5; ci++) {
+            double sec = (cs < remaining) ? cs : remaining;
+            int isec = (int)(sec + 0.5);            // whole seconds (engine renders whole-second chunks)
+            if (isec < 1) break;
+            man << isec << "\t\n";
+            remaining -= isec;
+        }
+        man.close();
+    } else {
+        const std::string cmd = quote_win(exe_path()) + " --split-audio " + quote_win(audio) +
+                                " " + quote_win(ch) + " " + quote_win(mode);
+        const ExecResult er = capture_run(cmd, 180000, nullptr);
+        if (er.rc != 0)
+            return "{\"ok\":false,\"error\":\"split failed: " + jesc(sb_tail(er.out)) + "\"}";
+    }
     // manifest -> chunks.txt ("<i>\t<sec>\t<wav>"), echo the chunk list
     std::vector<std::string> chunks_json;
     double total = 0.0;
@@ -3059,7 +3097,9 @@ static void sb_render_thread(std::string run, std::vector<int> targets, bool v25
             const std::string rf = sb_slot_file(sb + "\\chunks\\root", "first");
             if (!rf.empty()) { args.push_back(rf); args.push_back("1.0"); args.push_back("first"); }
         }
-        args.push_back("--audio"); args.push_back(wav);
+        // No-audio long-video chunks carry an empty wav — only pass --audio when there
+        // is a real slice (the music-video path always has one, so this is a no-op there).
+        if (!wav.empty() && file_exists_(wav)) { args.push_back("--audio"); args.push_back(wav); }
         args.push_back("--video-only");   // pieces stay video-only; the original-audio
                                           // overlay happens once on the FINAL concat
         args.push_back("--trim-last-frame"); // drop the +1 chain-handoff frame so each
@@ -3233,8 +3273,9 @@ std::string do_storyboard_concat(const std::string& body) {
     const std::string sb = sb_root(run);
     if (!std::filesystem::is_directory(sb)) return "{\"ok\":false,\"error\":\"no such storyboard\"}";
     const std::string audio = sb_read_trim(sb + "\\audio.txt");
-    if (audio.empty() || !file_exists_(audio))
-        return "{\"ok\":false,\"error\":\"source audio missing - the original-audio overlay needs it\"}";
+    const bool have_audio = !audio.empty() && file_exists_(audio);
+    // No audio (long-video time mode) -> video-only final: omit the orig: line so
+    // --mv-concat produces just video.mp4 (picture), no second overlay video.
     const int n = sb_chunk_count(run);
     std::vector<std::string> slices;
     std::vector<std::string> missing;
@@ -3255,13 +3296,14 @@ std::string do_storyboard_concat(const std::string& body) {
     {
         std::ofstream f(man, std::ios::binary);
         for (auto& s : slices) f << s << "\n";
-        f << "orig:" << audio << "\n";
+        if (have_audio) f << "orig:" << audio << "\n";
     }
     const std::string cmd = quote_win(exe_path()) + " --mv-concat " + quote_win(run_dir);
     const ExecResult er = capture_run(cmd, 300000, nullptr);
     if (er.rc != 0)
         return "{\"ok\":false,\"error\":\"concat failed: " + jesc(sb_tail(er.out)) + "\"}";
-    return "{\"ok\":true,\"video\":\"video.mp4\",\"orig\":\"video_orig_audio.mp4\"}";
+    return std::string("{\"ok\":true,\"video\":\"video.mp4\",\"orig\":") +
+           (have_audio ? "\"video_orig_audio.mp4\"" : "null") + "}";
 }
 
 // ---- POST /api/storyboard/auto ---- (one-shot agentic pipeline)
@@ -3271,7 +3313,7 @@ std::string do_storyboard_concat(const std::string& body) {
 // Progress lands in <run>\storyboard\auto_status.txt — GET /api/storyboard
 // surfaces it as "auto". /api/storyboard/stop cancels it.
 std::string do_storyboard_auto(const std::string& body) {
-    std::string audio, mode = "seg:5", continuity = "first", prompt, gen = "auto", do_render = "1", do_concat = "1";
+    std::string audio, mode = "seg:5", continuity = "first", prompt, gen = "auto", do_render = "1", do_concat = "1", chunk_sec;
     for (const std::string& line : split_lines(body)) {
         size_t c = line.find(':');
         if (c == std::string::npos) continue;
@@ -3283,18 +3325,20 @@ std::string do_storyboard_auto(const std::string& body) {
         else if (k == "gen") gen = v;
         else if (k == "render") do_render = v;
         else if (k == "concat") do_concat = v;
+        else if (k == "chunk") chunk_sec = v;
     }
     bool expect = false;
     if (!g_sb_busy.compare_exchange_strong(expect, true))
         return "{\"ok\":false,\"error\":\"a storyboard render is already running\"}";
     g_sb_stop.store(false);
-    std::thread([audio, mode, continuity, prompt, gen, do_render, do_concat]() {
+    std::thread([audio, mode, continuity, prompt, gen, do_render, do_concat, chunk_sec]() {
         auto set_status = [](const std::string& run, const std::string& s) {
             write_bytes(sb_root(run) + "\\auto_status.txt", s);
         };
-        // 1. split (audio defaults to whatever is staged)
+        // 1. split (audio defaults to whatever is staged; time: mode needs chunk:)
         std::string sb_body = "mode:" + mode + "\ncontinuity:" + continuity + "\nprompt:" + prompt;
         if (!audio.empty()) sb_body += "\naudio:" + audio;
+        if (!chunk_sec.empty()) sb_body += "\nchunk:" + chunk_sec;
         const std::string sp = do_storyboard_split(sb_body);
         size_t rp = sp.find("\"run\":\"");
         if (rp == std::string::npos) {
