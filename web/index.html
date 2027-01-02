@@ -503,17 +503,12 @@ pre#console.idle::after{content:"";display:inline-block;width:7px;height:13px;ba
         <div class="card-body">
           <div class="note">Split a song into chunks, lay out each chunk's <b>first / middle / last</b> frame (upload, or ✨ generate with Klein), render and watch each chunk on its own, then concat with the <b>full original audio</b> in one continuous pass — frame-perfect, no gaps, no drift.</div>
           <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;align-items:center">
-            <input type="number" id="sbChunkSec" step="1" placeholder="chunk sec" style="width:104px;background:var(--card3);color:var(--text);border:1px solid var(--border2);border-radius:var(--r-sm);padding:7px 10px;font:12px var(--mono);outline:none" title="chunk length in seconds — defaults to your Generate duration field">
-            <span class="note" style="margin:0">s chunks (defaults to your Generate duration) — or</span>
-            <input type="number" id="sbEvenN" step="1" min="1" placeholder="N" style="width:60px;background:var(--card3);color:var(--text);border:1px solid var(--border2);border-radius:var(--r-sm);padding:7px 10px;font:12px var(--mono);outline:none" title="split the song into N equal chunks over its real length (overrides chunk seconds)">
-            <span class="note" style="margin:0">even chunks over the song's real length</span>
-          </div>
-          <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;align-items:center">
             <select id="sbContinuity" style="background:var(--card3);color:var(--text);border:1px solid var(--border2);border-radius:var(--r-sm);padding:7px 10px;font:12px var(--mono);outline:none">
               <option value="first">Continuity: first-image pins</option>
               <option value="chain">Continuity: chain last frame → next first</option>
             </select>
             <button class="btn" id="sbSplit">✂ Split into chunks</button>
+            <span class="note" id="sbChunkInfo" style="margin:0"></span>
             <button class="btn" id="sbPickAudio">♪ Stage audio…</button>
             <input type="file" id="sbAudioFile" accept="audio/*" style="display:none">
             <span class="note" id="sbAudioState" style="margin:0"></span>
@@ -825,19 +820,11 @@ function sbPollStart() {
 }
 
 async function sbSplit() {
-  // Chunk length from REAL values: even:N over the song's actual length, else
-  // free chunk-seconds — defaulting to whatever the Generate duration field says.
-  let mode;
-  const n = parseInt($("sbEvenN").value, 10);
-  if (n >= 1) mode = "even:" + n;
-  else {
-    let sec = parseFloat($("sbChunkSec").value);
-    if (!(sec > 0)) sec = parseFloat($("duration").value);
-    if (!(sec > 0)) sec = 45;
-    mode = "seg:" + sec;
-  }
+  // No questions asked: the Output duration field IS the chunk length.
+  const sec = parseFloat($("duration").value);
+  if (!(sec > 0)) { $("sbStatus").textContent = "set the duration in Output first"; return; }
   $("sbStatus").textContent = "splitting…";
-  const r = await api("/api/storyboard/split", { method: "POST", body: "mode:" + mode + "\ncontinuity:" + $("sbContinuity").value + "\nprompt:" + ($("sbPrompt").value || "").replace(/\r?\n/g, " ") });
+  const r = await api("/api/storyboard/split", { method: "POST", body: "mode:seg:" + sec + "\ncontinuity:" + $("sbContinuity").value + "\nprompt:" + ($("sbPrompt").value || "").replace(/\r?\n/g, " ") });
   if (!r.ok) { $("sbStatus").textContent = "split failed: " + (r.error || ""); return; }
   sbRun = r.run; localStorage.setItem("sb_run", sbRun);
   $("sbStatus").textContent = r.chunks.length + " chunks · " + r.total + " s total";
@@ -913,9 +900,15 @@ async function sbConcat() {
     '<video id="sbOrig" controls style="display:none;width:100%;max-width:760px;border-radius:10px;margin-top:8px" src="' + v + '&v=orig"></video>';
 }
 
+function sbChunkInfoUpdate() {
+  const sec = parseFloat($("duration").value);
+  $("sbChunkInfo").textContent = (sec > 0) ? (sec + " s chunks — your Output duration") : "set the duration in Output";
+  $("sbSplit").textContent = (sec > 0) ? ("✂ Split into " + sec + " s chunks") : "✂ Split into chunks";
+}
+
 function sbInit() {
-  const d0 = parseFloat($("duration").value);
-  if (d0 > 0) $("sbChunkSec").value = d0;   // read what the Generate duration is actually set to
+  sbChunkInfoUpdate();
+  $("duration").addEventListener("input", sbChunkInfoUpdate);
   $("sbSplit").onclick = sbSplit;
   $("sbRenderAll").onclick = sbRenderAll;
   $("sbStopSb").onclick = sbStopRender;
