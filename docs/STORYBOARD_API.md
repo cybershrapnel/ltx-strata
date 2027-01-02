@@ -18,7 +18,9 @@ server-side `path:` lines. JSON responses.
 | `GET /api/storyboard?run=<run>` | — | Full session state: per-chunk `status` (pending/rendering/done/failed/cancelled), `video`, slot files (`first/middle/last/chain_first/lastframe`), `prompt`, `seed`, `error`, plus `continuity`, `reuse_first`, `auto` (pipeline progress). No `run` = latest session. |
 | `POST /api/storyboard/frame` | `run`, `chunk:<i>\|root`, `slot:first\|middle\|last`, `action:set\|clear`, `path:<p>` or `name`+`data:<b64>` | Fill/clear one picture slot (upload). `chunk:root` = the shared start image of reuse mode. |
 | `POST /api/storyboard/genframe` | `run`, `chunk:<i>\|root`, `slot`, `prompt` (empty = chunk/global prompt) | Generate that slot's image with FLUX.2 Klein **native** backend (4 steps, random seed, `--no-cpu-fallback`: a busy GPU is a clean error, never a CPU burn). Non-square sizes generate the covering square and center-crop (the VAE latents are square). ~30 s, synchronous. |
-| `POST /api/storyboard/chunk` | `run`, `chunk`, `prompt`, `seed` (optional) | Per-chunk prompt override / pinned seed. |
+| `POST /api/storyboard/chunk` | `run`, `chunk`, `prompt`, `seed`, `source` (all optional — only sent keys are written) | Per-chunk prompt override / pinned seed / **first-frame source**: `default` (mode default), `own` (the chunk's own images only), `prev` (extend from the previous chunk's last frame), or `<index>` (extend from that chunk's last frame). |
+| `POST /api/storyboard/genall` | `run`, `slots:first\|middle\|last\|all` | **Image-first**: Klein-generate the chosen slot(s) for EVERY chunk before any video — review base images in all slots, then render. Progress in the `genall` field of `GET /api/storyboard`; `/api/storyboard/stop` cancels. |
+| `POST /api/storyboard/import-video` | `run`, `video:<path>` or `name`+`data:<b64>` | **Load a finished video back in**: split along the run's chunk timeline (frame-exact, video-only, 24 fps, engine encoder settings), install each piece as `chunks/<i>/video.mp4` (status done). Then re-render any single chunk you didn't like and concat again — the edit loop. Short source = plain error. |
 | `POST /api/storyboard/render` | `run`, `chunk:<i>\|all`, `continuity` (optional), `steps`, `seed` | Render chunks (background thread, sequential). Per-chunk argv mirrors the swarm worker builder exactly (pins from slots, chain pin, `--audio` slice). Poll `GET /api/storyboard` for live status. |
 | `POST /api/storyboard/stop` | — | Cooperative stop: kills the running engine child, remaining chunks → cancelled. |
 | `POST /api/storyboard/chainframe` | `run`, `chunk`, `apply:1` | Extract chunk's last frame (`--last-frame`); `apply:1` makes it the NEXT chunk's `chain_first` pin. |
@@ -40,6 +42,16 @@ prompt:<what the video shows>
 
 Then poll `GET /api/storyboard` → the `auto` field walks
 `split → gen … → render → DONE`. Stop anytime with `/api/storyboard/stop`.
+(The UI's 🤖 **Autopilot** button is this same call; ✨ **Images** is `genall`.)
+
+Run folders say what they are: `output\<ts>_v25_chain_seg5s\` — variant (2.3/2.5),
+continuity mode (storyboard/chain/reuse), chunk length. Each run also carries
+`storyboard\RUN_INFO.txt` (mode, prompt, song, which finals are which).
+
+Per-chunk control (any mode): each chunk's **first from** dropdown — mode default,
+`own` images, `prev` (extend from the previous chunk), or extend from ANY other
+chunk's last frame. Redo a single chunk without touching the others: re-render it
+(`render` with `chunk:<i>`) and `concat` again.
 
 **Step-by-step (the manual/agent-hybrid path):**
 

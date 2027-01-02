@@ -515,7 +515,7 @@ pre#console.idle::after{content:"";display:inline-block;width:7px;height:13px;ba
             <span class="note" id="sbAudioState" style="margin:0"></span>
           </div>
           <div id="sbPromptRow" style="margin-top:8px;display:none">
-            <input type="text" id="sbPrompt" placeholder="Storyboard prompt — default for every chunk (each chunk can override)" style="width:100%;box-sizing:border-box;background:var(--card3);color:var(--text);border:1px solid var(--border2);border-radius:var(--r-sm);padding:7px 10px;font:12px var(--mono);outline:none">
+            <input type="text" id="sbPrompt" placeholder="Storyboard prompt — describe the SCENE and the PEOPLE in it (who, doing what, where, light, camera) — default for every chunk, each chunk can override" style="width:100%;box-sizing:border-box;background:var(--card3);color:var(--text);border:1px solid var(--border2);border-radius:var(--r-sm);padding:7px 10px;font:12px var(--mono);outline:none">
           </div>
           <div id="sbBoard" style="display:none;margin-top:12px"></div>
           <div id="sbFooter" style="display:none;margin-top:12px;gap:8px;align-items:center;flex-wrap:wrap">
@@ -524,6 +524,14 @@ pre#console.idle::after{content:"";display:inline-block;width:7px;height:13px;ba
             <button class="btn" id="sbConcat">🎞 Concat final</button>
             <button class="btn" id="sbImportVid" title="Load a finished video back in: it's split along this run's chunk timeline, then re-render any single chunk you don't like and concat again">⬆ Import video</button>
             <input type="file" id="sbImportVidFile" accept="video/*" style="display:none">
+            <button class="btn" id="sbGenAll" title="Generate the chosen slot images for EVERY chunk first — review them all in the board, then render the video">✨ Images</button>
+            <select id="sbGenAllSlots" title="which slot to generate for every chunk" style="background:var(--card3);color:var(--text);border:1px solid var(--border2);border-radius:var(--r-sm);padding:5px 8px;font:11px var(--mono);outline:none">
+              <option value="first">1st image · all chunks</option>
+              <option value="middle">2nd image · all chunks</option>
+              <option value="last">3rd image · all chunks</option>
+              <option value="all">1st+2nd+3rd · all chunks</option>
+            </select>
+            <button class="btn" id="sbAutopilot" title="One click does it all: split the staged song at the Output duration, generate this mode's images, render every chunk, concat with the full song">🤖 Autopilot</button>
             <span class="note" id="sbStatus" style="margin:0"></span>
           </div>
           <div id="sbFinal" style="display:none;margin-top:12px"></div>
@@ -748,6 +756,8 @@ async function api(path, opts){
 // ---------- storyboard (music video, chunk by chunk) ----------
 let sbRun = "";   // always the LATEST run on load — a stored run pins you to a stale board
 let sbTimer = null;
+let sbGenTimer = null;
+let sbAutoTimer = null;
 const sbE = s => (s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 const sbFmt = s => { s = Math.round(+s); return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0"); };
 const sbBadge = { pending: ["#94a3b8", "rgba(148,163,184,.12)"], rendering: ["#fbbf24", "rgba(251,191,36,.14)"], done: ["#4ade80", "rgba(74,222,128,.14)"], failed: ["#f87171", "rgba(248,113,113,.14)"], cancelled: ["#94a3b8", "rgba(148,163,184,.12)"] };
@@ -788,7 +798,11 @@ async function sbRefresh() {
   board.style.display = "";
   footer.style.display = "flex";
   let t0 = 0;
-  let html = '';
+  // Board header: the run name says what this video IS (variant + mode + chunk
+  // length), and live image-generation progress shows when one is running.
+  let html = '<div class="note" style="margin-bottom:8px">run: ' + sbE(r.run) + ' · ' +
+    (chainMode ? "CHAIN — continuous from the last frames" : reuseMode ? "REUSE — one start image for all" : "PER-CHUNK — every chunk its own images") +
+    (r.genall ? " · images: " + sbE(r.genall) : "") + '</div>';
   if (reuseMode) {
     const rf = r.reuse_first;
     html += '<div style="background:var(--card2);border:1px solid var(--border);border-radius:10px;padding:10px;margin-bottom:10px">' +
@@ -863,7 +877,15 @@ async function sbRefresh() {
       '<div class="note" style="margin:2px 0 8px">' + sbFmt(t0) + '–' + sbFmt(t0 + +c.sec) + ' · ' + c.sec + ' s' + (c.seed ? ' · seed ' + sbE(c.seed) : '') + '</div>' +
       slotsHtml +
       (c.chain_first && !chainMode ? '<div class="note" style="margin-top:6px">⛓ chained first <img src="/api/sbfile?run=' + encodeURIComponent(sbRun) + '&f=' + c.i + '/' + c.chain_first + '" style="height:26px;border-radius:4px;vertical-align:middle"></div>' : '') +
-      '<input type="text" placeholder="chunk prompt override (optional)" value="' + sbE(c.prompt) + '" onchange="sbSetPrompt(' + c.i + ',this.value)" style="width:100%;box-sizing:border-box;margin-top:8px;background:var(--card3);color:var(--text);border:1px solid var(--border2);border-radius:var(--r-sm);padding:6px 8px;font:11px var(--mono);outline:none">' +
+      '<input type="text" placeholder="chunk prompt override — the scene AND the people in it (optional)" value="' + sbE(c.prompt) + '" onchange="sbSetPrompt(' + c.i + ',this.value)" style="width:100%;box-sizing:border-box;margin-top:8px;background:var(--card3);color:var(--text);border:1px solid var(--border2);border-radius:var(--r-sm);padding:6px 8px;font:11px var(--mono);outline:none">' +
+      '<div style="display:flex;gap:6px;margin-top:6px;align-items:center">' +
+      '<span class="note" style="margin:0;font-size:10px;white-space:nowrap">first from:</span>' +
+      '<select onchange="sbSetSource(' + c.i + ',this.value)" style="flex:1;min-width:0;background:var(--card3);color:var(--text);border:1px solid var(--border2);border-radius:var(--r-sm);padding:4px 6px;font:11px var(--mono);outline:none">' +
+      '<option value="default"' + (!c.source || c.source === "default" ? " selected" : "") + '>mode default' + (chainMode ? " (chain)" : reuseMode ? " (start image)" : " (own images)") + '</option>' +
+      '<option value="own"' + (c.source === "own" ? " selected" : "") + '>my image(s)</option>' +
+      (c.i > 0 ? '<option value="prev"' + (c.source === "prev" ? " selected" : "") + '>previous chunk (extend)</option>' : '') +
+      r.chunks.filter(o => o.i !== c.i).map(o => '<option value="' + o.i + '"' + (c.source === String(o.i) ? " selected" : "") + '>chunk ' + (o.i + 1) + ' (extend)</option>').join("") +
+      '</select></div>' +
       '<div style="display:flex;gap:6px;margin-top:8px;align-items:center;flex-wrap:wrap">' +
       '<button class="btn" style="font-size:11px;padding:3px 9px" onclick="sbRender(' + c.i + ')">▶ render</button>' +
       (c.video ? '<a class="btn" style="font-size:11px;padding:3px 9px" href="/api/sbfile?run=' + encodeURIComponent(sbRun) + '&f=' + c.i + '/video.mp4" target="_blank">watch</a>' +
@@ -955,6 +977,48 @@ async function sbChain(i) {
   await sbRefresh();
 }
 
+// Image-first: generate the chosen slot images for EVERY chunk before any video,
+// so you can review base images in all the slots and pick/clear/regenerate first.
+async function sbGenAll() {
+  if (!sbRun) return;
+  const slots = $("sbGenAllSlots").value;
+  $("sbStatus").textContent = "generating images for every chunk…";
+  const r = await api("/api/storyboard/genall", { method: "POST", body: "run:" + sbRun + "\nslots:" + slots });
+  if (!r.ok) { $("sbStatus").textContent = "gen-all failed: " + (r.error || ""); return; }
+  if (sbGenTimer) clearInterval(sbGenTimer);
+  sbGenTimer = setInterval(async () => {
+    const rr = await api("/api/storyboard?run=" + encodeURIComponent(sbRun)).catch(() => null);
+    if (!rr || !rr.ok) return;
+    const st = rr.genall || "";
+    $("sbStatus").textContent = "images: " + st.slice(0, 80);
+    await sbRefresh();
+    if (st.startsWith("DONE") || st.startsWith("STOPPED") || st.startsWith("FAILED")) { clearInterval(sbGenTimer); sbGenTimer = null; }
+  }, 8000);
+}
+
+// Autopilot: one click = split the staged song at the Output duration, generate
+// this mode's images, render every chunk, concat with the full song.
+async function sbAutopilot() {
+  const sec = parseFloat($("duration").value);
+  if (!(sec > 0)) { $("sbStatus").textContent = "set the duration in Output first"; return; }
+  $("sbStatus").textContent = "autopilot: splitting…";
+  const r = await api("/api/storyboard/auto", { method: "POST", body: "mode:seg:" + sec + "\ncontinuity:" + $("sbContinuity").value + "\nprompt:" + ($("sbPrompt").value || "").replace(/\r?\n/g, " ") });
+  if (!r.ok) { $("sbStatus").textContent = "autopilot failed: " + (r.error || ""); return; }
+  if (sbAutoTimer) clearInterval(sbAutoTimer);
+  sbAutoTimer = setInterval(async () => {
+    const r2 = await api("/api/storyboard").catch(() => null);
+    if (!r2 || !r2.ok) return;
+    const st = r2.auto || "";
+    $("sbStatus").textContent = "autopilot: " + st.slice(0, 90);
+    if (st.startsWith("DONE")) { clearInterval(sbAutoTimer); sbAutoTimer = null; sbRun = r2.run; await sbRefresh(); }
+    else if (st.startsWith("FAILED") || st === "STOPPED") { clearInterval(sbAutoTimer); sbAutoTimer = null; }
+  }, 6000);
+}
+
+async function sbSetSource(i, v) {
+  await api("/api/storyboard/chunk", { method: "POST", body: "run:" + sbRun + "\nchunk:" + i + "\nsource:" + v });
+}
+
 // Import a finished video back into this run: it gets split along the chunk
 // timeline into chunks/<i>/video.mp4 (status done). Re-render any single chunk
 // you don't like, then concat again — that's the edit loop.
@@ -994,6 +1058,8 @@ function sbInit() {
   $("sbRenderAll").onclick = sbRenderAll;
   $("sbStopSb").onclick = sbStopRender;
   $("sbConcat").onclick = sbConcat;
+  $("sbGenAll").onclick = sbGenAll;
+  $("sbAutopilot").onclick = sbAutopilot;
   $("sbImportVid").onclick = () => $("sbImportVidFile").click();
   $("sbImportVidFile").onchange = ev => {
     const f = ev.target.files[0]; if (!f) return;
