@@ -504,8 +504,9 @@ pre#console.idle::after{content:"";display:inline-block;width:7px;height:13px;ba
           <div class="note">Split a song into chunks, lay out each chunk's <b>first / middle / last</b> frame (upload, or ✨ generate with Klein), render and watch each chunk on its own, then concat with the <b>full original audio</b> in one continuous pass — frame-perfect, no gaps, no drift.</div>
           <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;align-items:center">
             <select id="sbContinuity" style="background:var(--card3);color:var(--text);border:1px solid var(--border2);border-radius:var(--r-sm);padding:7px 10px;font:12px var(--mono);outline:none">
-              <option value="first">Continuity: first-image pins</option>
+              <option value="first">Continuity: per-chunk images (storyboard)</option>
               <option value="chain">Continuity: chain last frame → next first</option>
+              <option value="reuse">Continuity: reuse one start image for all</option>
             </select>
             <button class="btn" id="sbSplit">✂ Split into chunks</button>
             <span class="note" id="sbChunkInfo" style="margin:0"></span>
@@ -773,15 +774,34 @@ async function sbRefresh() {
     return null;
   }
   $("sbPrompt").value = r.prompt || "";
-  $("sbContinuity").value = r.continuity === "chain" ? "chain" : "first";
-  // Chain mode: only chunk 1's FIRST slot is yours — every later chunk's first
-  // frame is the previous chunk's last frame, automatically. No slot noise.
+  $("sbContinuity").value = (r.continuity === "chain" || r.continuity === "reuse") ? r.continuity : "first";
+  // THREE modes, each with its own slot layout:
+  //  - per-chunk (storyboard): FIRST/MIDDLE/LAST on every chunk, all yours.
+  //  - chain: FIRST slot on every chunk — chunks 2+ auto-fed from the previous
+  //    chunk's last frame; an own upload/generation overrides the chain there.
+  //  - reuse: ONE global start image feeds every chunk's first frame.
   const chainMode = (r.continuity === "chain");
+  const reuseMode = (r.continuity === "reuse");
   $("sbPromptRow").style.display = "";
   board.style.display = "";
   footer.style.display = "flex";
   let t0 = 0;
-  let html = '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(252px,1fr));gap:10px">';
+  let html = '';
+  if (reuseMode) {
+    const rf = r.reuse_first;
+    html += '<div style="background:var(--card2);border:1px solid var(--border);border-radius:10px;padding:10px;margin-bottom:10px">' +
+      '<div style="display:flex;justify-content:space-between;align-items:center"><b style="font-size:12px">Start image</b>' +
+      '<span class="note" style="margin:0">the first frame of EVERY chunk</span></div>' +
+      (rf
+        ? '<img src="/api/sbfile?run=' + encodeURIComponent(sbRun) + '&f=' + rf + '" style="width:100%;max-height:130px;object-fit:cover;border-radius:6px;display:block;margin-top:6px">' +
+          '<div style="margin-top:6px"><button class="btn" style="font-size:11px;padding:3px 9px" onclick="sbGen(&quot;root&quot;,&quot;first&quot;,this)">✨ regenerate</button> ' +
+          '<button class="btn" style="font-size:11px;padding:3px 9px" onclick="sbClear(&quot;root&quot;,&quot;first&quot;)">✕ clear</button></div>'
+        : '<div style="height:70px;margin-top:6px;display:flex;align-items:center;justify-content:center;gap:10px;color:var(--muted2);border:1px dashed var(--border2);border-radius:6px">' +
+          '<button class="btn" style="font-size:11px;padding:3px 9px" onclick="sbPick(&quot;root&quot;,&quot;first&quot;)">＋ upload</button>' +
+          '<button class="btn" style="font-size:11px;padding:3px 9px" onclick="sbGen(&quot;root&quot;,&quot;first&quot;,this)">✨ generate (Klein)</button></div>') +
+      '</div>';
+  }
+  html += '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(252px,1fr));gap:10px">';
   for (const c of r.chunks) {
     const b = sbBadge[c.status] || sbBadge.pending;
     const slotBox = slot => {
@@ -796,16 +816,31 @@ async function sbRefresh() {
         (f ? ' <button class="btn" style="padding:1px 6px;font-size:11px" title="clear" onclick="sbClear(' + c.i + ',&quot;' + slot + '&quot;)">✕</button>' : '') +
         '</span></div></div>';
     };
+    let slotsHtml;
+    if (reuseMode) {
+      slotsHtml = '<div class="note" style="margin:2px 0 4px">↺ uses the start image above</div>';
+    } else if (chainMode && c.i > 0) {
+      const f = c.first || c.chain_first;
+      slotsHtml = '<div style="display:grid;grid-template-columns:1fr;gap:6px">' +
+        '<div style="background:var(--card3);border:1px solid var(--border);border-radius:8px;padding:5px">' +
+        (f ? '<img src="/api/sbfile?run=' + encodeURIComponent(sbRun) + '&f=' + c.i + '/' + f + '" style="width:100%;height:62px;object-fit:cover;border-radius:6px;display:block">'
+           : '<div style="height:62px;display:flex;align-items:center;justify-content:center;color:var(--muted2);font-size:10px;border:1px dashed var(--border2);border-radius:6px;cursor:pointer" onclick="sbPick(' + c.i + ',&quot;first&quot;)">⛓ auto from chunk ' + c.i + ' — click to override</div>') +
+        '<div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px">' +
+        '<span style="font-size:9px;letter-spacing:.09em;color:var(--muted2)">' + (c.first ? 'FIRST · override' : 'FIRST · auto ⛓') + '</span>' +
+        '<span><button class="btn" style="padding:1px 6px;font-size:11px" title="generate with Klein" onclick="sbGen(' + c.i + ',&quot;first&quot;,this)">✨</button>' +
+        (c.first ? ' <button class="btn" style="padding:1px 6px;font-size:11px" title="clear override" onclick="sbClear(' + c.i + ',&quot;first&quot;)">✕</button>' : '') +
+        '</span></div></div></div>';
+    } else if (chainMode) {
+      slotsHtml = '<div style="display:grid;grid-template-columns:1fr;gap:6px">' + slotBox("first") + '</div>';
+    } else {
+      slotsHtml = '<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px">' + slotBox("first") + slotBox("middle") + slotBox("last") + '</div>';
+    }
     html += '<div style="background:var(--card2);border:1px solid var(--border);border-radius:10px;padding:10px">' +
       '<div style="display:flex;justify-content:space-between;align-items:center"><b style="font-size:12px">Chunk ' + (c.i + 1) + '</b>' +
       '<span style="font-size:10px;padding:2px 8px;border-radius:99px;color:' + b[0] + ';background:' + b[1] + '">' + c.status + '</span></div>' +
       '<div class="note" style="margin:2px 0 8px">' + sbFmt(t0) + '–' + sbFmt(t0 + +c.sec) + ' · ' + c.sec + ' s' + (c.seed ? ' · seed ' + sbE(c.seed) : '') + '</div>' +
-      (chainMode
-        ? (c.i === 0
-            ? '<div style="display:grid;grid-template-columns:1fr;gap:6px">' + slotBox("first") + '</div>'
-            : '<div class="note" style="margin:2px 0 4px">⛓ first frame = last frame of chunk ' + c.i + ' — automatic</div>')
-        : '<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px">' + slotBox("first") + slotBox("middle") + slotBox("last") + '</div>') +
-      (c.chain_first ? '<div class="note" style="margin-top:6px">⛓ chained first <img src="/api/sbfile?run=' + encodeURIComponent(sbRun) + '&f=' + c.i + '/' + c.chain_first + '" style="height:26px;border-radius:4px;vertical-align:middle"></div>' : '') +
+      slotsHtml +
+      (c.chain_first && !chainMode ? '<div class="note" style="margin-top:6px">⛓ chained first <img src="/api/sbfile?run=' + encodeURIComponent(sbRun) + '&f=' + c.i + '/' + c.chain_first + '" style="height:26px;border-radius:4px;vertical-align:middle"></div>' : '') +
       '<input type="text" placeholder="chunk prompt override (optional)" value="' + sbE(c.prompt) + '" onchange="sbSetPrompt(' + c.i + ',this.value)" style="width:100%;box-sizing:border-box;margin-top:8px;background:var(--card3);color:var(--text);border:1px solid var(--border2);border-radius:var(--r-sm);padding:6px 8px;font:11px var(--mono);outline:none">' +
       '<div style="display:flex;gap:6px;margin-top:8px;align-items:center;flex-wrap:wrap">' +
       '<button class="btn" style="font-size:11px;padding:3px 9px" onclick="sbRender(' + c.i + ')">▶ render</button>' +

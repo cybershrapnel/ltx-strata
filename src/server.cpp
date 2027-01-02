@@ -2708,7 +2708,7 @@ std::string do_storyboard_split(const std::string& body) {
     write_bytes(sb + "\\audio.txt", audio);
     write_bytes(sb + "\\mode.txt", mode);
     write_bytes(sb + "\\prompt.txt", sb_norm_lf(prompt));
-    write_bytes(sb + "\\continuity.txt", (continuity == "chain") ? "chain" : "first");
+    write_bytes(sb + "\\continuity.txt", (continuity == "chain" || continuity == "reuse") ? continuity : "first");
     const std::string cmd = quote_win(exe_path()) + " --split-audio " + quote_win(audio) +
                             " " + quote_win(ch) + " " + quote_win(mode);
     const ExecResult er = capture_run(cmd, 180000, nullptr);
@@ -2770,12 +2770,16 @@ std::string do_storyboard_get(const std::string& query) {
     if (!sb_safe_run(run)) return "{\"ok\":false,\"error\":\"bad run\"}";
     const std::string sb = sb_root(run);
     if (!std::filesystem::is_directory(sb)) return "{\"ok\":false,\"error\":\"no storyboards yet\"}";
+    const std::string rf_abs = sb_slot_file(sb + "\\chunks\\root", "first");
+    std::string rf_rel;
+    if (!rf_abs.empty()) rf_rel = "root/" + std::filesystem::path(rf_abs).filename().string();
     std::string out = "{\"ok\":true,\"run\":\"" + jesc(run) +
         "\",\"audio\":\"" + jesc(sb_read_trim(sb + "\\audio.txt")) +
         "\",\"prompt\":\"" + jesc(sb_read_trim(sb + "\\prompt.txt")) +
         "\",\"continuity\":\"" + jesc(sb_read_trim(sb + "\\continuity.txt")) +
         "\",\"mode\":\"" + jesc(sb_read_trim(sb + "\\mode.txt")) +
         "\",\"total\":\"" + jesc(sb_read_trim(sb + "\\total.txt")) +
+        "\",\"reuse_first\":\"" + jesc(rf_rel) +
         "\",\"rendering\":" + (g_sb_busy.load() ? "true" : "false") + ",\"chunks\":[";
     const std::string man = sb_read_trim(sb + "\\chunks\\chunks.txt");
     size_t pos = 0; bool first = true; int guard = 0;
@@ -2819,25 +2823,33 @@ std::string do_storyboard_get(const std::string& query) {
 
 // ---- POST /api/storyboard/frame ---- (set/clear one picture slot)
 std::string do_storyboard_frame(const std::string& body) {
-    std::string run, slot, action = "set", path, name, data;
-    int chunk = -1;
+    std::string run, slot, action = "set", path, name, data, chunk_s;
     for (const std::string& line : split_lines(body)) {
         size_t c = line.find(':');
         if (c == std::string::npos) continue;
         const std::string k = line.substr(0, c), v = line.substr(c + 1);
         if (k == "run") run = v;
-        else if (k == "chunk") chunk = std::atoi(v.c_str());
+        else if (k == "chunk") chunk_s = v;
         else if (k == "slot") slot = v;
         else if (k == "action") action = v;
         else if (k == "path") path = v;
         else if (k == "name") name = v;
         else if (k == "data") data = v;
     }
-    if (!sb_safe_run(run) || chunk < 0) return "{\"ok\":false,\"error\":\"bad run/chunk\"}";
+    // chunk "root" = the shared start image of reuse mode (chunks\root\first.*)
+    const bool is_root = (chunk_s == "root");
+    const int chunk = std::atoi(chunk_s.c_str());
+    if (!sb_safe_run(run) || (!is_root && chunk < 0)) return "{\"ok\":false,\"error\":\"bad run/chunk\"}";
     if (slot != "first" && slot != "middle" && slot != "last")
         return "{\"ok\":false,\"error\":\"slot must be first, middle or last\"}";
-    const std::string cd = sb_chunk_dir(run, chunk);
-    if (!std::filesystem::is_directory(cd)) return "{\"ok\":false,\"error\":\"no such chunk\"}";
+    std::string cd;
+    if (is_root) {
+        cd = sb_root(run) + "\\chunks\\root";
+        std::filesystem::create_directories(cd);
+    } else {
+        cd = sb_chunk_dir(run, chunk);
+        if (!std::filesystem::is_directory(cd)) return "{\"ok\":false,\"error\":\"no such chunk\"}";
+    }
     if (action == "clear") { sb_clear_slot(cd, slot); return "{\"ok\":true}"; }
     std::string bytes, ext = ".png";
     if (!data.empty()) {
@@ -2881,22 +2893,30 @@ std::string do_storyboard_chunk(const std::string& body) {
 
 // ---- POST /api/storyboard/genframe ---- (FLUX.2 Klein native, one slot image)
 std::string do_storyboard_genframe(const std::string& body) {
-    std::string run, slot, prompt;
-    int chunk = -1;
+    std::string run, slot, prompt, chunk_s;
     for (const std::string& line : split_lines(body)) {
         size_t c = line.find(':');
         if (c == std::string::npos) continue;
         const std::string k = line.substr(0, c), v = line.substr(c + 1);
         if (k == "run") run = v;
-        else if (k == "chunk") chunk = std::atoi(v.c_str());
+        else if (k == "chunk") chunk_s = v;
         else if (k == "slot") slot = v;
         else if (k == "prompt") prompt = v;
     }
-    if (!sb_safe_run(run) || chunk < 0) return "{\"ok\":false,\"error\":\"bad run/chunk\"}";
+    // chunk "root" = the shared start image of reuse mode (chunks\root\first.*)
+    const bool is_root = (chunk_s == "root");
+    const int chunk = std::atoi(chunk_s.c_str());
+    if (!sb_safe_run(run) || (!is_root && chunk < 0)) return "{\"ok\":false,\"error\":\"bad run/chunk\"}";
     if (slot != "first" && slot != "middle" && slot != "last")
         return "{\"ok\":false,\"error\":\"slot must be first, middle or last\"}";
-    const std::string cd = sb_chunk_dir(run, chunk);
-    if (!std::filesystem::is_directory(cd)) return "{\"ok\":false,\"error\":\"no such chunk\"}";
+    std::string cd;
+    if (is_root) {
+        cd = sb_root(run) + "\\chunks\\root";
+        std::filesystem::create_directories(cd);
+    } else {
+        cd = sb_chunk_dir(run, chunk);
+        if (!std::filesystem::is_directory(cd)) return "{\"ok\":false,\"error\":\"no such chunk\"}";
+    }
     if (prompt.empty()) prompt = sb_read_trim(cd + "\\prompt.txt");
     if (prompt.empty()) prompt = sb_read_trim(sb_root(run) + "\\prompt.txt");
     if (prompt.empty())
@@ -2961,9 +2981,15 @@ static void sb_render_thread(std::string run, std::vector<int> targets, bool v25
             const std::string f = sb_slot_file(cd, slot);
             if (!f.empty()) { args.push_back(f); args.push_back("1.0"); args.push_back(slot); }
         }
+        // reuse mode: one global start image feeds EVERY chunk's first frame
+        if (continuity == "reuse") {
+            const std::string rf = sb_slot_file(sb + "\\chunks\\root", "first");
+            if (!rf.empty()) { args.push_back(rf); args.push_back("1.0"); args.push_back("first"); }
+        }
         // chain continuity: previous chunk's last frame is an extra FIRST pin
-        // (later pins win frame 0 — that IS the last-frame->first-frame handoff)
-        if (continuity == "chain" && i > 0) {
+        // (later pins win frame 0 — that IS the last-frame->first-frame handoff).
+        // A chunk's OWN first pin wins over the chain (user override).
+        if (continuity == "chain" && i > 0 && sb_slot_file(cd, "first").empty()) {
             const std::string prev = sb_chunk_dir(run, i - 1);
             std::string cf = prev + "\\chain_first.png";
             if (!file_exists_(cf)) cf = prev + "\\lastframe.png";
@@ -3019,7 +3045,7 @@ std::string do_storyboard_render(const std::string& body) {
     const std::string sb = sb_root(run);
     if (!std::filesystem::is_directory(sb)) return "{\"ok\":false,\"error\":\"no such storyboard\"}";
     if (!continuity.empty())
-        write_bytes(sb + "\\continuity.txt", (continuity == "chain") ? "chain" : "first");
+        write_bytes(sb + "\\continuity.txt", (continuity == "chain" || continuity == "reuse") ? continuity : "first");
     const int n = sb_chunk_count(run);
     if (n <= 0) return "{\"ok\":false,\"error\":\"no chunks - split the audio first\"}";
     std::vector<int> targets;
