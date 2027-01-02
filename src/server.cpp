@@ -2969,7 +2969,11 @@ std::string do_storyboard_genframe(const std::string& body) {
     const std::string cmd = quote_win(exe_path()) + " --flux2-klein " + quote_win(te) + " " +
         quote_win(dit) + " " + quote_win(vae) + " " + quote_win(tok) + " " + quote_win(pf) + " " +
         std::to_string(seed) + " 4 768 432 " + quote_win(outbmp) + " --no-cpu-fallback";
+    std::string gate_log; bool held = false;
+    if (!orch_gate(gate_log, false, held))
+        return "{\"ok\":false,\"error\":\"GPU busy (orchestrator): " + jesc(gate_log.substr(0, 160)) + "\"}";
     const ExecResult er = capture_run(cmd, 600000, nullptr);
+    if (held) orch_release(gate_log);
     if (er.rc != 0 || !file_exists_(outbmp))
         return "{\"ok\":false,\"error\":\"" + jesc(sb_tail(er.out, 240)) + "\"}";
     return "{\"ok\":true,\"slot\":\"" + slot + "\",\"file\":\"" + slot + ".bmp\",\"seed\":" +
@@ -2981,6 +2985,19 @@ static void sb_render_thread(std::string run, std::vector<int> targets, bool v25
                              std::string gemma, std::string textproj, std::string gguf,
                              std::string lora, std::string ups, std::string vaev, std::string vaee,
                              std::string gemma3_orig, std::string steps, std::string body_seed) {
+    // Orchestrator gate: hold the GPU (and mequavamp's queue) for the WHOLE render
+    // so the ACE worker can't collide with us — the storyboard path used to bypass
+    // this (gpu-orch state said "idle" while chunks rendered). Re-entry is safe
+    // (owner == ltx-strata acquires instantly), so genframe/genall nesting is fine.
+    std::string gate_log;
+    bool held = false;
+    if (!orch_gate(gate_log, false, held)) {
+        for (int gi : targets) {
+            write_bytes(sb_chunk_dir(run, gi) + "\\status.txt", "failed");
+            write_bytes(sb_chunk_dir(run, gi) + "\\error.txt", "GPU busy — orchestrator gate timed out (mequavamp/ACE has the card)");
+        }
+        return;
+    }
     const std::string sb = sb_root(run);
     const std::string continuity = sb_read_trim(sb + "\\continuity.txt");
     const std::string gprompt = sb_read_trim(sb + "\\prompt.txt");
@@ -3079,6 +3096,7 @@ static void sb_render_thread(std::string run, std::vector<int> targets, bool v25
             }
         }
     }
+    if (held) orch_release(gate_log);
 }
 
 // ---- POST /api/storyboard/render ----
@@ -3360,6 +3378,12 @@ std::string do_storyboard_genall(const std::string& body) {
     if (!g_sb_busy.compare_exchange_strong(expect, true))
         return "{\"ok\":false,\"error\":\"a storyboard render is already running\"}";
     std::thread([run, slot_list, n]() {
+        std::string gate_log; bool held = false;
+        if (!orch_gate(gate_log, false, held)) {
+            write_bytes(sb_root(run) + "\\genall_status.txt", "FAILED: GPU busy — orchestrator gate timed out");
+            g_sb_busy.store(false);
+            return;
+        }
         const int total = (int)slot_list.size() * n;
         int done = 0, ok = 0;
         write_bytes(sb_root(run) + "\\genall_status.txt", "starting (0/" + std::to_string(total) + ")");
@@ -3376,6 +3400,7 @@ std::string do_storyboard_genall(const std::string& body) {
         }
         write_bytes(sb_root(run) + "\\genall_status.txt",
             g_sb_stop.load() ? "STOPPED" : "DONE (" + std::to_string(ok) + "/" + std::to_string(total) + " images)");
+        if (held) orch_release(gate_log);
         g_sb_busy.store(false);
     }).detach();
     return "{\"ok\":true,\"started\":true,\"images\":" + std::to_string((long)slot_list.size() * n) + "}";
