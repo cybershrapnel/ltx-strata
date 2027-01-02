@@ -2982,7 +2982,8 @@ static void sb_render_thread(std::string run, std::vector<int> targets, bool v25
             if (!f.empty()) { args.push_back(f); args.push_back("1.0"); args.push_back(slot); }
         }
         // reuse mode: one global start image feeds EVERY chunk's first frame
-        if (continuity == "reuse") {
+        // (a chunk's OWN first pin wins — per-chunk override)
+        if (continuity == "reuse" && sb_slot_file(cd, "first").empty()) {
             const std::string rf = sb_slot_file(sb + "\\chunks\\root", "first");
             if (!rf.empty()) { args.push_back(rf); args.push_back("1.0"); args.push_back("first"); }
         }
