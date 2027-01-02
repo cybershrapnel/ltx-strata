@@ -816,10 +816,10 @@ async function sbRefresh() {
         (f ? ' <button class="btn" style="padding:1px 6px;font-size:11px" title="clear" onclick="sbClear(' + c.i + ',&quot;' + slot + '&quot;)">✕</button>' : '') +
         '</span></div></div>';
     };
-    // EVERY chunk shows ALL THREE slots (image 1/2/3 = first/middle/last) in EVERY
-    // mode — each one settable (＋) or generatable (✨). The mode only changes where
-    // FIRST comes from: yours (per-chunk) / the previous last frame (chain) / the
-    // global start image (reuse) — and any of those can be overridden per chunk.
+    // Each mode shows ONLY what it needs:
+    //  - per-chunk (storyboard): FIRST/MIDDLE/LAST on every chunk, all settable/generatable
+    //  - chain: FIRST slot per chunk (auto-fed from the previous last frame, overridable)
+    //  - reuse: ONE global start image (the card above) — no per-chunk slots
     let firstHtml;
     if (chainMode && c.i > 0 && !c.first) {
       firstHtml = c.chain_first
@@ -847,7 +847,14 @@ async function sbRefresh() {
     } else {
       firstHtml = slotBox("first");
     }
-    const slotsHtml = '<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px">' + firstHtml + slotBox("middle") + slotBox("last") + '</div>';
+    let slotsHtml;
+    if (reuseMode) {
+      slotsHtml = '';   // one global start image — the card above is the only slot
+    } else if (chainMode) {
+      slotsHtml = '<div style="display:grid;grid-template-columns:1fr;gap:6px">' + firstHtml + '</div>';
+    } else {
+      slotsHtml = '<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px">' + firstHtml + slotBox("middle") + slotBox("last") + '</div>';
+    }
     html += '<div style="background:var(--card2);border:1px solid var(--border);border-radius:10px;padding:10px">' +
       '<div style="display:flex;justify-content:space-between;align-items:center"><b style="font-size:12px">Chunk ' + (c.i + 1) + '</b>' +
       '<span style="font-size:10px;padding:2px 8px;border-radius:99px;color:' + b[0] + ';background:' + b[1] + '">' + c.status + '</span></div>' +
