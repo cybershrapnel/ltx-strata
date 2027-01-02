@@ -5166,7 +5166,7 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
                  const std::string& audio_path = "", EncodedContext* pre_enc = nullptr,
                  const GenKnobs& kn_in = {}, const std::string& orig_audio = "",
                  bool gemma4 = false, const std::string& tok_st = "",
-                 bool trim_last_frame = false) {
+                 bool trim_last_frame = false, bool video_only = false) {
     using namespace ltx_strata;
     // Verified floor: 1 s clips exhaust the DiT scratch arena in the block forward
     // (ERR_ARENA_EXHAUSTED at Tv=384); D=2 (Tv=672) verified working. Refuse HERE —
@@ -6235,10 +6235,16 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
             if (ffs != "ffmpeg" && !std::filesystem::exists(ffs)) continue;
             std::string cmd = "\"" + ffs + "\" -y -loglevel error"
                 " -f rawvideo -pix_fmt rgb24 -s " + std::to_string(Wout) + "x" + std::to_string(Hout) +
-                " -r 24 -i \"" + fframes + "\""
-                " -i \"" + fwav + "\""
-                " -c:v libx264 -pix_fmt yuv420p -crf 14 -preset medium"
-                " -c:a aac -b:a 192k \"" + fmp4 + "\"";
+                " -r 24 -i \"" + fframes + "\"";
+            if (video_only) {
+                // Music-video pieces stay VIDEO-ONLY — the full original-audio
+                // overlay happens once on the final concat, never per piece.
+                cmd += " -c:v libx264 -pix_fmt yuv420p -crf 14 -preset medium -an \"" + fmp4 + "\"";
+            } else {
+                cmd += " -i \"" + fwav + "\""
+                       " -c:v libx264 -pix_fmt yuv420p -crf 14 -preset medium"
+                       " -c:a aac -b:a 192k \"" + fmp4 + "\"";
+            }
             std::printf("  mux: %s\n", cmd.c_str());
             int rc = ltx_run_process(cmd);   // CreateProcessA: no cmd.exe quoting pitfalls
             if (rc == 0 && std::filesystem::exists(fmp4)) {
@@ -6259,7 +6265,9 @@ int generate_cmd(const std::string& gemma3_st, const std::string& textproj_st,
             std::filesystem::remove(fframes, ec);
             // Second video for audio-driven clips: same picture, ORIGINAL source
             // audio (single segment -> one mux; full mode muxes per segment).
-            if (!orig_audio.empty())
+            // Video-only pieces skip it entirely — the original-audio overlay
+            // belongs on the FINAL concat only, never on a music-video piece.
+            if (!orig_audio.empty() && !video_only)
                 orig_mux_single(ffs_ok, fmp4, orig_audio, out_dir + "/video_orig_audio.mp4");
         }
     }
@@ -7434,6 +7442,7 @@ int main(int argc, char** argv) {
         // silently ignored; invalid knob values refuse BEFORE any GPU work.
         GenKnobs kn;
         bool trim_flag = false;
+        bool video_flag = false;
         bool took = true;
         while (took && a < argc) {
             took = false;
@@ -7452,6 +7461,7 @@ int main(int argc, char** argv) {
                 continue;
             }
             if (f == "--trim-last-frame") { trim_flag = true; a++; took = true; continue; }
+            if (f == "--video-only") { video_flag = true; a++; took = true; continue; }
             if (f == "--variant" || f == "--tok") {
                 const std::string val = (a + 1 < argc) ? argv[a + 1] : "";
                 if (f == "--variant") variant = val; else tok_path = val;
@@ -7477,7 +7487,7 @@ int main(int argc, char** argv) {
                             argv[7], argv[8], argv[9], lora, seed, dur, img_args,
                             video_path, video_strength, audio_path, nullptr, kn,
                             audio_path,   // orig_audio: second video = original source audio
-                            variant == "2.5", tok_path, trim_flag);
+                            variant == "2.5", tok_path, trim_flag, video_flag);
     }
     if (mode == "--generate-full" && argc > 9) {
         // Positional lora/seed/seg_dur/chain — flag-aware skipping (see --generate).
