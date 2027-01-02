@@ -914,3 +914,33 @@ int ltx_run_process(const std::string& cmdline) {
     CloseHandle(pi.hProcess);
     return (int)ec;
 }
+
+int ltx_run_process_capture(const std::string& cmdline, std::string& out, int timeout_ms) {
+    std::vector<char> cmdv(cmdline.begin(), cmdline.end());
+    cmdv.push_back('\0');
+    SECURITY_ATTRIBUTES sa{ sizeof(sa), NULL, TRUE };
+    HANDLE rd = NULL, wr = NULL;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return -2;
+    STARTUPINFOA si{ sizeof(si) };
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = wr;
+    si.hStdError = wr;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessA(nullptr, cmdv.data(), nullptr, nullptr, TRUE,
+                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(rd); CloseHandle(wr);
+        return -2;
+    }
+    CloseHandle(wr);
+    char buf[4096];
+    DWORD got = 0;
+    while (ReadFile(rd, buf, sizeof(buf), &got, nullptr) && got) out.append(buf, got);
+    CloseHandle(rd);
+    WaitForSingleObject(pi.hProcess, timeout_ms > 0 ? (DWORD)timeout_ms : INFINITE);
+    DWORD ec = 1;
+    GetExitCodeProcess(pi.hProcess, &ec);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return (int)ec;
+}

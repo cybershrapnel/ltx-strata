@@ -324,13 +324,14 @@ std::mutex g_staged_mtx;
 std::string g_staged_path;              // staged copy in uploads\ ("" = none)
 std::string g_staged_src;               // original source path/name (for display)
 unsigned long long g_staged_ts = 0;     // GetTickCount64 at import time
+double g_staged_dur = -1.0;             // song length in seconds (for the UI)
 
 std::string status_json() {
     std::string staged;   // built before taking g_job.mtx — no nested locks
     {
         std::lock_guard<std::mutex> lk(g_staged_mtx);
         if (!g_staged_path.empty())
-            staged = ",\"staged_audio\":{\"path\":\"" + jesc(g_staged_path) + "\",\"src\":\"" + jesc(g_staged_src) + "\",\"ts\":" + std::to_string(g_staged_ts) + "}";
+            staged = ",\"staged_audio\":{\"path\":\"" + jesc(g_staged_path) + "\",\"src\":\"" + jesc(g_staged_src) + "\",\"ts\":" + std::to_string(g_staged_ts) + ",\"duration\":" + std::to_string(g_staged_dur) + "}";
         else
             staged = ",\"staged_audio\":null";
     }
@@ -1519,13 +1520,21 @@ std::string do_audio_import(const std::string& body) {
     }
     unsigned long long ts = (unsigned long long)GetTickCount64();
     std::string fname_only = full.substr(full.find_last_of('\\') + 1);
+    // Song length for the UI's "staged" line: the engine CLI decodes to null and
+    // prints the exact length in seconds (WAV headers often say Duration: N/A).
+    double dur = -1.0;
+    {
+        const ExecResult der = capture_run(quote_win(exe_path()) + " --audio-duration " + quote_win(full), 120000, nullptr);
+        if (der.rc == 0) dur = std::atof(der.out.c_str());
+    }
     {
         std::lock_guard<std::mutex> lk(g_staged_mtx);
         g_staged_path = full;
         g_staged_src = src.empty() ? name : src;
         g_staged_ts = ts;
+        g_staged_dur = dur;
     }
-    return "{\"ok\":true,\"path\":\"" + jesc(full) + "\",\"src\":\"" + jesc(src) + "\",\"ts\":" + std::to_string(ts) + ",\"url\":\"/uploads/" + fname_only + "\"}";
+    return "{\"ok\":true,\"path\":\"" + jesc(full) + "\",\"src\":\"" + jesc(src) + "\",\"ts\":" + std::to_string(ts) + ",\"duration\":" + std::to_string(dur) + ",\"url\":\"/uploads/" + fname_only + "\"}";
 }
 
 std::string do_config_get() {

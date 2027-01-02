@@ -108,6 +108,7 @@ int usage() {
         "  --fullpipe-test <audio> <seg_dur_s|even:N> <out_dir>  CPU-only split/chain/concat smoke.\n"
         "  --fulltrim-test <out_dir>                    CPU-only frame-perfect trim math test.\n"
         "  --last-frame <in.mp4> <out.png>              Extract the last frame (storyboard chain handoff).\n"
+        "  --audio-duration <file>                      Print the audio file's length in seconds.\n"
         "  --orig-mux-test <out_dir>  CPU smoke: original-audio mux pad+trim paths.\n"
         "  Swarm music video (client-side helpers, CPU-only):\n"
         "  --split-audio <audio> <out_dir> <seg:S|even:N>  splits the audio into\n"
@@ -7571,6 +7572,34 @@ int main(int argc, char** argv) {
         if (ff.empty()) { std::printf("last-frame: no ffmpeg found\n"); return 1; }
         if (!full_chain_frame(ff, argv[2], argv[3])) { std::printf("last-frame: extract failed\n"); return 1; }
         std::printf("last-frame: %s -> %s\n", argv[2], argv[3]);
+        return 0;
+    }
+    if (mode == "--audio-duration" && argc > 2) {
+        // Storyboard: the staged song's length in seconds — ONE number on stdout
+        // (the server captures it for the UI's "staged" line). WAV headers often
+        // say "Duration: N/A", so decode to null and keep the LAST time= progress
+        // value — exact for every format.
+        const std::string ff = full_find_ffmpeg();
+        if (ff.empty()) { std::printf("audio-duration: no ffmpeg found\n"); return 1; }
+        const std::string cmdline = "\"" + ff + "\" -hide_banner -i \"" + argv[2] + "\" -f null -";
+        // Capture the merged output (WAV headers often say Duration: N/A, so we
+        // decode to null and parse the last time=HH:MM:SS.ms progress value).
+        std::string out;
+        const int rc = ltx_run_process_capture(cmdline, out, 120000);
+        if (rc != 0) { std::printf("audio-duration: ffmpeg failed (%d)\n", rc); return 1; }
+        double secs = -1.0;
+        for (size_t i = 0; i < out.size(); ) {
+            size_t nl = out.find_first_of("\r\n", i);
+            std::string part = out.substr(i, (nl == std::string::npos ? out.size() : nl) - i);
+            i = (nl == std::string::npos) ? out.size() : nl + 1;
+            size_t d = part.rfind("time=");
+            if (d == std::string::npos) continue;
+            int h = 0, m = 0; double ss = 0;
+            if (std::sscanf(part.c_str() + d + 5, "%d:%d:%lf", &h, &m, &ss) == 3)
+                secs = h * 3600.0 + m * 60.0 + ss;   // time= is monotonic: last wins
+        }
+        if (secs < 0) { std::printf("audio-duration: no duration found\n"); return 1; }
+        std::printf("%.3f\n", secs);
         return 0;
     }
     if (mode == "--nvfp4-dequant" && argc > 4)

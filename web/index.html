@@ -754,8 +754,12 @@ async function sbAudioState() {
     const st = await api("/api/status");
     const el = $("sbAudioState");
     const sp = (st.staged_audio && (st.staged_audio.path || st.staged_audio)) || "";
-    if (sp) el.textContent = "♪ staged: " + String(sp).split(/[\\/]/).pop();
-    else el.textContent = "no audio staged — send a song from mequavamp or pick a file";
+    if (sp) {
+      let label = "♪ staged: " + String(sp).split(/[\\/]/).pop();
+      const dur = st.staged_audio && st.staged_audio.duration;
+      if (dur > 0) label += " · " + sbFmt(dur);
+      el.textContent = label;
+    } else el.textContent = "no audio staged — send a song from mequavamp or pick a file";
   } catch (e) {}
 }
 
