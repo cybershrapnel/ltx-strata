@@ -434,10 +434,10 @@ pre#console.idle::after{content:"";display:inline-block;width:7px;height:13px;ba
             <div class="field-label">🎨 Klein premake <span class="kn-def">generate the start image with FLUX.2 Klein</span></div>
             <input type="text" id="kleinPrompt" placeholder="Optional — describe the image to generate (e.g. kingfisher on a fishing net at dawn)" style="width:100%">
             <select id="kleinBackend" onchange="fetch('/api/config',{method:'POST',body:'klein_backend:'+this.value})" style="width:100%;box-sizing:border-box;margin-top:6px;background:var(--card3);color:var(--text);border:1px solid var(--border2);border-radius:var(--r-sm);padding:7px 10px;font:12px var(--mono);outline:none">
+              <option value="native">Klein backend: Native C++ (in-app GPU chain — default)</option>
               <option value="comfy">Klein backend: ComfyUI (Python, auto-starts)</option>
-              <option value="native">Klein backend: Native C++ (in-app GPU chain)</option>
             </select>
-            <div class="note" style="margin-top:6px">Three ways to get a start image: <b>1)</b> original — drop your own image in the slots above. <b>2)</b> Klein premake — type a prompt here; the app generates the image and uses it as the start image. <b>3)</b> pick the backend above: <b>ComfyUI</b> (your local install, auto-started if needed) or <b>Native C++</b> (fully in-app GPU chain, ~24 s per 1024² image, no ComfyUI needed).</div>
+            <div class="note" style="margin-top:6px">Three ways to get a start image: <b>1)</b> original — drop your own image in the slots above. <b>2)</b> Klein premake — type a prompt here; the app generates the image and uses it as the start image. <b>3)</b> pick the backend above: <b>Native C++</b> (default — fully in-app GPU chain, ~24 s per 1024² image) or <b>ComfyUI</b> (your local install, auto-started if needed). For per-chunk music-video frames, use the 🎬 Storyboard card.</div>
           </div>
           <div class="cond-collapse" id="condCollapse">
             <button class="cond-head" id="condHead" aria-expanded="false">
@@ -491,6 +491,46 @@ pre#console.idle::after{content:"";display:inline-block;width:7px;height:13px;ba
               <div class="note" style="margin-top:2px"><b>Both drives are live.</b> Audio drive (A2V) generates the video <b>from your music</b> and outputs that music; video drive (V2V) restyles a source clip. Combine with pinned images above.</div>
             </div>
           </div>
+        </div>
+      </section>
+
+      <section class="card" id="card-storyboard" data-drag>
+        <div class="card-head">
+          <span class="card-title">🎬 Storyboard</span>
+          <span class="card-hint">music video, chunk by chunk</span>
+          <span class="drag-handle" title="Drag to move · double-click to dock">⠿</span>
+        </div>
+        <div class="card-body">
+          <div class="note">Split a song into chunks, lay out each chunk's <b>first / middle / last</b> frame (upload, or ✨ generate with Klein), render and watch each chunk on its own, then concat with the <b>full original audio</b> in one continuous pass — frame-perfect, no gaps, no drift.</div>
+          <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;align-items:center">
+            <select id="sbMode" style="background:var(--card3);color:var(--text);border:1px solid var(--border2);border-radius:var(--r-sm);padding:7px 10px;font:12px var(--mono);outline:none">
+              <option value="seg:45">45 s chunks</option>
+              <option value="seg:30">30 s chunks</option>
+              <option value="seg:20">20 s chunks</option>
+              <option value="even:3">3 even chunks</option>
+              <option value="even:4">4 even chunks</option>
+              <option value="even:6">6 even chunks</option>
+            </select>
+            <select id="sbContinuity" style="background:var(--card3);color:var(--text);border:1px solid var(--border2);border-radius:var(--r-sm);padding:7px 10px;font:12px var(--mono);outline:none">
+              <option value="first">Continuity: first-image pins</option>
+              <option value="chain">Continuity: chain last frame → next first</option>
+            </select>
+            <button class="btn" id="sbSplit">✂ Split into chunks</button>
+            <button class="btn" id="sbPickAudio">♪ Stage audio…</button>
+            <input type="file" id="sbAudioFile" accept="audio/*" style="display:none">
+            <span class="note" id="sbAudioState" style="margin:0"></span>
+          </div>
+          <div id="sbPromptRow" style="margin-top:8px;display:none">
+            <input type="text" id="sbPrompt" placeholder="Storyboard prompt — default for every chunk (each chunk can override)" style="width:100%;box-sizing:border-box;background:var(--card3);color:var(--text);border:1px solid var(--border2);border-radius:var(--r-sm);padding:7px 10px;font:12px var(--mono);outline:none">
+          </div>
+          <div id="sbBoard" style="display:none;margin-top:12px"></div>
+          <div id="sbFooter" style="display:none;margin-top:12px;gap:8px;align-items:center;flex-wrap:wrap">
+            <button class="btn" id="sbRenderAll">▶ Render all</button>
+            <button class="btn" id="sbStopSb">■ Stop</button>
+            <button class="btn" id="sbConcat">🎞 Concat final</button>
+            <span class="note" id="sbStatus" style="margin:0"></span>
+          </div>
+          <div id="sbFinal" style="display:none;margin-top:12px"></div>
         </div>
       </section>
 
@@ -707,6 +747,180 @@ async function api(path, opts){
   const r = await fetch(path, opts);
   const ct = r.headers.get("content-type")||"";
   return ct.includes("json") ? await r.json() : await r.text();
+}
+
+// ---------- storyboard (music video, chunk by chunk) ----------
+let sbRun = localStorage.getItem("sb_run") || "";
+let sbTimer = null;
+const sbE = s => (s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+const sbFmt = s => { s = Math.round(+s); return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0"); };
+const sbBadge = { pending: ["#94a3b8", "rgba(148,163,184,.12)"], rendering: ["#fbbf24", "rgba(251,191,36,.14)"], done: ["#4ade80", "rgba(74,222,128,.14)"], failed: ["#f87171", "rgba(248,113,113,.14)"], cancelled: ["#94a3b8", "rgba(148,163,184,.12)"] };
+
+async function sbAudioState() {
+  try {
+    const st = await api("/api/status");
+    const el = $("sbAudioState");
+    if (st.staged_audio) el.textContent = "♪ staged: " + String(st.staged_audio).split(/[\\/]/).pop();
+    else el.textContent = "no audio staged — send a song from mequavamp or pick a file";
+  } catch (e) {}
+}
+
+async function sbRefresh() {
+  if (!sbRun) return null;
+  const r = await api("/api/storyboard?run=" + encodeURIComponent(sbRun)).catch(() => null);
+  const board = $("sbBoard"), footer = $("sbFooter");
+  if (!r || !r.ok) {
+    board.style.display = "none"; footer.style.display = "none";
+    if (r && r.error === "no such storyboard") { sbRun = ""; localStorage.removeItem("sb_run"); }
+    return null;
+  }
+  $("sbPrompt").value = r.prompt || "";
+  $("sbContinuity").value = r.continuity === "chain" ? "chain" : "first";
+  $("sbPromptRow").style.display = "";
+  board.style.display = "";
+  footer.style.display = "flex";
+  let t0 = 0;
+  let html = '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(252px,1fr));gap:10px">';
+  for (const c of r.chunks) {
+    const b = sbBadge[c.status] || sbBadge.pending;
+    const slotBox = slot => {
+      const f = c[slot];
+      const img = f
+        ? '<img src="/api/sbfile?run=' + encodeURIComponent(sbRun) + '&f=' + c.i + '/' + f + '" style="width:100%;height:62px;object-fit:cover;border-radius:6px;display:block">'
+        : '<div style="height:62px;display:flex;align-items:center;justify-content:center;color:var(--muted2);font-size:20px;cursor:pointer;border:1px dashed var(--border2);border-radius:6px" onclick="sbPick(' + c.i + ',&quot;' + slot + '&quot;)">＋</div>';
+      return '<div style="background:var(--card3);border:1px solid var(--border);border-radius:8px;padding:5px">' + img +
+        '<div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px">' +
+        '<span style="font-size:9px;letter-spacing:.09em;color:var(--muted2)">' + slot.toUpperCase() + '</span>' +
+        '<span><button class="btn" style="padding:1px 6px;font-size:11px" title="generate with Klein" onclick="sbGen(' + c.i + ',&quot;' + slot + '&quot;,this)">✨</button>' +
+        (f ? ' <button class="btn" style="padding:1px 6px;font-size:11px" title="clear" onclick="sbClear(' + c.i + ',&quot;' + slot + '&quot;)">✕</button>' : '') +
+        '</span></div></div>';
+    };
+    html += '<div style="background:var(--card2);border:1px solid var(--border);border-radius:10px;padding:10px">' +
+      '<div style="display:flex;justify-content:space-between;align-items:center"><b style="font-size:12px">Chunk ' + (c.i + 1) + '</b>' +
+      '<span style="font-size:10px;padding:2px 8px;border-radius:99px;color:' + b[0] + ';background:' + b[1] + '">' + c.status + '</span></div>' +
+      '<div class="note" style="margin:2px 0 8px">' + sbFmt(t0) + '–' + sbFmt(t0 + +c.sec) + ' · ' + c.sec + ' s' + (c.seed ? ' · seed ' + sbE(c.seed) : '') + '</div>' +
+      '<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px">' + slotBox("first") + slotBox("middle") + slotBox("last") + '</div>' +
+      (c.chain_first ? '<div class="note" style="margin-top:6px">⛓ chained first <img src="/api/sbfile?run=' + encodeURIComponent(sbRun) + '&f=' + c.i + '/' + c.chain_first + '" style="height:26px;border-radius:4px;vertical-align:middle"></div>' : '') +
+      '<input type="text" placeholder="chunk prompt override (optional)" value="' + sbE(c.prompt) + '" onchange="sbSetPrompt(' + c.i + ',this.value)" style="width:100%;box-sizing:border-box;margin-top:8px;background:var(--card3);color:var(--text);border:1px solid var(--border2);border-radius:var(--r-sm);padding:6px 8px;font:11px var(--mono);outline:none">' +
+      '<div style="display:flex;gap:6px;margin-top:8px;align-items:center;flex-wrap:wrap">' +
+      '<button class="btn" style="font-size:11px;padding:3px 9px" onclick="sbRender(' + c.i + ')">▶ render</button>' +
+      (c.video ? '<a class="btn" style="font-size:11px;padding:3px 9px" href="/api/sbfile?run=' + encodeURIComponent(sbRun) + '&f=' + c.i + '/video.mp4" target="_blank">watch</a>' +
+        '<button class="btn" style="font-size:11px;padding:3px 9px" title="grab this chunk\'s last frame and make it the next chunk\'s first pin" onclick="sbChain(' + c.i + ')">⛓ last→next</button>' : '') +
+      '</div>' +
+      (c.error ? '<div class="note" style="color:#f87171;margin-top:6px;word-break:break-all">' + sbE(c.error) + '</div>' : '') +
+      '</div>';
+    t0 += +c.sec;
+  }
+  html += '</div>';
+  board.innerHTML = html;
+  return r;
+}
+
+function sbPollStart() {
+  if (sbTimer) return;
+  sbTimer = setInterval(async () => {
+    const r = await sbRefresh();
+    const busy = r && (r.rendering || r.chunks.some(c => c.status === "rendering"));
+    if (!busy) { clearInterval(sbTimer); sbTimer = null; }
+  }, 3000);
+}
+
+async function sbSplit() {
+  $("sbStatus").textContent = "splitting…";
+  const r = await api("/api/storyboard/split", { method: "POST", body: "mode:" + $("sbMode").value + "\ncontinuity:" + $("sbContinuity").value + "\nprompt:" + ($("sbPrompt").value || "").replace(/\r?\n/g, " ") });
+  if (!r.ok) { $("sbStatus").textContent = "split failed: " + (r.error || ""); return; }
+  sbRun = r.run; localStorage.setItem("sb_run", sbRun);
+  $("sbStatus").textContent = r.chunks.length + " chunks · " + r.total + " s total";
+  await sbRefresh();
+}
+
+async function sbGen(i, slot, btn) {
+  btn.disabled = true; const old = btn.textContent; btn.textContent = "…";
+  const r = await api("/api/storyboard/genframe", { method: "POST", body: "run:" + sbRun + "\nchunk:" + i + "\nslot:" + slot });
+  btn.disabled = false; btn.textContent = old;
+  if (!r.ok) alert("generate failed: " + (r.error || ""));
+  await sbRefresh();
+}
+
+function sbPick(i, slot) {
+  const inp = document.createElement("input");
+  inp.type = "file"; inp.accept = "image/*";
+  inp.onchange = async () => {
+    const f = inp.files[0]; if (!f) return;
+    const b64 = await new Promise(res => { const fr = new FileReader(); fr.onload = () => res(fr.result.split(",")[1]); fr.readAsDataURL(f); });
+    const name = f.name.replace(/[^A-Za-z0-9._-]/g, "_");
+    const r = await api("/api/storyboard/frame", { method: "POST", body: "run:" + sbRun + "\nchunk:" + i + "\nslot:" + slot + "\nname:" + name + "\ndata:" + b64 });
+    if (!r.ok) alert("frame set failed: " + (r.error || ""));
+    await sbRefresh();
+  };
+  inp.click();
+}
+
+async function sbClear(i, slot) {
+  await api("/api/storyboard/frame", { method: "POST", body: "run:" + sbRun + "\nchunk:" + i + "\nslot:" + slot + "\naction:clear" });
+  await sbRefresh();
+}
+
+async function sbSetPrompt(i, v) {
+  await api("/api/storyboard/chunk", { method: "POST", body: "run:" + sbRun + "\nchunk:" + i + "\nprompt:" + v.replace(/\r?\n/g, " ") });
+}
+
+async function sbRender(i) {
+  $("sbStatus").textContent = "rendering chunk " + (i + 1) + "…";
+  const r = await api("/api/storyboard/render", { method: "POST", body: "run:" + sbRun + "\nchunk:" + i });
+  if (!r.ok) $("sbStatus").textContent = "render failed: " + (r.error || "");
+  sbPollStart();
+}
+
+async function sbRenderAll() {
+  $("sbStatus").textContent = "rendering all chunks…";
+  const r = await api("/api/storyboard/render", { method: "POST", body: "run:" + sbRun + "\nchunk:all\ncontinuity:" + $("sbContinuity").value });
+  if (!r.ok) $("sbStatus").textContent = "render failed: " + (r.error || "");
+  sbPollStart();
+}
+
+async function sbStopRender() {
+  await api("/api/storyboard/stop", { method: "POST", body: "" });
+  $("sbStatus").textContent = "stopping…";
+}
+
+async function sbChain(i) {
+  const r = await api("/api/storyboard/chainframe", { method: "POST", body: "run:" + sbRun + "\nchunk:" + i + "\napply:1" });
+  $("sbStatus").textContent = r.ok ? "⛓ last frame → chunk " + (i + 2) + " first pin" : ("chain failed: " + (r.error || ""));
+  await sbRefresh();
+}
+
+async function sbConcat() {
+  $("sbStatus").textContent = "concatenating…";
+  const r = await api("/api/storyboard/concat", { method: "POST", body: "run:" + sbRun });
+  if (!r.ok) { $("sbStatus").textContent = "concat failed: " + (r.error || ""); return; }
+  $("sbStatus").textContent = "done ✓";
+  const v = "/api/video?run=" + encodeURIComponent(sbRun);
+  $("sbFinal").style.display = "";
+  $("sbFinal").innerHTML = '<div class="note" style="margin-bottom:6px">Final music video — generated audio / the full original song:</div>' +
+    '<video controls src="' + v + '" style="width:100%;max-width:760px;border-radius:10px"></video>' +
+    '<div style="margin-top:8px"><button class="btn" onclick="var o=document.getElementById(\'sbOrig\');o.style.display=o.style.display===\'none\'?\'\',\'none\'">🎵 watch with original audio</button></div>' +
+    '<video id="sbOrig" controls style="display:none;width:100%;max-width:760px;border-radius:10px;margin-top:8px" src="' + v + '&v=orig"></video>';
+}
+
+function sbInit() {
+  $("sbSplit").onclick = sbSplit;
+  $("sbRenderAll").onclick = sbRenderAll;
+  $("sbStopSb").onclick = sbStopRender;
+  $("sbConcat").onclick = sbConcat;
+  $("sbPickAudio").onclick = () => $("sbAudioFile").click();
+  $("sbAudioFile").onchange = async ev => {
+    const f = ev.target.files[0]; if (!f) return;
+    $("sbStatus").textContent = "staging audio…";
+    const b64 = await new Promise(res => { const fr = new FileReader(); fr.onload = () => res(fr.result.split(",")[1]); fr.readAsDataURL(f); });
+    const name = f.name.replace(/[^A-Za-z0-9._-]/g, "_");
+    const r = await api("/api/audio-import", { method: "POST", body: "name:" + name + "\ndata:" + b64 });
+    $("sbStatus").textContent = r.ok ? "♪ staged " + name : "stage failed: " + (r.error || "");
+    sbAudioState();
+    ev.target.value = "";
+  };
+  sbAudioState();
+  if (sbRun) sbRefresh();
 }
 
 // ---------- image slots ----------
@@ -1379,6 +1593,7 @@ function init(){
   initSwarm();
   api("/api/config").then(c=>{ if ($("variant") && c.variant) $("variant").value = c.variant; if ($("kleinBackend") && c.klein_backend) $("kleinBackend").value = c.klein_backend; }).catch(()=>{});
   initFullModes();
+  sbInit();
   pollOrch(); setInterval(pollOrch, 10000);
   startStagePolling();
   $("footPort").textContent = "port " + (location.port || "8791");

@@ -373,6 +373,10 @@ int flux2_vae_cmd(int argc, char** argv) {
         if (rc != 1) return rc;
         std::printf("flux2-vae: GPU path unavailable — using CPU port\n");
     }
+    if (g_flux2_no_cpu_fallback.load()) {
+        std::printf("flux2-vae: GPU path failed or unavailable — CPU fallback disabled (--no-cpu-fallback)\n");
+        return 1;
+    }
     VAEWeights w;
     std::string err;
     auto t0 = std::chrono::steady_clock::now();

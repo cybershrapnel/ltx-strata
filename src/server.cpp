@@ -9,6 +9,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <thread>
+#include <fstream>
 #include <chrono>
 #include <random>
 #include <filesystem>
@@ -1132,7 +1133,7 @@ std::string do_generate(const std::string& body) {
         { const size_t xb = klein_size.find('x');
           if (xb != std::string::npos && xb > 0 && xb + 1 < klein_size.size()) { kw = klein_size.substr(0, xb); kh = klein_size.substr(xb + 1); } }
         std::string cmd;
-        if (cfg_get("klein_backend", "comfy") == "native") {
+        if (cfg_get("klein_backend", "native") == "native") {
             // Native C++ backend: a --flux2-klein coprocess of THIS exe runs the
             // full GPU chain (TE + DiT + VAE, ~24 s @1024^2 on a 12 GB card) and
             // prints the same {"image": ...} JSON line the ComfyUI tool does.
@@ -1537,7 +1538,7 @@ std::string do_config_get() {
     }
     j += ",\"share_gpu\":\"" + jesc(cfg_get("share_gpu", "0")) + "\"";
     j += ",\"variant\":\"" + jesc(cfg_get("variant", "2.3")) + "\"";
-    j += ",\"klein_backend\":\"" + jesc(cfg_get("klein_backend", "comfy")) + "\"";
+    j += ",\"klein_backend\":\"" + jesc(cfg_get("klein_backend", "native")) + "\"";
     for (const char* k : { "swarm_host", "swarm_open", "swarm_lan", "swarm_enroll", "swarm_use", "swarm_name", "swarm_url" })
         j += ",\"" + std::string(k) + "\":\"" + jesc(cfg_get(k, "")) + "\"";
     j += "}";
@@ -2579,6 +2580,550 @@ void swarm_worker_loop(int port) {
     g_swarm_worker_id.clear();
 }
 
+// ================================================================ STORYBOARD ==
+// Music-video storyboard: the song is split into chunks (engine --split-audio),
+// each chunk's first/middle/last picture slots can be filled by upload OR
+// generated with FLUX.2 Klein (native backend, --no-cpu-fallback so a busy GPU
+// is a clean error, never a CPU burn), chunks render INDIVIDUALLY with live
+// status (monitor / control / re-render any subset), continuity can chain each
+// rendered chunk's last frame into the next chunk's first pin (or keep the
+// first-image pins as-is), and the final concat reuses the tested --mv-concat
+// path: frame-perfect slices + ONE continuous original-audio overlay. State is
+// file-based under <run>\storyboard\ — survives restarts, inspectable, and
+// every step is plain HTTP so an agent (mequavamp / MEQUAVIS) can drive it.
+
+std::atomic<bool> g_sb_busy{false};        // one storyboard render at a time
+std::atomic<bool> g_sb_stop{false};        // cooperative stop between chunks
+HANDLE g_sb_proc = nullptr;                // engine child of the running render
+std::mutex g_sb_mtx;                       // guards g_sb_proc
+
+static bool sb_safe_run(const std::string& run) {
+    return !run.empty() && run.find("..") == std::string::npos &&
+           run.find('/') == std::string::npos && run.find('\\') == std::string::npos &&
+           run.find(':') == std::string::npos;
+}
+static std::string sb_root(const std::string& run) { return exe_dir() + "\\output\\" + run + "\\storyboard"; }
+static std::string sb_chunks_dir(const std::string& run) { return sb_root(run) + "\\chunks"; }
+static std::string sb_chunk_dir(const std::string& run, int i) {
+    return sb_chunks_dir(run) + "\\" + std::to_string(i);
+}
+static std::string sb_read_trim(const std::string& p) {
+    std::string s = slurp_file(p);
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
+    return s;
+}
+static std::string sb_tail(const std::string& s, size_t n = 300) {
+    if (s.size() <= n) return s;
+    return "..." + s.substr(s.size() - n);
+}
+static std::string sb_norm_lf(const std::string& s) {
+    std::string np; np.reserve(s.size());
+    for (char c : s) if (c != '\r') np.push_back(c);
+    return np;
+}
+// chunks.txt line "<i>\t<sec>\t<wav>" -> facts for chunk i
+static bool sb_chunk_facts(const std::string& run, int i, std::string* sec, std::string* wav) {
+    const std::string man = sb_read_trim(sb_root(run) + "\\chunks\\chunks.txt");
+    size_t pos = 0;
+    while (pos < man.size()) {
+        size_t nl = man.find('\n', pos);
+        std::string line = man.substr(pos, (nl == std::string::npos ? man.size() : nl) - pos);
+        pos = (nl == std::string::npos) ? man.size() : nl + 1;
+        if (line.empty()) continue;
+        size_t t1 = line.find('\t');
+        if (t1 == std::string::npos) continue;
+        size_t t2 = line.find('\t', t1 + 1);
+        if (t2 == std::string::npos) continue;
+        if (std::atoi(line.substr(0, t1).c_str()) != i) continue;
+        *sec = line.substr(t1 + 1, t2 - t1 - 1);
+        *wav = line.substr(t2 + 1);
+        return true;
+    }
+    return false;
+}
+static int sb_chunk_count(const std::string& run) {
+    const std::string man = sb_read_trim(sb_root(run) + "\\chunks\\chunks.txt");
+    int n = 0; size_t pos = 0;
+    while (pos < man.size()) {
+        size_t nl = man.find('\n', pos);
+        std::string line = man.substr(pos, (nl == std::string::npos ? man.size() : nl) - pos);
+        pos = (nl == std::string::npos) ? man.size() : nl + 1;
+        if (!line.empty()) n++;
+    }
+    return n;
+}
+static std::string sb_slot_file(const std::string& cd, const std::string& slot) {
+    for (const char* ext : {".png", ".jpg", ".jpeg", ".bmp", ".webp"}) {
+        const std::string p = cd + "\\" + slot + ext;
+        if (std::filesystem::exists(p)) return p;
+    }
+    return "";
+}
+static void sb_clear_slot(const std::string& cd, const std::string& slot) {
+    for (const char* ext : {".png", ".jpg", ".jpeg", ".bmp", ".webp"}) {
+        std::error_code ec;
+        std::filesystem::remove(cd + "\\" + slot + ext, ec);
+    }
+}
+
+// ---- POST /api/storyboard/split ----
+std::string do_storyboard_split(const std::string& body) {
+    std::string audio, mode = "seg:45", prompt, continuity = "first";
+    for (const std::string& line : split_lines(body)) {
+        size_t c = line.find(':');
+        if (c == std::string::npos) continue;
+        const std::string k = line.substr(0, c), v = line.substr(c + 1);
+        if (k == "audio") audio = v;
+        else if (k == "mode") mode = v;
+        else if (k == "prompt") prompt = v;
+        else if (k == "continuity") continuity = v;
+    }
+    if (mode.rfind("seg:", 0) != 0 && mode.rfind("even:", 0) != 0)
+        return "{\"ok\":false,\"error\":\"mode must be seg:<seconds> or even:<N>\"}";
+    if (audio.empty()) {   // default: whatever mequavamp (or the UI) staged
+        std::lock_guard<std::mutex> lk(g_staged_mtx);
+        audio = g_staged_path;
+    }
+    if (audio.empty())
+        return "{\"ok\":false,\"error\":\"no audio - stage a song from mequavamp or pick an audio file\"}";
+    if (!file_exists_(audio))
+        return "{\"ok\":false,\"error\":\"audio not found: " + jesc(audio) + "\"}";
+    const std::string run_dir = make_run_dir();
+    const size_t sl = run_dir.find_last_of('\\');
+    const std::string run = (sl == std::string::npos) ? run_dir : run_dir.substr(sl + 1);
+    const std::string sb = sb_root(run), ch = sb_chunks_dir(run);
+    CreateDirectoryA(sb.c_str(), nullptr);
+    CreateDirectoryA(ch.c_str(), nullptr);
+    write_bytes(sb + "\\audio.txt", audio);
+    write_bytes(sb + "\\mode.txt", mode);
+    write_bytes(sb + "\\prompt.txt", sb_norm_lf(prompt));
+    write_bytes(sb + "\\continuity.txt", (continuity == "chain") ? "chain" : "first");
+    const std::string cmd = quote_win(exe_path()) + " --split-audio " + quote_win(audio) +
+                            " " + quote_win(ch) + " " + quote_win(mode);
+    const ExecResult er = capture_run(cmd, 180000, nullptr);
+    if (er.rc != 0)
+        return "{\"ok\":false,\"error\":\"split failed: " + jesc(sb_tail(er.out)) + "\"}";
+    // manifest -> chunks.txt ("<i>\t<sec>\t<wav>"), echo the chunk list
+    std::vector<std::string> chunks_json;
+    double total = 0.0;
+    {
+        const std::string man = sb_read_trim(ch + "\\swarm_mv_slices.txt");
+        std::ofstream cf(ch + "\\chunks.txt", std::ios::binary);
+        int i = 0; size_t pos = 0;
+        while (pos < man.size()) {
+            size_t nl = man.find('\n', pos);
+            std::string line = man.substr(pos, (nl == std::string::npos ? man.size() : nl) - pos);
+            pos = (nl == std::string::npos) ? man.size() : nl + 1;
+            while (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) continue;
+            size_t tab = line.find('\t');
+            if (tab == std::string::npos) continue;
+            const std::string sec_s = line.substr(0, tab), wav = line.substr(tab + 1);
+            cf << i << "\t" << sec_s << "\t" << wav << "\n";
+            CreateDirectoryA(sb_chunk_dir(run, i).c_str(), nullptr);   // frames/status/video live here
+            total += std::atof(sec_s.c_str());
+            chunks_json.push_back("{\"i\":" + std::to_string(i) + ",\"sec\":" + sec_s +
+                                  ",\"wav\":\"" + jesc(wav) + "\"}");
+            i++;
+        }
+    }
+    if (chunks_json.empty())
+        return "{\"ok\":false,\"error\":\"split produced no chunks\"}";
+    char tot[32]; snprintf(tot, sizeof(tot), "%.3f", total);
+    write_bytes(sb + "\\total.txt", tot);
+    std::string out = "{\"ok\":true,\"run\":\"" + run + "\",\"total\":" + tot + ",\"chunks\":[";
+    for (size_t i = 0; i < chunks_json.size(); i++) { if (i) out += ","; out += chunks_json[i]; }
+    out += "]}";
+    return out;
+}
+
+// ---- GET /api/storyboard?run= ----
+std::string do_storyboard_get(const std::string& query) {
+    const std::string run = query_param(query, "run");
+    if (!sb_safe_run(run)) return "{\"ok\":false,\"error\":\"bad run\"}";
+    const std::string sb = sb_root(run);
+    if (!std::filesystem::is_directory(sb)) return "{\"ok\":false,\"error\":\"no such storyboard\"}";
+    std::string out = "{\"ok\":true,\"run\":\"" + jesc(run) +
+        "\",\"audio\":\"" + jesc(sb_read_trim(sb + "\\audio.txt")) +
+        "\",\"prompt\":\"" + jesc(sb_read_trim(sb + "\\prompt.txt")) +
+        "\",\"continuity\":\"" + jesc(sb_read_trim(sb + "\\continuity.txt")) +
+        "\",\"mode\":\"" + jesc(sb_read_trim(sb + "\\mode.txt")) +
+        "\",\"total\":\"" + jesc(sb_read_trim(sb + "\\total.txt")) +
+        "\",\"rendering\":" + (g_sb_busy.load() ? "true" : "false") + ",\"chunks\":[";
+    const std::string man = sb_read_trim(sb + "\\chunks\\chunks.txt");
+    size_t pos = 0; bool first = true; int guard = 0;
+    while (pos < man.size() && guard++ < 4096) {
+        size_t nl = man.find('\n', pos);
+        std::string line = man.substr(pos, (nl == std::string::npos ? man.size() : nl) - pos);
+        pos = (nl == std::string::npos) ? man.size() : nl + 1;
+        if (line.empty()) continue;
+        std::string sec, wav;
+        size_t t1 = line.find('\t');
+        size_t t2 = (t1 == std::string::npos) ? std::string::npos : line.find('\t', t1 + 1);
+        if (t1 == std::string::npos || t2 == std::string::npos) continue;
+        const int i = std::atoi(line.substr(0, t1).c_str());
+        sec = line.substr(t1 + 1, t2 - t1 - 1);
+        wav = line.substr(t2 + 1);
+        const std::string cd = sb_chunk_dir(run, i);
+        std::string status = sb_read_trim(cd + "\\status.txt");
+        if (status.empty()) status = "pending";
+        const std::string first_f = sb_slot_file(cd, "first"), middle_f = sb_slot_file(cd, "middle"),
+                        last_f = sb_slot_file(cd, "last"), chain_f = sb_slot_file(cd, "chain_first"),
+                        lastframe_f = sb_slot_file(cd, "lastframe");
+        auto rel = [&](const std::string& abs) -> std::string {
+            if (abs.empty()) return "";
+            const size_t k = abs.find_last_of('\\');
+            return (k == std::string::npos) ? abs : abs.substr(k + 1);
+        };
+        if (!first) out += ",";
+        first = false;
+        out += "{\"i\":" + std::to_string(i) + ",\"sec\":\"" + jesc(sec) + "\",\"wav\":\"" + jesc(wav) +
+            "\",\"status\":\"" + jesc(status) +
+            "\",\"video\":" + (std::filesystem::exists(cd + "\\video.mp4") ? "\"video.mp4\"" : "null") +
+            ",\"first\":\"" + rel(first_f) + "\",\"middle\":\"" + rel(middle_f) + "\",\"last\":\"" + rel(last_f) +
+            "\",\"chain_first\":\"" + rel(chain_f) + "\",\"lastframe\":\"" + rel(lastframe_f) +
+            "\",\"prompt\":\"" + jesc(sb_read_trim(cd + "\\prompt.txt")) +
+            "\",\"seed\":\"" + jesc(sb_read_trim(cd + "\\used_seed.txt")) +
+            "\",\"error\":\"" + jesc(sb_tail(sb_read_trim(cd + "\\error.txt"), 200)) + "\"}";
+    }
+    out += "]}";
+    return out;
+}
+
+// ---- POST /api/storyboard/frame ---- (set/clear one picture slot)
+std::string do_storyboard_frame(const std::string& body) {
+    std::string run, slot, action = "set", path, name, data;
+    int chunk = -1;
+    for (const std::string& line : split_lines(body)) {
+        size_t c = line.find(':');
+        if (c == std::string::npos) continue;
+        const std::string k = line.substr(0, c), v = line.substr(c + 1);
+        if (k == "run") run = v;
+        else if (k == "chunk") chunk = std::atoi(v.c_str());
+        else if (k == "slot") slot = v;
+        else if (k == "action") action = v;
+        else if (k == "path") path = v;
+        else if (k == "name") name = v;
+        else if (k == "data") data = v;
+    }
+    if (!sb_safe_run(run) || chunk < 0) return "{\"ok\":false,\"error\":\"bad run/chunk\"}";
+    if (slot != "first" && slot != "middle" && slot != "last")
+        return "{\"ok\":false,\"error\":\"slot must be first, middle or last\"}";
+    const std::string cd = sb_chunk_dir(run, chunk);
+    if (!std::filesystem::is_directory(cd)) return "{\"ok\":false,\"error\":\"no such chunk\"}";
+    if (action == "clear") { sb_clear_slot(cd, slot); return "{\"ok\":true}"; }
+    std::string bytes, ext = ".png";
+    if (!data.empty()) {
+        bytes = b64_decode(data);
+        size_t dot = name.find_last_of('.');
+        if (dot != std::string::npos && dot + 1 < name.size()) ext = "." + name.substr(dot + 1);
+    } else {
+        if (path.empty() || !file_exists_(path)) return "{\"ok\":false,\"error\":\"image not found\"}";
+        bytes = slurp_file(path);
+        size_t dot = path.find_last_of('.');
+        if (dot != std::string::npos && dot + 1 < path.size()) ext = "." + path.substr(dot + 1);
+    }
+    if (bytes.empty()) return "{\"ok\":false,\"error\":\"empty image\"}";
+    if (ext != ".png" && ext != ".jpg" && ext != ".jpeg" && ext != ".bmp" && ext != ".webp")
+        return "{\"ok\":false,\"error\":\"unsupported image type\"}";
+    sb_clear_slot(cd, slot);
+    write_bytes(cd + "\\" + slot + ext, bytes);
+    return "{\"ok\":true,\"slot\":\"" + slot + "\",\"file\":\"" + slot + ext + "\"}";
+}
+
+// ---- POST /api/storyboard/chunk ---- (per-chunk prompt override / pinned seed)
+std::string do_storyboard_chunk(const std::string& body) {
+    std::string run, prompt, seed;
+    int chunk = -1;
+    for (const std::string& line : split_lines(body)) {
+        size_t c = line.find(':');
+        if (c == std::string::npos) continue;
+        const std::string k = line.substr(0, c), v = line.substr(c + 1);
+        if (k == "run") run = v;
+        else if (k == "chunk") chunk = std::atoi(v.c_str());
+        else if (k == "prompt") prompt = v;
+        else if (k == "seed") seed = v;
+    }
+    if (!sb_safe_run(run) || chunk < 0) return "{\"ok\":false,\"error\":\"bad run/chunk\"}";
+    const std::string cd = sb_chunk_dir(run, chunk);
+    if (!std::filesystem::is_directory(cd)) return "{\"ok\":false,\"error\":\"no such chunk\"}";
+    write_bytes(cd + "\\prompt.txt", sb_norm_lf(prompt));
+    if (!seed.empty()) write_bytes(cd + "\\seed.txt", seed);
+    return "{\"ok\":true}";
+}
+
+// ---- POST /api/storyboard/genframe ---- (FLUX.2 Klein native, one slot image)
+std::string do_storyboard_genframe(const std::string& body) {
+    std::string run, slot, prompt;
+    int chunk = -1;
+    for (const std::string& line : split_lines(body)) {
+        size_t c = line.find(':');
+        if (c == std::string::npos) continue;
+        const std::string k = line.substr(0, c), v = line.substr(c + 1);
+        if (k == "run") run = v;
+        else if (k == "chunk") chunk = std::atoi(v.c_str());
+        else if (k == "slot") slot = v;
+        else if (k == "prompt") prompt = v;
+    }
+    if (!sb_safe_run(run) || chunk < 0) return "{\"ok\":false,\"error\":\"bad run/chunk\"}";
+    if (slot != "first" && slot != "middle" && slot != "last")
+        return "{\"ok\":false,\"error\":\"slot must be first, middle or last\"}";
+    const std::string cd = sb_chunk_dir(run, chunk);
+    if (!std::filesystem::is_directory(cd)) return "{\"ok\":false,\"error\":\"no such chunk\"}";
+    if (prompt.empty()) prompt = sb_read_trim(cd + "\\prompt.txt");
+    if (prompt.empty()) prompt = sb_read_trim(sb_root(run) + "\\prompt.txt");
+    if (prompt.empty())
+        return "{\"ok\":false,\"error\":\"no prompt - describe the frame (chunk prompt or storyboard prompt)\"}";
+    const std::string te  = cfg_get("klein_te",  "J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\models\\text_encoders\\qwen_3_4b.safetensors");
+    const std::string dit = cfg_get("klein_dit", "J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\models\\diffusion_models\\flux-2-klein-4b.safetensors");
+    const std::string vae = cfg_get("klein_vae", "J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\models\\vae\\flux2-vae.safetensors");
+    const std::string tok = cfg_get("klein_tokdir", "J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\comfy\\text_encoders\\qwen25_tokenizer");
+    const std::string pf = cd + "\\gen_prompt.txt";
+    write_bytes(pf, sb_norm_lf(prompt));
+    std::mt19937 rng((unsigned)(std::chrono::steady_clock::now().time_since_epoch().count() ^ GetCurrentProcessId()));
+    const long long seed = (long long)(rng() % 2000000000) + 1;
+    const std::string outbmp = cd + "\\" + slot + ".bmp";
+    sb_clear_slot(cd, slot);
+    // 768x432 = 16:9 (both /16), 4 steps — a storyboard frame, not a poster.
+    // --no-cpu-fallback: busy/failed GPU is a clean error, never a CPU burn.
+    const std::string cmd = quote_win(exe_path()) + " --flux2-klein " + quote_win(te) + " " +
+        quote_win(dit) + " " + quote_win(vae) + " " + quote_win(tok) + " " + quote_win(pf) + " " +
+        std::to_string(seed) + " 4 768 432 " + quote_win(outbmp) + " --no-cpu-fallback";
+    const ExecResult er = capture_run(cmd, 600000, nullptr);
+    if (er.rc != 0 || !file_exists_(outbmp))
+        return "{\"ok\":false,\"error\":\"" + jesc(sb_tail(er.out, 240)) + "\"}";
+    return "{\"ok\":true,\"slot\":\"" + slot + "\",\"file\":\"" + slot + ".bmp\",\"seed\":" +
+           std::to_string(seed) + "}";
+}
+
+// ---- render thread: chunks one by one, live status files ----
+static void sb_render_thread(std::string run, std::vector<int> targets, bool v25,
+                             std::string gemma, std::string textproj, std::string gguf,
+                             std::string lora, std::string ups, std::string vaev, std::string vaee,
+                             std::string gemma3_orig, std::string steps, std::string body_seed) {
+    const std::string sb = sb_root(run);
+    const std::string continuity = sb_read_trim(sb + "\\continuity.txt");
+    const std::string gprompt = sb_read_trim(sb + "\\prompt.txt");
+    for (size_t ti = 0; ti < targets.size(); ti++) {
+        const int i = targets[ti];
+        const std::string cd = sb_chunk_dir(run, i);
+        if (g_sb_stop.load()) { write_bytes(cd + "\\status.txt", "cancelled"); continue; }
+        std::string sec, wav;
+        if (!sb_chunk_facts(run, i, &sec, &wav)) { write_bytes(cd + "\\status.txt", "failed");
+            write_bytes(cd + "\\error.txt", "chunk not in manifest"); continue; }
+        write_bytes(cd + "\\status.txt", "rendering");
+        { std::error_code ec; std::filesystem::remove(cd + "\\error.txt", ec); }
+        std::string cpr = sb_read_trim(cd + "\\prompt.txt");
+        const std::string prompt = cpr.empty() ? gprompt : cpr;
+        if (prompt.empty()) { write_bytes(cd + "\\status.txt", "failed");
+            write_bytes(cd + "\\error.txt", "no prompt for this chunk"); continue; }
+        write_bytes(cd + "\\render_prompt.txt", sb_norm_lf(prompt));
+        std::string used_seed = sb_read_trim(cd + "\\seed.txt");
+        if (used_seed.empty() && !body_seed.empty()) used_seed = body_seed;
+        if (used_seed.empty()) {
+            std::mt19937 rng((unsigned)(std::chrono::steady_clock::now().time_since_epoch().count() ^ (i + 1) * 2654435761u));
+            used_seed = std::to_string((long long)(rng() % 2000000000) + 1);
+        }
+        write_bytes(cd + "\\used_seed.txt", used_seed);
+        if (!file_exists_(wav)) { write_bytes(cd + "\\status.txt", "failed");
+            write_bytes(cd + "\\error.txt", "chunk wav missing: " + wav); continue; }
+        // argv mirrors the swarm worker builder exactly (same engine contract)
+        std::vector<std::string> args = { "--generate", gemma, textproj, cd + "\\render_prompt.txt", cd,
+                                          gguf, ups, vaev, vaee, lora, used_seed, sec };
+        for (const char* slot : {"first", "middle", "last"}) {
+            const std::string f = sb_slot_file(cd, slot);
+            if (!f.empty()) { args.push_back(f); args.push_back("1.0"); args.push_back(slot); }
+        }
+        // chain continuity: previous chunk's last frame is an extra FIRST pin
+        // (later pins win frame 0 — that IS the last-frame->first-frame handoff)
+        if (continuity == "chain" && i > 0) {
+            const std::string prev = sb_chunk_dir(run, i - 1);
+            std::string cf = prev + "\\chain_first.png";
+            if (!file_exists_(cf)) cf = prev + "\\lastframe.png";
+            if (file_exists_(cf)) { args.push_back(cf); args.push_back("1.0"); args.push_back("first"); }
+        }
+        args.push_back("--audio"); args.push_back(wav);
+        if (!steps.empty()) { args.push_back("--steps"); args.push_back(steps); }
+        if (v25) { args.push_back("--variant"); args.push_back("2.5"); args.push_back("--tok"); args.push_back(gemma3_orig); }
+        std::string cmd = quote_win(exe_path());
+        for (auto& a : args) { cmd += " "; cmd += quote_win(a); }
+        {
+            std::lock_guard<std::mutex> lk(g_sb_mtx);
+            const ExecResult er = capture_run(cmd, 0, &g_sb_proc);   // renders outlast any timeout; stop kills it
+            const std::string mp4 = cd + "\\video.mp4";
+            if (er.rc == 0 && file_exists_(mp4)) {
+                write_bytes(cd + "\\status.txt", "done");
+                if (continuity == "chain" && ti + 1 < targets.size()) {
+                    // handoff: last frame of chunk i -> chain_first of chunk i+1
+                    const std::string lf = cd + "\\lastframe.png";
+                    const std::string lfcmd = quote_win(exe_path()) + " --last-frame " +
+                        quote_win(mp4) + " " + quote_win(lf);
+                    capture_run(lfcmd, 60000, nullptr);
+                    if (file_exists_(lf)) {
+                        const std::string ncd = sb_chunk_dir(run, targets[ti + 1]);
+                        sb_clear_slot(ncd, "chain_first");
+                        std::error_code ec;
+                        std::filesystem::copy_file(lf, ncd + "\\chain_first.png",
+                                                   std::filesystem::copy_options::overwrite_existing, ec);
+                    }
+                }
+            } else {
+                write_bytes(cd + "\\status.txt", g_sb_stop.load() ? "cancelled" : "failed");
+                write_bytes(cd + "\\error.txt", sb_tail(er.out, 400));
+            }
+        }
+    }
+}
+
+// ---- POST /api/storyboard/render ----
+std::string do_storyboard_render(const std::string& body) {
+    std::string run, continuity, steps, seed, chunk_s = "all";
+    for (const std::string& line : split_lines(body)) {
+        size_t c = line.find(':');
+        if (c == std::string::npos) continue;
+        const std::string k = line.substr(0, c), v = line.substr(c + 1);
+        if (k == "run") run = v;
+        else if (k == "chunk") chunk_s = v;
+        else if (k == "continuity") continuity = v;
+        else if (k == "steps") steps = v;
+        else if (k == "seed") seed = v;
+    }
+    if (!sb_safe_run(run)) return "{\"ok\":false,\"error\":\"bad run\"}";
+    const std::string sb = sb_root(run);
+    if (!std::filesystem::is_directory(sb)) return "{\"ok\":false,\"error\":\"no such storyboard\"}";
+    if (!continuity.empty())
+        write_bytes(sb + "\\continuity.txt", (continuity == "chain") ? "chain" : "first");
+    const int n = sb_chunk_count(run);
+    if (n <= 0) return "{\"ok\":false,\"error\":\"no chunks - split the audio first\"}";
+    std::vector<int> targets;
+    if (chunk_s == "all" || chunk_s.empty()) { for (int i = 0; i < n; i++) targets.push_back(i); }
+    else {
+        const int i = std::atoi(chunk_s.c_str());
+        if (i < 0 || i >= n) return "{\"ok\":false,\"error\":\"chunk out of range\"}";
+        targets.push_back(i);
+    }
+    // model paths — variant-aware, exactly like do_generate / the worker builder
+    const bool v25 = (cfg_get("variant", "2.3") == "2.5");
+    std::string gemma3_orig = model_path("gemma3");
+    std::string gemma = model_path("gemma3"), textproj = model_path("textproj"),
+                gguf = model_path("gguf"), lora = model_path("lora"),
+                ups = model_path("ups"), vaev = model_path("vaev"), vaee = model_path("vaee");
+    if (v25) {
+        gemma = model_path("gemma4"); textproj = model_path("gemma4");
+        gguf = model_path("gguf25");  ups  = model_path("ups25");
+        vaev = model_path("vaev25");  vaee = model_path("vaee25");
+        lora.clear();
+    }
+    std::string missing;
+    if (!file_exists_(gemma))    missing += v25 ? "gemma4; " : "gemma3; ";
+    if (!file_exists_(textproj)) missing += "textproj; ";
+    if (!file_exists_(gguf))     missing += "DiT GGUF; ";
+    if (!file_exists_(ups))      missing += "ups scaler; ";
+    if (!file_exists_(vaev))     missing += "video VAE; ";
+    if (!file_exists_(vaee))     missing += "audio VAE; ";
+    if (!missing.empty())
+        return "{\"ok\":false,\"error\":\"Missing model files - fix them in Settings: " + jesc(missing) + "\"}";
+    bool expect = false;
+    if (!g_sb_busy.compare_exchange_strong(expect, true))
+        return "{\"ok\":false,\"error\":\"a storyboard render is already running\"}";
+    g_sb_stop.store(false);
+    std::thread([run, targets, v25, gemma, textproj, gguf, lora, ups, vaev, vaee,
+                 gemma3_orig, steps, seed]() {
+        sb_render_thread(run, targets, v25, gemma, textproj, gguf, lora, ups, vaev, vaee,
+                         gemma3_orig, steps, seed);
+        g_sb_busy.store(false);
+    }).detach();
+    return "{\"ok\":true,\"started\":true,\"chunks\":" + std::to_string(targets.size()) + "}";
+}
+
+// ---- POST /api/storyboard/stop ----
+std::string do_storyboard_stop(const std::string& /*body*/) {
+    g_sb_stop.store(true);
+    {
+        std::lock_guard<std::mutex> lk(g_sb_mtx);
+        if (g_sb_proc) TerminateProcess(g_sb_proc, 1);
+    }
+    return "{\"ok\":true}";
+}
+
+// ---- POST /api/storyboard/chainframe ---- (manual last-frame handoff)
+std::string do_storyboard_chainframe(const std::string& body) {
+    std::string run, apply;
+    int chunk = -1;
+    for (const std::string& line : split_lines(body)) {
+        size_t c = line.find(':');
+        if (c == std::string::npos) continue;
+        const std::string k = line.substr(0, c), v = line.substr(c + 1);
+        if (k == "run") run = v;
+        else if (k == "chunk") chunk = std::atoi(v.c_str());
+        else if (k == "apply") apply = v;
+    }
+    if (!sb_safe_run(run) || chunk < 0) return "{\"ok\":false,\"error\":\"bad run/chunk\"}";
+    const std::string cd = sb_chunk_dir(run, chunk);
+    const std::string mp4 = cd + "\\video.mp4";
+    if (!file_exists_(mp4)) return "{\"ok\":false,\"error\":\"chunk not rendered yet\"}";
+    const std::string lf = cd + "\\lastframe.png";
+    { std::error_code ec; std::filesystem::remove(lf, ec); }
+    const std::string cmd = quote_win(exe_path()) + " --last-frame " + quote_win(mp4) + " " + quote_win(lf);
+    const ExecResult er = capture_run(cmd, 60000, nullptr);
+    if (er.rc != 0 || !file_exists_(lf))
+        return "{\"ok\":false,\"error\":\"extract failed: " + jesc(sb_tail(er.out, 160)) + "\"}";
+    if (apply == "1") {
+        const std::string ncd = sb_chunk_dir(run, chunk + 1);
+        if (!std::filesystem::is_directory(ncd))
+            return "{\"ok\":false,\"error\":\"no next chunk to apply to\"}";
+        sb_clear_slot(ncd, "chain_first");
+        std::error_code ec;
+        std::filesystem::copy_file(lf, ncd + "\\chain_first.png",
+                                   std::filesystem::copy_options::overwrite_existing, ec);
+        return "{\"ok\":true,\"applied\":\"chain_first\",\"chunk\": " + std::to_string(chunk + 1) + "}";
+    }
+    return "{\"ok\":true,\"lastframe\":\"lastframe.png\"}";
+}
+
+// ---- POST /api/storyboard/concat ---- (ALL chunks rendered -> --mv-concat)
+std::string do_storyboard_concat(const std::string& body) {
+    std::string run;
+    for (const std::string& line : split_lines(body)) {
+        size_t c = line.find(':');
+        if (c == std::string::npos) continue;
+        if (line.substr(0, c) == "run") run = line.substr(c + 1);
+    }
+    if (!sb_safe_run(run)) return "{\"ok\":false,\"error\":\"bad run\"}";
+    const std::string sb = sb_root(run);
+    if (!std::filesystem::is_directory(sb)) return "{\"ok\":false,\"error\":\"no such storyboard\"}";
+    const std::string audio = sb_read_trim(sb + "\\audio.txt");
+    if (audio.empty() || !file_exists_(audio))
+        return "{\"ok\":false,\"error\":\"source audio missing - the original-audio overlay needs it\"}";
+    const int n = sb_chunk_count(run);
+    std::vector<std::string> slices;
+    std::vector<std::string> missing;
+    for (int i = 0; i < n; i++) {
+        const std::string mp4 = sb_chunk_dir(run, i) + "\\video.mp4";
+        if (file_exists_(mp4)) slices.push_back(mp4);
+        else missing.push_back(std::to_string(i));
+    }
+    // A music video concat is only frame-perfect when EVERY chunk is present —
+    // skipping one would desync the whole timeline against the audio overlay.
+    if (!missing.empty())
+        return "{\"ok\":false,\"error\":\"chunks not rendered yet: " + [&]{
+            std::string s; for (size_t i = 0; i < missing.size(); i++) { if (i) s += ", "; s += missing[i]; } return s;
+        }() + " - render them first\"}";
+    if (slices.empty()) return "{\"ok\":false,\"error\":\"nothing to concat\"}";
+    const std::string run_dir = exe_dir() + "\\output\\" + run;
+    std::string man = run_dir + "\\swarm_mv_final.txt";
+    {
+        std::ofstream f(man, std::ios::binary);
+        for (auto& s : slices) f << s << "\n";
+        f << "orig:" << audio << "\n";
+    }
+    const std::string cmd = quote_win(exe_path()) + " --mv-concat " + quote_win(run_dir);
+    const ExecResult er = capture_run(cmd, 300000, nullptr);
+    if (er.rc != 0)
+        return "{\"ok\":false,\"error\":\"concat failed: " + jesc(sb_tail(er.out)) + "\"}";
+    return "{\"ok\":true,\"video\":\"video.mp4\",\"orig\":\"video_orig_audio.mp4\"}";
+}
+
 void handle(SOCKET c) {
     std::string method, fullpath, body, headers;
     if (!read_request(c, method, fullpath, body, headers)) return;
@@ -2652,6 +3197,43 @@ void handle(SOCKET c) {
         bool ok = stop_job();
         respond(c, 200, "application/json",
                 ok ? "{\"stopped\":true}" : "{\"stopped\":false}");
+    } else if (path == "/api/storyboard" && method == "GET") {
+        respond(c, 200, "application/json", do_storyboard_get(query));
+    } else if (path == "/api/storyboard/split" && method == "POST") {
+        respond(c, 200, "application/json", do_storyboard_split(body));
+    } else if (path == "/api/storyboard/frame" && method == "POST") {
+        respond(c, 200, "application/json", do_storyboard_frame(body));
+    } else if (path == "/api/storyboard/chunk" && method == "POST") {
+        respond(c, 200, "application/json", do_storyboard_chunk(body));
+    } else if (path == "/api/storyboard/genframe" && method == "POST") {
+        respond(c, 200, "application/json", do_storyboard_genframe(body));
+    } else if (path == "/api/storyboard/render" && method == "POST") {
+        respond(c, 200, "application/json", do_storyboard_render(body));
+    } else if (path == "/api/storyboard/stop" && method == "POST") {
+        respond(c, 200, "application/json", do_storyboard_stop(body));
+    } else if (path == "/api/storyboard/chainframe" && method == "POST") {
+        respond(c, 200, "application/json", do_storyboard_chainframe(body));
+    } else if (path == "/api/storyboard/concat" && method == "POST") {
+        respond(c, 200, "application/json", do_storyboard_concat(body));
+    } else if (path == "/api/sbfile") {
+        // Storyboard picture/chunk-video serving: f is chunk-relative
+        // ("3/first.png", "3/video.mp4") — no traversal, no drive letters.
+        const std::string run = query_param(query, "run"), f = query_param(query, "f");
+        bool okf = !f.empty() && f.find("..") == std::string::npos && f.find(':') == std::string::npos;
+        std::string ext;
+        { size_t dot = f.find_last_of('.'); if (dot != std::string::npos) ext = f.substr(dot); }
+        for (auto& ch : ext) ch = (char)tolower((unsigned char)ch);
+        std::string mime = "application/octet-stream";
+        if (ext == ".png") mime = "image/png";
+        else if (ext == ".jpg" || ext == ".jpeg") mime = "image/jpeg";
+        else if (ext == ".bmp") mime = "image/bmp";
+        else if (ext == ".webp") mime = "image/webp";
+        else if (ext == ".mp4") mime = "video/mp4";
+        const std::string full = exe_dir() + "\\output\\" + run + "\\storyboard\\chunks\\" + f;
+        if (sb_safe_run(run) && okf && std::filesystem::is_regular_file(full))
+            send_file(c, full, mime, headers);
+        else
+            respond(c, 404, "text/plain", "not found");
     } else if (path.rfind("/api/swarm", 0) == 0) {
         // Swarm endpoints live on the HOSTING instance; a non-host answers status
         // with hosting:false and everything else with a plain refusal.

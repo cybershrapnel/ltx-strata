@@ -103,7 +103,7 @@ bool write_bin(const std::string& path, const std::vector<T>& v) {
 
 int flux2_klein_cmd(int argc, char** argv) {
     if (argc < 12) {
-        std::printf("usage: --flux2-klein <te.st> <dit.st> <vae.st> <tokdir> <prompt_file> <seed> <steps> <W> <H> <out.bmp> [noise.bin]\n");
+        std::printf("usage: --flux2-klein <te.st> <dit.st> <vae.st> <tokdir> <prompt_file> <seed> <steps> <W> <H> <out.bmp> [noise.bin] [--no-cpu-fallback]\n");
         return 2;
     }
     std::string te_st = argv[2], dit_st = argv[3], vae_st = argv[4], tokdir = argv[5];
@@ -112,7 +112,13 @@ int flux2_klein_cmd(int argc, char** argv) {
     int steps = std::atoi(argv[8]);
     int W = std::atoi(argv[9]), H = std::atoi(argv[10]);
     std::string out_path = argv[11];
-    std::string noise_path = (argc > 12) ? argv[12] : std::string();
+    std::string noise_path;
+    for (int i = 12; i < argc; i++) {
+        const std::string a = argv[i];
+        if (a == "--no-cpu-fallback") g_flux2_no_cpu_fallback.store(true);
+        else if (noise_path.empty()) noise_path = a;
+        else { std::printf("flux2-klein: unrecognized trailing argument '%s'\n", a.c_str()); return 2; }
+    }
 
     auto fail = [&](const char* m) { std::printf("flux2-klein: %s\n", m); return 1; };
 

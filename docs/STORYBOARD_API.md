@@ -1,0 +1,65 @@
+# Storyboard API — agentic music-video orchestration
+
+The 🎬 Storyboard card (web UI) is a thin layer over this HTTP API. Every step is
+agent-drivable — an agent (mequavamp / MEQUAVIS / any script) can take a song from
+"staged audio" to "finished music video" without a human touching the UI.
+
+Base URL: `http://127.0.0.1:8791` (or the instance's port). Bodies are
+`key:value` lines (LF-separated); images/audio arrive as base64 `data:` lines or
+server-side `path:` lines. JSON responses.
+
+## Endpoints
+
+| Endpoint | Body / query | Does |
+|---|---|---|
+| `POST /api/audio-import` | `path:<abs>` or `name:<n>`+`data:<b64>` | Stage a song (mequavamp's send lands here). Ext: wav/mp3/ogg/flac/m4a/aac/opus/wma. |
+| `POST /api/storyboard/split` | `audio:<path>` (empty = staged), `mode:seg:<s>\|even:<N>`, `prompt:<text>`, `continuity:first\|chain` | Split the song into chunks (engine `--split-audio`). Returns `{ok, run, total, chunks:[{i,sec,wav}]}`. |
+| `GET /api/storyboard?run=<run>` | — | Full session state: per-chunk `status` (pending/rendering/done/failed/cancelled), `video`, slot files (`first/middle/last/chain_first/lastframe`), `prompt`, `seed`, `error`. |
+| `POST /api/storyboard/frame` | `run`, `chunk:<i>`, `slot:first\|middle\|last`, `action:set\|clear`, `path:<p>` or `name`+`data:<b64>` | Fill/clear one picture slot (upload). |
+| `POST /api/storyboard/genframe` | `run`, `chunk`, `slot`, `prompt` (empty = chunk/global prompt) | Generate that slot's image with FLUX.2 Klein **native** backend (768×432, 4 steps, random seed, `--no-cpu-fallback`: a busy GPU is a clean error, never a CPU burn). ~15-25 s, synchronous. |
+| `POST /api/storyboard/chunk` | `run`, `chunk`, `prompt`, `seed` (optional) | Per-chunk prompt override / pinned seed. |
+| `POST /api/storyboard/render` | `run`, `chunk:<i>\|all`, `continuity` (optional), `steps`, `seed` | Render chunks (background thread, sequential). Per-chunk argv mirrors the swarm worker builder exactly (pins from slots, chain pin, `--audio` slice). Poll `GET /api/storyboard` for live status. |
+| `POST /api/storyboard/stop` | — | Cooperative stop: kills the running engine child, remaining chunks → cancelled. |
+| `POST /api/storyboard/chainframe` | `run`, `chunk`, `apply:1` | Extract chunk's last frame (`--last-frame`); `apply:1` makes it the NEXT chunk's `chain_first` pin. |
+| `POST /api/storyboard/concat` | `run` | ALL chunks must be rendered (else a plain error listing the missing ones). Writes `swarm_mv_final.txt` + runs engine `--mv-concat` → `video.mp4` + `video_orig_audio.mp4` (the ENTIRE source audio in ONE continuous overlay — frame-perfect, zero drift). |
+| `GET /api/sbfile?run=<run>&f=<i>/<file>` | — | Serve a chunk picture/video (`3/first.png`, `3/video.mp4`). |
+| `GET /api/video?run=<run>[&v=orig]` | — | Serve the final `video.mp4` / `video_orig_audio.mp4`. |
+
+## Canonical agent flow
+
+1. `POST /api/audio-import` (or the user stages from mequavamp — same endpoint).
+2. `POST /api/storyboard/split` with a mode + a storyboard prompt (+ continuity).
+3. Per chunk, per slot: `genframe` (Klein, prompt-driven) or `frame` (upload).
+   Review each image; `frame action:clear` + regenerate as needed.
+4. `render` chunk by chunk (or `all`); poll `GET /api/storyboard` until each chunk
+   is `done`. Re-render any chunk independently (pins/seed/prompt are per chunk).
+5. Continuity:
+   - `first` — each chunk uses its own slot pins (first-image reuse).
+   - `chain` — after chunk *i* renders, its last frame becomes chunk *i+1*'s
+     first pin automatically (manual variant: `chainframe apply:1`).
+6. `concat` → watch `/api/video?run=…` (generated audio) and
+   `/api/video?run=…&v=orig` (the full original song, continuous).
+
+## State layout (file-based, survives restarts)
+
+```
+output\<run>\storyboard\
+  audio.txt mode.txt prompt.txt continuity.txt total.txt
+  chunks\chunks.txt            "<i>\t<sec>\t<wav>" per line
+  chunks\<i>\wav (slice) video.mp4 status.txt error.txt
+           prompt.txt seed.txt used_seed.txt render_prompt.txt
+           first|middle|last|chain_first|lastframe .png/.jpg/.bmp/.webp
+output\<run>\video.mp4 + video_orig_audio.mp4   (after concat)
+```
+
+## Notes
+
+- Concat refuses to run with missing chunks — a music video is only
+  frame-perfect when every chunk is present (skipping one desyncs the
+  whole timeline against the audio overlay).
+- `genframe` always uses the native C++ Klein chain with `--no-cpu-fallback`
+  (owner rule: no silent CPU burns). The Klein *premake* field in the Reference
+  card also defaults to native now (`klein_backend` config, `comfy` still
+  selectable).
+- Render is local + sequential (one engine child at a time, `g_sb_busy`).
+  Swarm-parallel chunk rendering is a future extension of the same protocol.

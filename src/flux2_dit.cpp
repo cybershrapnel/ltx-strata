@@ -421,6 +421,11 @@ int flux2_dit_cmd(int argc, char** argv) {
         std::printf("flux2-dit: GPU path failed — falling back to CPU\n");
     }
 
+    if (g_flux2_no_cpu_fallback.load()) {
+        std::printf("flux2-dit: GPU path failed or unavailable — CPU fallback disabled (--no-cpu-fallback)\n");
+        return 1;
+    }
+
     DiTWeights w;
     std::string err;
     if (!w.load(argv[2], &err)) {

@@ -336,6 +336,11 @@ int flux2_te_cmd(int argc, char** argv) {
         }
     }
 
+    if (g_flux2_no_cpu_fallback.load()) {
+        std::printf("flux2-te: GPU path failed or unavailable — CPU fallback disabled (--no-cpu-fallback)\n");
+        return 1;
+    }
+
     TEWeights w;
     std::string err;
     if (!w.load(st_path, &err)) {

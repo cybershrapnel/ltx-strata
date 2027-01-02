@@ -1,9 +1,38 @@
 # ltx-strata — Status & Handoff
 
-_Last updated: 2027-01-01. The FLUX.2 Klein image chain is now FULLY GPU-accelerated
-(~24 s per 1024² image, was ~35 min on CPU) with a native server backend switch;
-mequavamp audio-import staging wired + verified; video paths all GPU-verified on the
-12 GB card._
+_Last updated: 2027-01-01 (late). Music-video system complete: frame-perfect
+segments + ONE continuous source-audio overlay, swarm-MV trim protocol, the
+🎬 Storyboard mode (per-chunk first/middle/last frames, Klein gen per slot,
+per-chunk render/monitor/control, continuity chain, agent-drivable API), and
+Klein native C++ as the default backend._
+
+## 2027-01-01 (late) — Music-video system: frame-perfect audio + storyboard mode + native default
+- **Music-video audio fix (60317ad)**: segments frame-perfect (`trim_last_frame`
+  drops the +1 chain frame → exactly D seconds each); `video_orig_audio.mp4` =
+  the ENTIRE source audio in ONE continuous overlay (orig_mux_single) — zero
+  gaps/drift. CPU-verified: fulltrim PASS, fullpipe fractional tail (45+45+10.5
+  → final 2412 frames = 100.5×24 exactly), even:N, orig-mux regression.
+- **Swarm-MV frame-perfect slices (4329ebb)**: `trim:1` spec key (fullswarm
+  handler ONLY) → worker passes `--trim-last-frame`; normal --generate/swarm jobs
+  untouched (compile-enforced default); old workers ignore the key (safe).
+  CPU-verified on the wire (3 specs, dur 45/45/11, seeds 42/43/44).
+- **Storyboard mode (this commit)**: 🎬 card + full HTTP API (docs/STORYBOARD_API.md):
+  split a song into chunks; per-chunk first/middle/last slots (upload OR ✨ Klein
+  native genframe 768×432 with `--no-cpu-fallback`); per-chunk prompt/seed
+  overrides; per-chunk render with live status (monitor / control / re-render any
+  subset); continuity = first-image pins OR last-frame→next-first chain (auto
+  after each render + manual `chainframe`); concat REQUIRES all chunks →
+  `--mv-concat` (frame-perfect + one global original overlay). State file-based
+  under output\<run>\storyboard\ (restart-proof). Agent-drivable end to end;
+  mequavamp-staged audio is the default split source.
+- **Klein native C++ is the DEFAULT backend** (owner: "default is python and not
+  C++, that's bs"); comfy still selectable. New `--flux2-klein --no-cpu-fallback`
+  (stages refuse to burn CPU when the GPU fails/unavailable — owner rule).
+- **`--last-frame <in.mp4> <out.png>`** engine CLI (chain-handoff extraction).
+- CPU-verified (GPU blackout still on): 12/12 storyboard HTTP checks on an
+  isolated instance (fake models → clean refusals, zero GPU), dummy 3-chunk
+  concat (101.02 s + orig overlay), --last-frame, --no-cpu-fallback clean fail.
+  His mequavamp track re-staged on :8791, ready for the storyboard.
 
 ## 2027-01-01 — Klein C++ port complete + GPU chain + server wiring
 - **S0–S4 CPU ports gate-pass** (scheduler/tokenizer/TE/DiT/VAE vs the fp32/fp16 oracle —

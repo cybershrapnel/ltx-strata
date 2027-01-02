@@ -107,6 +107,7 @@ int usage() {
         "        the picture with zero gaps and zero boundary drift.\n"
         "  --fullpipe-test <audio> <seg_dur_s|even:N> <out_dir>  CPU-only split/chain/concat smoke.\n"
         "  --fulltrim-test <out_dir>                    CPU-only frame-perfect trim math test.\n"
+        "  --last-frame <in.mp4> <out.png>              Extract the last frame (storyboard chain handoff).\n"
         "  --orig-mux-test <out_dir>  CPU smoke: original-audio mux pad+trim paths.\n"
         "  Swarm music video (client-side helpers, CPU-only):\n"
         "  --split-audio <audio> <out_dir> <seg:S|even:N>  splits the audio into\n"
@@ -7564,6 +7565,14 @@ int main(int argc, char** argv) {
     }
     if (mode == "--fulltrim-test" && argc > 2)
         return fulltrim_test_cmd(argv[2]);
+    if (mode == "--last-frame" && argc > 3) {
+        // Storyboard chain handoff: extract the last frame of a rendered chunk.
+        const std::string ff = full_find_ffmpeg();
+        if (ff.empty()) { std::printf("last-frame: no ffmpeg found\n"); return 1; }
+        if (!full_chain_frame(ff, argv[2], argv[3])) { std::printf("last-frame: extract failed\n"); return 1; }
+        std::printf("last-frame: %s -> %s\n", argv[2], argv[3]);
+        return 0;
+    }
     if (mode == "--nvfp4-dequant" && argc > 4)
         return nvfp4_dequant_cmd(argv[2], argv[3], argv[4],
                                  argc > 5 && std::string(argv[5]) == "--bf16");

@@ -4,8 +4,15 @@
 #include <vector>
 #include <cstdint>
 #include <memory>
+#include <atomic>
 
 namespace ltx_strata {
+
+// Set by --flux2-klein --no-cpu-fallback: a GPU failure must be a hard error,
+// never a silent multi-minute CPU burn (owner rule: if the GPU isn't working
+// there is no reason to offload to CPU). Each stage checks this before starting
+// its CPU port — covers both the GPU-failed and the no-CUDA cases.
+inline std::atomic<bool> g_flux2_no_cpu_fallback{false};
 
 // ---- Scheduler: ComfyUI Flux2Scheduler (comfy_extras/nodes_flux.py:185-234) ----
 // sigmas = generalized_time_snr_shift(linspace(1,0,steps+1), mu, 1.0), mu = empirical fit
