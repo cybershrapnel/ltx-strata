@@ -2680,6 +2680,8 @@ std::string do_storyboard_split(const std::string& body) {
     }
     if (mode.rfind("seg:", 0) != 0 && mode.rfind("even:", 0) != 0)
         return "{\"ok\":false,\"error\":\"mode must be seg:<seconds> or even:<N>\"}";
+    if (mode.rfind("seg:", 0) == 0 && !(std::atof(mode.c_str() + 4) > 0))
+        return "{\"ok\":false,\"error\":\"chunk seconds must be greater than 0\"}";
     if (audio.empty()) {   // default: whatever mequavamp (or the UI) staged
         std::lock_guard<std::mutex> lk(g_staged_mtx);
         audio = g_staged_path;
