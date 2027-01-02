@@ -112,6 +112,12 @@ int flux2_klein_cmd(int argc, char** argv) {
     int steps = std::atoi(argv[8]);
     int W = std::atoi(argv[9]), H = std::atoi(argv[10]);
     std::string out_path = argv[11];
+    // The VAE decode paths infer the latent shape as sqrt(numel) — square only.
+    // For non-square requests, generate the next square that covers W x H and
+    // center-crop to the target. W == H is byte-identical to before (all
+    // goldens/gates keep their exact outputs); only non-square changes.
+    const int side = ((std::max(W, H) + 15) / 16) * 16;
+    const int oy = (side - H) / 2, ox = (side - W) / 2;
     std::string noise_path;
     for (int i = 12; i < argc; i++) {
         const std::string a = argv[i];
@@ -154,12 +160,12 @@ int flux2_klein_cmd(int argc, char** argv) {
         cleanup(); return fail("TE forward failed");
     }
 
-    // 3. scheduler sigmas [steps+1]
-    std::vector<double> sig = flux2_schedule(steps, W, H);
+    // 3. scheduler sigmas [steps+1] (square generation grid)
+    std::vector<double> sig = flux2_schedule(steps, side, side);
     if ((int)sig.size() != steps + 1) { cleanup(); return fail("scheduler produced bad sigma count"); }
 
-    // 4. latent geometry + noise
-    const int lh = H / 16, lw = W / 16;
+    // 4. latent geometry + noise (square: lh == lw)
+    const int lh = side / 16, lw = side / 16;
     if (lh <= 0 || lw <= 0) { cleanup(); return fail("image too small for the 16x VAE downscale"); }
     const size_t lat_n = (size_t)128 * (size_t)lh * (size_t)lw;
     std::vector<float> x(lat_n);
@@ -204,14 +210,16 @@ int flux2_klein_cmd(int argc, char** argv) {
     }
     std::vector<float> raw;
     if (!read_bin(img_path, raw)) { cleanup(); return fail("read decoded image"); }
-    if (raw.size() != (size_t)3 * (size_t)H * (size_t)W) { cleanup(); return fail("decoded image size mismatch"); }
+    if (raw.size() != (size_t)3 * (size_t)side * (size_t)side) { cleanup(); return fail("decoded image size mismatch"); }
 
-    // 7. raw NCHW [-1.48,1.21] -> clamp(-1,1) -> (v+1)/2 -> [0,1] NHWC RGB8 -> BMP
+    // 7. raw NCHW [3,side,side] -> center-crop W x H -> clamp(-1,1) -> (v+1)/2
+    //    -> [0,1] NHWC RGB8 -> BMP
     std::vector<uint8_t> rgb((size_t)H * (size_t)W * 3);
     for (int r = 0; r < H; ++r) {
         for (int c = 0; c < W; ++c) {
             for (int ch = 0; ch < 3; ++ch) {
-                float v = raw[(size_t)ch * (size_t)H * (size_t)W + (size_t)r * (size_t)W + (size_t)c];
+                float v = raw[(size_t)ch * (size_t)side * (size_t)side +
+                              (size_t)(r + oy) * (size_t)side + (size_t)(c + ox)];
                 v = std::min(1.0f, std::max(-1.0f, v));
                 v = (v + 1.0f) * 0.5f;
                 rgb[((size_t)r * (size_t)W + (size_t)c) * 3 + (size_t)ch] = (uint8_t)(v * 255.0f + 0.5f);
