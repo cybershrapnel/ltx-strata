@@ -760,7 +760,8 @@ async function sbAudioState() {
   try {
     const st = await api("/api/status");
     const el = $("sbAudioState");
-    if (st.staged_audio) el.textContent = "♪ staged: " + String(st.staged_audio).split(/[\\/]/).pop();
+    const sp = (st.staged_audio && (st.staged_audio.path || st.staged_audio)) || "";
+    if (sp) el.textContent = "♪ staged: " + String(sp).split(/[\\/]/).pop();
     else el.textContent = "no audio staged — send a song from mequavamp or pick a file";
   } catch (e) {}
 }
@@ -771,7 +772,7 @@ async function sbRefresh() {
   const board = $("sbBoard"), footer = $("sbFooter");
   if (!r || !r.ok) {
     board.style.display = "none"; footer.style.display = "none";
-    if (r && r.error === "no such storyboard") { sbRun = ""; localStorage.removeItem("sb_run"); }
+    if (r && (r.error === "no such storyboard" || r.error === "no storyboards yet")) { sbRun = ""; localStorage.removeItem("sb_run"); }
     return null;
   }
   $("sbPrompt").value = r.prompt || "";
@@ -921,6 +922,9 @@ function sbInit() {
   };
   sbAudioState();
   if (sbRun) sbRefresh();
+  else api("/api/storyboard").then(r => {
+    if (r && r.ok && r.run) { sbRun = r.run; localStorage.setItem("sb_run", sbRun); sbRefresh(); }
+  }).catch(() => {});
 }
 
 // ---------- image slots ----------

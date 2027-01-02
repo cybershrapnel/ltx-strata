@@ -2739,10 +2739,26 @@ std::string do_storyboard_split(const std::string& body) {
 
 // ---- GET /api/storyboard?run= ----
 std::string do_storyboard_get(const std::string& query) {
-    const std::string run = query_param(query, "run");
+    std::string run = query_param(query, "run");
+    if (run.empty()) {
+        // No run given = the LATEST storyboard (timestamped dir names sort
+        // chronologically) — the UI reopens where the user left off, on any browser.
+        std::error_code ec;
+        std::string best;
+        for (auto& e : std::filesystem::directory_iterator(exe_dir() + "\\output", ec)) {
+            if (!e.is_directory()) continue;
+            const std::string sbp = e.path().string() + "\\storyboard";
+            if (std::filesystem::is_directory(sbp)) {
+                const std::string n = e.path().filename().string();
+                if (n > best) best = n;
+            }
+        }
+        run = best;
+    }
+    if (run.empty()) return "{\"ok\":false,\"error\":\"no storyboards yet\"}";
     if (!sb_safe_run(run)) return "{\"ok\":false,\"error\":\"bad run\"}";
     const std::string sb = sb_root(run);
-    if (!std::filesystem::is_directory(sb)) return "{\"ok\":false,\"error\":\"no such storyboard\"}";
+    if (!std::filesystem::is_directory(sb)) return "{\"ok\":false,\"error\":\"no storyboards yet\"}";
     std::string out = "{\"ok\":true,\"run\":\"" + jesc(run) +
         "\",\"audio\":\"" + jesc(sb_read_trim(sb + "\\audio.txt")) +
         "\",\"prompt\":\"" + jesc(sb_read_trim(sb + "\\prompt.txt")) +
