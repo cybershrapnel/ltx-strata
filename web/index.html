@@ -743,7 +743,7 @@ async function api(path, opts){
 }
 
 // ---------- storyboard (music video, chunk by chunk) ----------
-let sbRun = localStorage.getItem("sb_run") || "";
+let sbRun = "";   // always the LATEST run on load — a stored run pins you to a stale board
 let sbTimer = null;
 const sbE = s => (s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 const sbFmt = s => { s = Math.round(+s); return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0"); };
@@ -769,11 +769,14 @@ async function sbRefresh() {
   const board = $("sbBoard"), footer = $("sbFooter");
   if (!r || !r.ok) {
     board.style.display = "none"; footer.style.display = "none";
-    if (r && (r.error === "no such storyboard" || r.error === "no storyboards yet")) { sbRun = ""; localStorage.removeItem("sb_run"); }
+    if (r && (r.error === "no such storyboard" || r.error === "no storyboards yet")) { sbRun = ""; }
     return null;
   }
   $("sbPrompt").value = r.prompt || "";
   $("sbContinuity").value = r.continuity === "chain" ? "chain" : "first";
+  // Chain mode: only chunk 1's FIRST slot is yours — every later chunk's first
+  // frame is the previous chunk's last frame, automatically. No slot noise.
+  const chainMode = (r.continuity === "chain");
   $("sbPromptRow").style.display = "";
   board.style.display = "";
   footer.style.display = "flex";
@@ -797,13 +800,17 @@ async function sbRefresh() {
       '<div style="display:flex;justify-content:space-between;align-items:center"><b style="font-size:12px">Chunk ' + (c.i + 1) + '</b>' +
       '<span style="font-size:10px;padding:2px 8px;border-radius:99px;color:' + b[0] + ';background:' + b[1] + '">' + c.status + '</span></div>' +
       '<div class="note" style="margin:2px 0 8px">' + sbFmt(t0) + '–' + sbFmt(t0 + +c.sec) + ' · ' + c.sec + ' s' + (c.seed ? ' · seed ' + sbE(c.seed) : '') + '</div>' +
-      '<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px">' + slotBox("first") + slotBox("middle") + slotBox("last") + '</div>' +
+      (chainMode
+        ? (c.i === 0
+            ? '<div style="display:grid;grid-template-columns:1fr;gap:6px">' + slotBox("first") + '</div>'
+            : '<div class="note" style="margin:2px 0 4px">⛓ first frame = last frame of chunk ' + c.i + ' — automatic</div>')
+        : '<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px">' + slotBox("first") + slotBox("middle") + slotBox("last") + '</div>') +
       (c.chain_first ? '<div class="note" style="margin-top:6px">⛓ chained first <img src="/api/sbfile?run=' + encodeURIComponent(sbRun) + '&f=' + c.i + '/' + c.chain_first + '" style="height:26px;border-radius:4px;vertical-align:middle"></div>' : '') +
       '<input type="text" placeholder="chunk prompt override (optional)" value="' + sbE(c.prompt) + '" onchange="sbSetPrompt(' + c.i + ',this.value)" style="width:100%;box-sizing:border-box;margin-top:8px;background:var(--card3);color:var(--text);border:1px solid var(--border2);border-radius:var(--r-sm);padding:6px 8px;font:11px var(--mono);outline:none">' +
       '<div style="display:flex;gap:6px;margin-top:8px;align-items:center;flex-wrap:wrap">' +
       '<button class="btn" style="font-size:11px;padding:3px 9px" onclick="sbRender(' + c.i + ')">▶ render</button>' +
       (c.video ? '<a class="btn" style="font-size:11px;padding:3px 9px" href="/api/sbfile?run=' + encodeURIComponent(sbRun) + '&f=' + c.i + '/video.mp4" target="_blank">watch</a>' +
-        '<button class="btn" style="font-size:11px;padding:3px 9px" title="grab this chunk\'s last frame and make it the next chunk\'s first pin" onclick="sbChain(' + c.i + ')">⛓ last→next</button>' : '') +
+        (chainMode ? '' : '<button class="btn" style="font-size:11px;padding:3px 9px" title="grab this chunk\'s last frame and make it the next chunk\'s first pin" onclick="sbChain(' + c.i + ')">⛓ last→next</button>') : '') +
       '</div>' +
       (c.error ? '<div class="note" style="color:#f87171;margin-top:6px;word-break:break-all">' + sbE(c.error) + '</div>' : '') +
       '</div>';
@@ -929,9 +936,8 @@ function sbInit() {
     ev.target.value = "";
   };
   sbAudioState();
-  if (sbRun) sbRefresh();
-  else api("/api/storyboard").then(r => {
-    if (r && r.ok && r.run) { sbRun = r.run; localStorage.setItem("sb_run", sbRun); sbRefresh(); }
+  api("/api/storyboard").then(r => {
+    if (r && r.ok && r.run) { sbRun = r.run; sbRefresh(); }
   }).catch(() => {});
 }
 
