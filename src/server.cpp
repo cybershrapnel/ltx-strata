@@ -3000,6 +3000,10 @@ static void sb_render_thread(std::string run, std::vector<int> targets, bool v25
         args.push_back("--audio"); args.push_back(wav);
         args.push_back("--video-only");   // pieces stay video-only; the original-audio
                                           // overlay happens once on the FINAL concat
+        args.push_back("--trim-last-frame"); // drop the +1 chain-handoff frame so each
+                                             // piece is EXACTLY D seconds — concat timeline
+                                             // == audio timeline, zero drift (same fix the
+                                             // full-MV mode uses; proven frame-perfect there)
         if (!steps.empty()) { args.push_back("--steps"); args.push_back(steps); }
         if (v25) { args.push_back("--variant"); args.push_back("2.5"); args.push_back("--tok"); args.push_back(gemma3_orig); }
         std::string cmd = quote_win(exe_path());
