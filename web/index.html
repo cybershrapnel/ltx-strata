@@ -522,6 +522,8 @@ pre#console.idle::after{content:"";display:inline-block;width:7px;height:13px;ba
             <button class="btn" id="sbRenderAll">▶ Render all</button>
             <button class="btn" id="sbStopSb">■ Stop</button>
             <button class="btn" id="sbConcat">🎞 Concat final</button>
+            <button class="btn" id="sbImportVid" title="Load a finished video back in: it's split along this run's chunk timeline, then re-render any single chunk you don't like and concat again">⬆ Import video</button>
+            <input type="file" id="sbImportVidFile" accept="video/*" style="display:none">
             <span class="note" id="sbStatus" style="margin:0"></span>
           </div>
           <div id="sbFinal" style="display:none;margin-top:12px"></div>
@@ -953,6 +955,19 @@ async function sbChain(i) {
   await sbRefresh();
 }
 
+// Import a finished video back into this run: it gets split along the chunk
+// timeline into chunks/<i>/video.mp4 (status done). Re-render any single chunk
+// you don't like, then concat again — that's the edit loop.
+async function sbImportVideo(file) {
+  if (!sbRun) return;
+  $("sbStatus").textContent = "importing video… (splitting along the chunk timeline)";
+  const b64 = await new Promise(res => { const fr = new FileReader(); fr.onload = () => res(fr.result.split(",")[1]); fr.readAsDataURL(file); });
+  const r = await api("/api/storyboard/import-video", { method: "POST", body: "run:" + sbRun + "\nname:" + file.name.replace(/[^A-Za-z0-9._-]/g, "_") + "\ndata:" + b64 });
+  if (!r.ok) { $("sbStatus").textContent = "import failed: " + (r.error || ""); return; }
+  $("sbStatus").textContent = "imported " + r.imported + " chunks ✓ — re-render any you don't like, then concat";
+  await sbRefresh();
+}
+
 async function sbConcat() {
   $("sbStatus").textContent = "concatenating…";
   const r = await api("/api/storyboard/concat", { method: "POST", body: "run:" + sbRun });
@@ -979,6 +994,12 @@ function sbInit() {
   $("sbRenderAll").onclick = sbRenderAll;
   $("sbStopSb").onclick = sbStopRender;
   $("sbConcat").onclick = sbConcat;
+  $("sbImportVid").onclick = () => $("sbImportVidFile").click();
+  $("sbImportVidFile").onchange = ev => {
+    const f = ev.target.files[0]; if (!f) return;
+    sbImportVideo(f);
+    ev.target.value = "";
+  };
   $("sbPickAudio").onclick = () => $("sbAudioFile").click();
   $("sbAudioFile").onchange = async ev => {
     const f = ev.target.files[0]; if (!f) return;

@@ -2709,6 +2709,22 @@ std::string do_storyboard_split(const std::string& body) {
     write_bytes(sb + "\\mode.txt", mode);
     write_bytes(sb + "\\prompt.txt", sb_norm_lf(prompt));
     write_bytes(sb + "\\continuity.txt", (continuity == "chain" || continuity == "reuse") ? continuity : "first");
+    // Self-describing run: what this video IS (mode, continuity, prompt, song) —
+    // so a folder of runs never leaves you guessing which test produced what.
+    {
+        std::tm lt{}; std::time_t now = std::time(nullptr); localtime_s(&lt, &now);
+        char tbuf[64]; std::strftime(tbuf, sizeof(tbuf), "%Y-%m-%d %H:%M", &lt);
+        const std::string mode_txt = (continuity == "chain")
+            ? "CHAIN mode - each chunk's first frame continues from the previous chunk's last frame (continuous)"
+            : (continuity == "reuse")
+                ? "REUSE mode - ONE global start image feeds every chunk's first frame"
+                : "PER-CHUNK (storyboard) mode - every chunk has its own first/middle/last images";
+        write_bytes(sb + "\\RUN_INFO.txt",
+            "MUSIC VIDEO RUN\ncreated: " + std::string(tbuf) + "\n" +
+            "mode: " + mode_txt + "\nchunk length: " + mode + "\ntotal: " + sb_read_trim(sb + "\\total.txt") + " s\n" +
+            "song: " + audio + "\nstoryboard prompt: " + prompt + "\n" +
+            "final videos: video.mp4 (picture) + video_orig_audio.mp4 (picture + full song, one continuous overlay)\n");
+    }
     const std::string cmd = quote_win(exe_path()) + " --split-audio " + quote_win(audio) +
                             " " + quote_win(ch) + " " + quote_win(mode);
     const ExecResult er = capture_run(cmd, 180000, nullptr);
@@ -3285,6 +3301,112 @@ std::string do_storyboard_auto(const std::string& body) {
     return "{\"ok\":true,\"started\":true}";
 }
 
+// ---- POST /api/storyboard/import-video ---- (load a finished video back in)
+// Splits the source video along the run's chunk timeline and installs each piece
+// as chunks/<i>/video.mp4 (status done). From there any single chunk can be
+// re-rendered over the top (or left as-is) and the whole thing re-concat'd —
+// "import the finished video, fix the one chunk I didn't like, rebuild".
+// Pieces are re-encoded video-only 24 fps (engine settings) so the concat stays
+// stream-copy clean. The source must cover the full timeline; a short source is
+// a plain error, never a silent partial import.
+static std::string sb_find_ffmpeg() {
+    const char* cands[] = {
+        "J:\\ComfyUI-Dekstop\\ComfyUI\\ComfyUI\\.venv\\Lib\\site-packages\\imageio_ffmpeg\\binaries\\ffmpeg-win-x86_64-v9.0.2.exe",
+        "ffmpeg",
+    };
+    for (const char* c : cands) {
+        std::string f(c);
+        if (f != "ffmpeg" && !std::filesystem::exists(f)) continue;
+        return f;
+    }
+    return "";
+}
+
+std::string do_storyboard_import_video(const std::string& body) {
+    std::string run, video, name, data;
+    for (const std::string& line : split_lines(body)) {
+        size_t c = line.find(':');
+        if (c == std::string::npos) continue;
+        const std::string k = line.substr(0, c), v = line.substr(c + 1);
+        if (k == "run") run = v;
+        else if (k == "video") video = v;
+        else if (k == "name") name = v;
+        else if (k == "data") data = v;
+    }
+    if (!sb_safe_run(run)) return "{\"ok\":false,\"error\":\"bad run\"}";
+    const std::string sb = sb_root(run);
+    if (!std::filesystem::is_directory(sb)) return "{\"ok\":false,\"error\":\"no such storyboard\"}";
+    bool expect = false;
+    if (!g_sb_busy.compare_exchange_strong(expect, true))
+        return "{\"ok\":false,\"error\":\"a storyboard render is already running\"}";
+    // stage the source (server-side path, or base64 upload like audio-import)
+    std::string src = video;
+    if (!data.empty()) {
+        std::string bytes = b64_decode(data);
+        if (bytes.empty()) { g_sb_busy.store(false); return "{\"ok\":false,\"error\":\"empty video\"}"; }
+        src = exe_dir() + "\\uploads\\import_vid_" + std::to_string(GetTickCount64()) + ".mp4";
+        write_bytes(src, bytes);
+    }
+    if (src.empty() || !file_exists_(src)) { g_sb_busy.store(false); return "{\"ok\":false,\"error\":\"video not found\"}"; }
+    const std::string ff = sb_find_ffmpeg();
+    if (ff.empty()) { g_sb_busy.store(false); return "{\"ok\":false,\"error\":\"no ffmpeg found\"}"; }
+    // timeline from chunks.txt
+    std::vector<std::pair<int, double>> tl;
+    {
+        const std::string man = sb_read_trim(sb + "\\chunks\\chunks.txt");
+        size_t pos = 0;
+        while (pos < man.size()) {
+            size_t nl = man.find('\n', pos);
+            std::string line = man.substr(pos, (nl == std::string::npos ? man.size() : nl) - pos);
+            pos = (nl == std::string::npos) ? man.size() : nl + 1;
+            size_t t1 = line.find('\t'); if (t1 == std::string::npos) continue;
+            size_t t2 = line.find('\t', t1 + 1); if (t2 == std::string::npos) continue;
+            tl.push_back({ std::atoi(line.substr(0, t1).c_str()), std::atof(line.substr(t1 + 1, t2 - t1 - 1).c_str()) });
+        }
+    }
+    if (tl.empty()) { g_sb_busy.store(false); return "{\"ok\":false,\"error\":\"no chunks - split the audio first\"}"; }
+    double total = 0; for (auto& t : tl) total += t.second;
+    // source duration (mp4/mov carry a Duration header)
+    double dur = -1.0;
+    {
+        const ExecResult pr = capture_run("\"" + ff + "\" -hide_banner -i \"" + src + "\"", 60000, nullptr);
+        for (size_t i = 0; i < pr.out.size(); ) {
+            size_t nl = pr.out.find_first_of("\r\n", i);
+            std::string part = pr.out.substr(i, (nl == std::string::npos ? pr.out.size() : nl) - i);
+            i = (nl == std::string::npos) ? pr.out.size() : nl + 1;
+            size_t d = part.find("Duration: ");
+            if (d == std::string::npos) continue;
+            int h = 0, m = 0; double ss = 0;
+            if (std::sscanf(part.c_str() + d + 10, "%d:%d:%lf", &h, &m, &ss) == 3) { dur = h * 3600.0 + m * 60.0 + ss; break; }
+        }
+    }
+    if (dur < 0) { g_sb_busy.store(false); return "{\"ok\":false,\"error\":\"cannot read video duration\"}"; }
+    if (dur + 0.05 < total) {
+        g_sb_busy.store(false);
+        return "{\"ok\":false,\"error\":\"video too short: " + std::to_string((int)dur) + " s vs timeline " + std::to_string((int)total) + " s\"}";
+    }
+    // split + install each piece (frame-exact, video-only, 24 fps, engine encoder settings)
+    int done = 0;
+    double t = 0;
+    for (auto& ci : tl) {
+        const int frames = (int)std::llround(ci.second * 24.0);
+        const std::string out = sb_chunk_dir(run, ci.first) + "\\video.mp4";
+        const std::string cmd = "\"" + ff + "\" -y -loglevel error -ss " + std::to_string(t) +
+            " -i \"" + src + "\" -frames:v " + std::to_string(frames) +
+            " -r 24 -c:v libx264 -pix_fmt yuv420p -crf 14 -preset medium -an \"" + out + "\"";
+        const ExecResult er = capture_run(cmd, 180000, nullptr);
+        if (er.rc == 0 && file_exists_(out)) {
+            write_bytes(sb_chunk_dir(run, ci.first) + "\\status.txt", "done");
+            done++;
+        }
+        t += ci.second;
+    }
+    g_sb_busy.store(false);
+    if (done < (int)tl.size())
+        return "{\"ok\":false,\"error\":\"imported " + std::to_string(done) + "/" + std::to_string(tl.size()) + " pieces (see chunk statuses)\"}";
+    return "{\"ok\":true,\"imported\":" + std::to_string(done) + ",\"run\":\"" + jesc(run) + "\"}";
+}
+
 void handle(SOCKET c) {
     std::string method, fullpath, body, headers;
     if (!read_request(c, method, fullpath, body, headers)) return;
@@ -3378,6 +3500,8 @@ void handle(SOCKET c) {
         respond(c, 200, "application/json", do_storyboard_concat(body));
     } else if (path == "/api/storyboard/auto" && method == "POST") {
         respond(c, 200, "application/json", do_storyboard_auto(body));
+    } else if (path == "/api/storyboard/import-video" && method == "POST") {
+        respond(c, 200, "application/json", do_storyboard_import_video(body));
     } else if (path == "/api/sbfile") {
         // Storyboard picture/chunk-video serving: f is chunk-relative
         // ("3/first.png", "3/video.mp4") — no traversal, no drive letters.
