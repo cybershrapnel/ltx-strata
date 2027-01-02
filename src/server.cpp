@@ -3174,8 +3174,14 @@ std::string do_storyboard_render(const std::string& body) {
 std::string do_storyboard_stop(const std::string& /*body*/) {
     g_sb_stop.store(true);
     {
-        std::lock_guard<std::mutex> lk(g_sb_mtx);
-        if (g_sb_proc) TerminateProcess(g_sb_proc, 1);
+        // NEVER block the (single-threaded) accept loop here. The render thread holds
+        // g_sb_mtx for the WHOLE capture_run (~2 min/chunk), so a blocking lock in
+        // /stop would wedge the server — every later request gets connection-refused
+        // (hit this live: /stop mid-render killed the board). Try-lock instead: kill
+        // the engine if we can grab the mutex (between chunks = instant); otherwise the
+        // render thread sees g_sb_stop at the next chunk boundary and cancels the rest.
+        std::unique_lock<std::mutex> lk(g_sb_mtx, std::try_to_lock);
+        if (lk.owns_lock() && g_sb_proc) TerminateProcess(g_sb_proc, 1);
     }
     return "{\"ok\":true}";
 }
