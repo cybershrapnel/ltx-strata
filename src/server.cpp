@@ -2780,6 +2780,7 @@ std::string do_storyboard_get(const std::string& query) {
         "\",\"mode\":\"" + jesc(sb_read_trim(sb + "\\mode.txt")) +
         "\",\"total\":\"" + jesc(sb_read_trim(sb + "\\total.txt")) +
         "\",\"reuse_first\":\"" + jesc(rf_rel) +
+        "\",\"auto\":\"" + jesc(sb_read_trim(sb + "\\auto_status.txt")) +
         "\",\"rendering\":" + (g_sb_busy.load() ? "true" : "false") + ",\"chunks\":[";
     const std::string man = sb_read_trim(sb + "\\chunks\\chunks.txt");
     size_t pos = 0; bool first = true; int guard = 0;
@@ -3030,6 +3031,34 @@ static void sb_render_thread(std::string run, std::vector<int> targets, bool v25
 }
 
 // ---- POST /api/storyboard/render ----
+// Variant-aware model resolution — one source of truth for the render path and
+// the auto pipeline (mirrors do_generate / the worker builder exactly).
+struct SbModels {
+    bool v25 = false;
+    std::string gemma, textproj, gguf, lora, ups, vaev, vaee, gemma3_orig, missing;
+};
+static SbModels sb_resolve_models() {
+    SbModels m;
+    m.v25 = (cfg_get("variant", "2.3") == "2.5");
+    m.gemma3_orig = model_path("gemma3");
+    m.gemma = model_path("gemma3"); m.textproj = model_path("textproj");
+    m.gguf = model_path("gguf"); m.lora = model_path("lora");
+    m.ups = model_path("ups"); m.vaev = model_path("vaev"); m.vaee = model_path("vaee");
+    if (m.v25) {
+        m.gemma = model_path("gemma4"); m.textproj = model_path("gemma4");
+        m.gguf = model_path("gguf25"); m.ups = model_path("ups25");
+        m.vaev = model_path("vaev25"); m.vaee = model_path("vaee25");
+        m.lora.clear();
+    }
+    if (!file_exists_(m.gemma))    m.missing += m.v25 ? "gemma4; " : "gemma3; ";
+    if (!file_exists_(m.textproj)) m.missing += "textproj; ";
+    if (!file_exists_(m.gguf))     m.missing += "DiT GGUF; ";
+    if (!file_exists_(m.ups))      m.missing += "ups scaler; ";
+    if (!file_exists_(m.vaev))     m.missing += "video VAE; ";
+    if (!file_exists_(m.vaee))     m.missing += "audio VAE; ";
+    return m;
+}
+
 std::string do_storyboard_render(const std::string& body) {
     std::string run, continuity, steps, seed, chunk_s = "all";
     for (const std::string& line : split_lines(body)) {
@@ -3057,34 +3086,16 @@ std::string do_storyboard_render(const std::string& body) {
         targets.push_back(i);
     }
     // model paths — variant-aware, exactly like do_generate / the worker builder
-    const bool v25 = (cfg_get("variant", "2.3") == "2.5");
-    std::string gemma3_orig = model_path("gemma3");
-    std::string gemma = model_path("gemma3"), textproj = model_path("textproj"),
-                gguf = model_path("gguf"), lora = model_path("lora"),
-                ups = model_path("ups"), vaev = model_path("vaev"), vaee = model_path("vaee");
-    if (v25) {
-        gemma = model_path("gemma4"); textproj = model_path("gemma4");
-        gguf = model_path("gguf25");  ups  = model_path("ups25");
-        vaev = model_path("vaev25");  vaee = model_path("vaee25");
-        lora.clear();
-    }
-    std::string missing;
-    if (!file_exists_(gemma))    missing += v25 ? "gemma4; " : "gemma3; ";
-    if (!file_exists_(textproj)) missing += "textproj; ";
-    if (!file_exists_(gguf))     missing += "DiT GGUF; ";
-    if (!file_exists_(ups))      missing += "ups scaler; ";
-    if (!file_exists_(vaev))     missing += "video VAE; ";
-    if (!file_exists_(vaee))     missing += "audio VAE; ";
-    if (!missing.empty())
-        return "{\"ok\":false,\"error\":\"Missing model files - fix them in Settings: " + jesc(missing) + "\"}";
+    const SbModels M = sb_resolve_models();
+    if (!M.missing.empty())
+        return "{\"ok\":false,\"error\":\"Missing model files - fix them in Settings: " + jesc(M.missing) + "\"}";
     bool expect = false;
     if (!g_sb_busy.compare_exchange_strong(expect, true))
         return "{\"ok\":false,\"error\":\"a storyboard render is already running\"}";
     g_sb_stop.store(false);
-    std::thread([run, targets, v25, gemma, textproj, gguf, lora, ups, vaev, vaee,
-                 gemma3_orig, steps, seed]() {
-        sb_render_thread(run, targets, v25, gemma, textproj, gguf, lora, ups, vaev, vaee,
-                         gemma3_orig, steps, seed);
+    std::thread([run, targets, M, steps, seed]() {
+        sb_render_thread(run, targets, M.v25, M.gemma, M.textproj, M.gguf, M.lora, M.ups,
+                         M.vaev, M.vaee, M.gemma3_orig, steps, seed);
         g_sb_busy.store(false);
     }).detach();
     return "{\"ok\":true,\"started\":true,\"chunks\":" + std::to_string(targets.size()) + "}";
@@ -3178,6 +3189,96 @@ std::string do_storyboard_concat(const std::string& body) {
     return "{\"ok\":true,\"video\":\"video.mp4\",\"orig\":\"video_orig_audio.mp4\"}";
 }
 
+// ---- POST /api/storyboard/auto ---- (one-shot agentic pipeline)
+// One call runs the whole music video: split the staged song into chunks,
+// Klein-generate whatever images the mode needs, render every chunk (chain
+// handoff / reuse pins included), then concat with the full original audio.
+// Progress lands in <run>\storyboard\auto_status.txt — GET /api/storyboard
+// surfaces it as "auto". /api/storyboard/stop cancels it.
+std::string do_storyboard_auto(const std::string& body) {
+    std::string audio, mode = "seg:5", continuity = "first", prompt, gen = "auto", do_render = "1", do_concat = "1";
+    for (const std::string& line : split_lines(body)) {
+        size_t c = line.find(':');
+        if (c == std::string::npos) continue;
+        const std::string k = line.substr(0, c), v = line.substr(c + 1);
+        if (k == "audio") audio = v;
+        else if (k == "mode") mode = v;
+        else if (k == "continuity") continuity = v;
+        else if (k == "prompt") prompt = v;
+        else if (k == "gen") gen = v;
+        else if (k == "render") do_render = v;
+        else if (k == "concat") do_concat = v;
+    }
+    bool expect = false;
+    if (!g_sb_busy.compare_exchange_strong(expect, true))
+        return "{\"ok\":false,\"error\":\"a storyboard render is already running\"}";
+    g_sb_stop.store(false);
+    std::thread([audio, mode, continuity, prompt, gen, do_render, do_concat]() {
+        auto set_status = [](const std::string& run, const std::string& s) {
+            write_bytes(sb_root(run) + "\\auto_status.txt", s);
+        };
+        // 1. split (audio defaults to whatever is staged)
+        std::string sb_body = "mode:" + mode + "\ncontinuity:" + continuity + "\nprompt:" + prompt;
+        if (!audio.empty()) sb_body += "\naudio:" + audio;
+        const std::string sp = do_storyboard_split(sb_body);
+        size_t rp = sp.find("\"run\":\"");
+        if (rp == std::string::npos) {
+            g_sb_busy.store(false);
+            std::printf("auto: split failed: %s\n", sp.c_str());
+            return;
+        }
+        rp += 7;
+        const size_t re = sp.find('"', rp);
+        const std::string run = sp.substr(rp, re - rp);
+        set_status(run, "split: " + run);
+        const int n = sb_chunk_count(run);
+        // 2. Klein-generate what the mode needs: reuse -> the global start image,
+        //    chain -> chunk 1's first, per-chunk -> every chunk's first. gen=none skips.
+        if (gen == "auto" || gen == "1") {
+            std::vector<std::pair<std::string, std::string>> slots;
+            if (continuity == "reuse") slots.push_back({ "root", "first" });
+            else if (continuity == "chain") slots.push_back({ "0", "first" });
+            else for (int i = 0; i < n; i++) slots.push_back({ std::to_string(i), "first" });
+            for (const auto& sl : slots) {
+                if (g_sb_stop.load()) break;
+                const std::string gr = do_storyboard_genframe("run:" + run + "\nchunk:" + sl.first + "\nslot:" + sl.second);
+                set_status(run, "gen " + sl.first + "/" + sl.second + ": " + gr.substr(0, 70));
+            }
+        }
+        if (g_sb_stop.load()) { set_status(run, "STOPPED"); g_sb_busy.store(false); return; }
+        // 3. render every chunk inline (auto holds g_sb_busy for the whole pipeline)
+        if (do_render == "1" || do_render == "auto") {
+            const SbModels M = sb_resolve_models();
+            if (!M.missing.empty()) {
+                set_status(run, "FAILED: missing models: " + M.missing);
+                g_sb_busy.store(false);
+                return;
+            }
+            std::vector<int> targets;
+            for (int i = 0; i < n; i++) targets.push_back(i);
+            sb_render_thread(run, targets, M.v25, M.gemma, M.textproj, M.gguf, M.lora, M.ups,
+                             M.vaev, M.vaee, M.gemma3_orig, "", "");
+            if (g_sb_stop.load()) { set_status(run, "STOPPED"); g_sb_busy.store(false); return; }
+            int done = 0;
+            for (int i = 0; i < n; i++)
+                if (sb_read_trim(sb_chunk_dir(run, i) + "\\status.txt") == "done") done++;
+            if (done < n) {
+                set_status(run, "FAILED: only " + std::to_string(done) + "/" + std::to_string(n) + " chunks rendered");
+                g_sb_busy.store(false);
+                return;
+            }
+            // 4. concat with the full original audio
+            if (do_concat == "1" || do_concat == "auto") {
+                const std::string cr = do_storyboard_concat("run:" + run);
+                set_status(run, cr.find("\"ok\":true") != std::string::npos
+                    ? "DONE: " + cr.substr(0, 160) : "concat failed: " + cr.substr(0, 160));
+            } else set_status(run, "DONE (render only, " + std::to_string(done) + " chunks)");
+        } else set_status(run, "DONE (setup only)");
+        g_sb_busy.store(false);
+    }).detach();
+    return "{\"ok\":true,\"started\":true}";
+}
+
 void handle(SOCKET c) {
     std::string method, fullpath, body, headers;
     if (!read_request(c, method, fullpath, body, headers)) return;
@@ -3269,6 +3370,8 @@ void handle(SOCKET c) {
         respond(c, 200, "application/json", do_storyboard_chainframe(body));
     } else if (path == "/api/storyboard/concat" && method == "POST") {
         respond(c, 200, "application/json", do_storyboard_concat(body));
+    } else if (path == "/api/storyboard/auto" && method == "POST") {
+        respond(c, 200, "application/json", do_storyboard_auto(body));
     } else if (path == "/api/sbfile") {
         // Storyboard picture/chunk-video serving: f is chunk-relative
         // ("3/first.png", "3/video.mp4") — no traversal, no drive letters.

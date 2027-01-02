@@ -13,10 +13,11 @@ server-side `path:` lines. JSON responses.
 | Endpoint | Body / query | Does |
 |---|---|---|
 | `POST /api/audio-import` | `path:<abs>` or `name:<n>`+`data:<b64>` | Stage a song (mequavamp's send lands here). Ext: wav/mp3/ogg/flac/m4a/aac/opus/wma. |
-| `POST /api/storyboard/split` | `audio:<path>` (empty = staged), `mode:seg:<s>\|even:<N>`, `prompt:<text>`, `continuity:first\|chain` | Split the song into chunks (engine `--split-audio`). Returns `{ok, run, total, chunks:[{i,sec,wav}]}`. |
-| `GET /api/storyboard?run=<run>` | — | Full session state: per-chunk `status` (pending/rendering/done/failed/cancelled), `video`, slot files (`first/middle/last/chain_first/lastframe`), `prompt`, `seed`, `error`. |
-| `POST /api/storyboard/frame` | `run`, `chunk:<i>`, `slot:first\|middle\|last`, `action:set\|clear`, `path:<p>` or `name`+`data:<b64>` | Fill/clear one picture slot (upload). |
-| `POST /api/storyboard/genframe` | `run`, `chunk`, `slot`, `prompt` (empty = chunk/global prompt) | Generate that slot's image with FLUX.2 Klein **native** backend (768×432, 4 steps, random seed, `--no-cpu-fallback`: a busy GPU is a clean error, never a CPU burn). ~15-25 s, synchronous. |
+| `POST /api/storyboard/auto` | `audio:<path>` (empty = staged), `mode:seg:<s>\|even:<N>`, `continuity:first\|chain\|reuse`, `prompt:<text>`, `gen:auto\|none`, `render:1`, `concat:1` | **One-shot agentic pipeline**: split → Klein-generate what the mode needs (reuse→global start image, chain→chunk 1 first, per-chunk→every chunk's first) → render every chunk → concat with the full original audio. Async; progress in the `auto` field of `GET /api/storyboard`; `/api/storyboard/stop` cancels. |
+| `POST /api/storyboard/split` | `audio:<path>` (empty = staged), `mode:seg:<s>\|even:<N>`, `prompt:<text>`, `continuity:first\|chain\|reuse` | Split the song into chunks (engine `--split-audio`). Returns `{ok, run, total, chunks:[{i,sec,wav}]}`. |
+| `GET /api/storyboard?run=<run>` | — | Full session state: per-chunk `status` (pending/rendering/done/failed/cancelled), `video`, slot files (`first/middle/last/chain_first/lastframe`), `prompt`, `seed`, `error`, plus `continuity`, `reuse_first`, `auto` (pipeline progress). No `run` = latest session. |
+| `POST /api/storyboard/frame` | `run`, `chunk:<i>\|root`, `slot:first\|middle\|last`, `action:set\|clear`, `path:<p>` or `name`+`data:<b64>` | Fill/clear one picture slot (upload). `chunk:root` = the shared start image of reuse mode. |
+| `POST /api/storyboard/genframe` | `run`, `chunk:<i>\|root`, `slot`, `prompt` (empty = chunk/global prompt) | Generate that slot's image with FLUX.2 Klein **native** backend (4 steps, random seed, `--no-cpu-fallback`: a busy GPU is a clean error, never a CPU burn). Non-square sizes generate the covering square and center-crop (the VAE latents are square). ~30 s, synchronous. |
 | `POST /api/storyboard/chunk` | `run`, `chunk`, `prompt`, `seed` (optional) | Per-chunk prompt override / pinned seed. |
 | `POST /api/storyboard/render` | `run`, `chunk:<i>\|all`, `continuity` (optional), `steps`, `seed` | Render chunks (background thread, sequential). Per-chunk argv mirrors the swarm worker builder exactly (pins from slots, chain pin, `--audio` slice). Poll `GET /api/storyboard` for live status. |
 | `POST /api/storyboard/stop` | — | Cooperative stop: kills the running engine child, remaining chunks → cancelled. |
@@ -27,16 +28,36 @@ server-side `path:` lines. JSON responses.
 
 ## Canonical agent flow
 
+**One-shot (the agentic path):** stage the song, then a single call does everything:
+
+```
+POST /api/storyboard/auto
+audio:            (empty = staged)
+mode:seg:5        (chunk length in seconds — the UI's Output duration equivalent)
+continuity:first  (or chain / reuse)
+prompt:<what the video shows>
+```
+
+Then poll `GET /api/storyboard` → the `auto` field walks
+`split → gen … → render → DONE`. Stop anytime with `/api/storyboard/stop`.
+
+**Step-by-step (the manual/agent-hybrid path):**
+
 1. `POST /api/audio-import` (or the user stages from mequavamp — same endpoint).
 2. `POST /api/storyboard/split` with a mode + a storyboard prompt (+ continuity).
 3. Per chunk, per slot: `genframe` (Klein, prompt-driven) or `frame` (upload).
    Review each image; `frame action:clear` + regenerate as needed.
 4. `render` chunk by chunk (or `all`); poll `GET /api/storyboard` until each chunk
    is `done`. Re-render any chunk independently (pins/seed/prompt are per chunk).
-5. Continuity:
-   - `first` — each chunk uses its own slot pins (first-image reuse).
-   - `chain` — after chunk *i* renders, its last frame becomes chunk *i+1*'s
-     first pin automatically (manual variant: `chainframe apply:1`).
+5. Continuity — three modes, each with its own slot layout:
+   - `first` (per-chunk / storyboard) — every chunk shows FIRST/MIDDLE/LAST,
+     all settable or generatable; each chunk uses its own pins.
+   - `chain` — every chunk shows its FIRST slot; after chunk *i* renders, its
+     last frame becomes chunk *i+1*'s first pin automatically (manual variant:
+     `chainframe apply:1`). Uploading/generating a chunk's own first overrides
+     the chain for that chunk (own pin wins).
+   - `reuse` — ONE global start image (`chunk:root`) feeds every chunk's first
+     frame; a chunk's own first pin overrides it for that chunk.
 6. `concat` → watch `/api/video?run=…` (generated audio) and
    `/api/video?run=…&v=orig` (the full original song, continuous).
 
@@ -63,3 +84,6 @@ output\<run>\video.mp4 + video_orig_audio.mp4   (after concat)
   selectable).
 - Render is local + sequential (one engine child at a time, `g_sb_busy`).
   Swarm-parallel chunk rendering is a future extension of the same protocol.
+- Klein images: the VAE decodes square latents only, so non-square requests
+  (e.g. 768×432) generate the covering square (768×768) and center-crop to the
+  target. Square sizes are byte-identical to the golden outputs.
